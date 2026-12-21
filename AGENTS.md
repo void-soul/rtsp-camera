@@ -45,7 +45,7 @@ Data pipeline: `Camera2 → Surface → MediaCodec (H264Encoder) → H264FramePr
 - **Low-latency queue**: H264FrameProvider uses capacity-5 queue (~167ms at 30fps); overflow triggers keyframe request
 - **Adaptive bitrate**: RTCP Receiver Reports drive ABR (step down on >5% loss, step back up after ~15 s clean); the user bitrate is the ceiling
 - **Dynamic parameters**: Bitrate, FPS, GOP adjustable during active stream without restart
-- **Single client**: RTSP server rejects additional clients with "453 Not Enough Bandwidth", unless the current session has been idle (no RTSP request, RTCP report or TCP delivery) for 60 s, in which case the new client replaces it
+- **Single client**: RTSP server rejects additional clients with "453 Not Enough Bandwidth", unless the current session has not reached PLAY yet or has been idle (no RTSP request, RTCP report or TCP delivery) for 60 s, in which case the new client replaces it
 
 ## Build Configuration
 
@@ -73,7 +73,7 @@ Data pipeline: `Camera2 → Surface → MediaCodec (H264Encoder) → H264FramePr
 GitHub Actions workflow (`.github/workflows/build.yml`):
 - **Android**: Runs unit tests, then builds a signed release APK on pushes (debug APK for pull requests or when signing secrets are missing)
 - **iOS**: Builds an unsigned IPA on macos-15 (default Xcode) by target
-- **Versioning**: `BUILD_NUMBER` (the run number) sets Android `versionCode`/`versionName` and the iOS build number
+- **Versioning**: the release tag sets the app version (`v1.2.3` → `1.2.3`; other builds get `<last tag>-dev.<run>`), see `.github/scripts/app-version.sh`; the run number is the build number (Android `versionCode`, iOS `CFBundleVersion`)
 - **Release**: Pushing a `v*` tag creates a GitHub release with whichever of the APK/IPA built successfully
 
 ## i18n

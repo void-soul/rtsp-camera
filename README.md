@@ -147,7 +147,7 @@ GitHub Actions (`.github/workflows/build.yml`):
 - **Android**: Runs unit tests, then builds a signed release APK on `ubuntu-latest` (debug APK for pull requests or when signing secrets are missing)
 - **iOS**: Builds an unsigned IPA on `macos-15` with its default Xcode
 - Every run uploads the APK/IPA as workflow artifacts
-- **Release**: Pushing a version tag creates a GitHub release: `git tag v1.1.0 && git push origin v1.1.0`
+- **Release**: Pushing a version tag creates a GitHub release, and the apps get that version: `git tag v1.2.0 && git push origin v1.2.0`
 
 ## Platform Differences
 

@@ -15,7 +15,8 @@ android {
         // CI passes the run number so every build has a distinct, increasing version
         def buildNumber = (System.getenv("BUILD_NUMBER") ?: "1").toInteger()
         versionCode buildNumber
-        versionName "1.1.${buildNumber}"
+        // CI sets APP_VERSION from the release tag (v1.2.3 -> 1.2.3); see .github/scripts/app-version.sh
+        versionName System.getenv("APP_VERSION") ?: "0.0.0-local"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         
