@@ -123,6 +123,60 @@ jobs:
           path: dist/*.apk
           if-no-files-found: error
 
+  # Runs the real app on an emulator (virtual camera, software H.264 encoder) and pulls the
+  # RTSP stream with ffmpeg: catches regressions that unit tests cannot (camera binding,
+  # encoder, RTSP handshake, RTP over TCP, reconnect).
+  smoke-test-android:
+    name: Android emulator smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build debug APK (with x86_64)
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug -PemulatorAbi --console=plain
+
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg netcat-openbsd
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run smoke test on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 31
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -camera-back emulated -camera-front emulated
+          script: bash android/ci/emulator-smoke-test.sh
+
+      - name: Upload smoke test output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-smoke-test
+          path: smoke-out/
+          retention-days: 7
+          if-no-files-found: ignore
+
   build-ios:
     name: Build iOS
     runs-on: macos-15

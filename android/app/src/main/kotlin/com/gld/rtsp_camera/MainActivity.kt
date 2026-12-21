@@ -33,6 +33,17 @@ class MainActivity : AppCompatActivity() {
         private const val STATE_EFFECT_MODE = "effect_mode"
         private const val STATE_IS_MANUAL_FOCUS = "is_manual_focus"
         private const val STATE_FOCUS_DIST = "focus_distance"
+        /** Debug builds only: start streaming right after launch (used by the CI smoke test). */
+        const val EXTRA_AUTOSTART = "com.gld.rtsp_camera.AUTOSTART"
+    }
+
+    private fun maybeAutoStart() {
+        val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!debuggable || !intent.getBooleanExtra(EXTRA_AUTOSTART, false)) return
+        intent.removeExtra(EXTRA_AUTOSTART)
+        Log.i("MainActivity", "Autostart requested, starting stream shortly")
+        // Give CameraX a moment to bind before the encoder surface is attached
+        window.decorView.postDelayed({ if (!isFinishing && !isDestroyed) streamManager.startAll() }, 4000L)
     }
 
     override fun attachBaseContext(newBase: Context) { super.attachBaseContext(Utils.applyLanguage(newBase)) }
@@ -150,13 +161,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun requestPermissions() {
         val p = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
-        if (p.all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }) cameraManager.startCameraX()
-        else ActivityCompat.requestPermissions(this, p, 101)
+        if (p.all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }) {
+            cameraManager.startCameraX()
+            maybeAutoStart()
+        } else ActivityCompat.requestPermissions(this, p, 101)
     }
 
     override fun onRequestPermissionsResult(rc: Int, p: Array<out String>, gr: IntArray) {
         super.onRequestPermissionsResult(rc, p, gr)
-        if (rc == 101 && gr.isNotEmpty() && gr[0] == PackageManager.PERMISSION_GRANTED) cameraManager.startCameraX()
+        if (rc == 101 && gr.isNotEmpty() && gr[0] == PackageManager.PERMISSION_GRANTED) {
+            cameraManager.startCameraX()
+            maybeAutoStart()
+        }
     }
 
     // ==================== 屏幕节能暗屏模式 ====================
