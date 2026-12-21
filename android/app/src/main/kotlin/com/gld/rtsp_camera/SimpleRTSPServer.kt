@@ -117,22 +117,19 @@ class SimpleRTSPServer(
         val sessionId = "${client.inetAddress.hostAddress}:${client.port}"
         Log.d(tag, "New RTSP connection: $sessionId")
 
-        // Single client: a live client keeps the stream, but a client that vanished without
-        // TEARDOWN (Wi-Fi dropped, player killed) must not lock everyone out forever.
+        // Single client: a client that is playing keeps the stream. A session that never got to
+        // PLAY (a probe, or a player that dropped mid-handshake and is reconnecting) is replaced
+        // at once; a playing client that vanished without TEARDOWN (Wi-Fi dropped, player
+        // killed) is replaced once it has been silent for STALE_SESSION_MS.
         val existing = clients.values.firstOrNull()
         if (existing != null) {
             val idleMs = System.currentTimeMillis() - existing.lastActivityMs
-            if (idleMs > STALE_SESSION_MS) {
-                Log.w(tag, "Evicting stale session ${existing.id} (idle ${idleMs}ms) for $sessionId")
+            if (!existing.isPlaying || idleMs > STALE_SESSION_MS) {
+                Log.w(tag, "Replacing session ${existing.id} (playing=${existing.isPlaying}, idle ${idleMs}ms) with $sessionId")
                 existing.close()
             } else {
                 Log.w(tag, "Rejecting $sessionId — single client limit reached")
-                try {
-                    val out = client.getOutputStream()
-                    out.write("RTSP/1.0 453 Not Enough Bandwidth\r\nCSeq: 0\r\n\r\n".toByteArray())
-                    out.flush()
-                } catch (_: Exception) {}
-                try { client.close() } catch (_: Exception) {}
+                rejectBusy(client)
                 return
             }
         }
@@ -141,6 +138,28 @@ class SimpleRTSPServer(
         val session = RTSPSession(client, sessionId)
         clients[sessionId] = session
         Thread({ session.handle() }, "RTSPSession").start()
+    }
+
+    /** Answers the client's first request with 453, echoing its CSeq so players show the error. */
+    private fun rejectBusy(client: Socket) {
+        Thread({
+            try {
+                client.soTimeout = 2000
+                val reader = client.getInputStream().bufferedReader()
+                var cseq = "0"
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) break
+                    if (line.startsWith("CSeq:", ignoreCase = true)) cseq = line.substring(5).trim()
+                }
+                val out = client.getOutputStream()
+                out.write("RTSP/1.0 453 Not Enough Bandwidth\r\nCSeq: $cseq\r\n\r\n".toByteArray())
+                out.flush()
+            } catch (_: Exception) {
+            } finally {
+                try { client.close() } catch (_: Exception) {}
+            }
+        }, "RTSPReject").start()
     }
 
     fun stop() {
@@ -201,7 +220,8 @@ class SimpleRTSPServer(
         private var cSeq = 0
         private var clientVideoPort = 0
         private var clientAudioPort = 0
-        @Volatile private var isPlaying = false
+        @Volatile var isPlaying = false
+            private set
         private var rtspSessionId = generateSessionId()
         private val closed = AtomicBoolean(false)
 

@@ -45,7 +45,7 @@ Data pipeline: `Camera2 → Surface → MediaCodec (H264Encoder) → H264FramePr
 - **Low-latency queue**: H264FrameProvider uses capacity-5 queue (~167ms at 30fps); overflow triggers keyframe request
 - **Adaptive bitrate**: RTCP Receiver Reports drive ABR (step down on >5% loss, step back up after ~15 s clean); the user bitrate is the ceiling
 - **Dynamic parameters**: Bitrate, FPS, GOP adjustable during active stream without restart
-- **Single client**: RTSP server rejects additional clients with "453 Not Enough Bandwidth", unless the current session has been idle (no RTSP request, RTCP report or TCP delivery) for 60 s, in which case the new client replaces it
+- **Single client**: RTSP server rejects additional clients with "453 Not Enough Bandwidth", unless the current session has not reached PLAY yet or has been idle (no RTSP request, RTCP report or TCP delivery) for 60 s, in which case the new client replaces it
 
 ## Build Configuration
 
