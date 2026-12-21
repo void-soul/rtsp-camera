@@ -21,8 +21,8 @@ class AudioRTPSender(
     private val tag = "AudioRTPSender"
     private val running = AtomicBoolean(false)
     private val isTcp = tcpOutputStream != null
+    @Volatile
     private var socket: DatagramSocket? = null
-    private var ownsSocket = true
 
     private var sequenceNumber = java.util.Random().nextInt(65536)
     private var timestamp = (System.currentTimeMillis() and 0xFFFFFFFFL)
@@ -37,16 +37,20 @@ class AudioRTPSender(
     private val tcpBatchBuffer = ByteArray(16384)
     private var tcpBatchLen = 0
 
+    private val stopped = AtomicBoolean(false)
+
     fun start() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+        if (stopped.get()) return
         running.set(true)
         if (!isTcp) {
-            if (preCreatedSocket != null) {
-                socket = preCreatedSocket
-                ownsSocket = false
-            } else {
-                socket = DatagramSocket()
-                ownsSocket = true
+            // Owns the SETUP-created sockets from here on; closed in stop()
+            socket = try {
+                preCreatedSocket ?: DatagramSocket()
+            } catch (e: Exception) {
+                Log.e(tag, "Cannot open audio RTP socket: ${e.message}")
+                running.set(false)
+                return
             }
             try {
                 socket?.sendBufferSize = 256 * 1024
@@ -55,27 +59,42 @@ class AudioRTPSender(
             Log.d(tag, "Audio RTP sender started to ${clientAddress.hostAddress}:$clientPort (local port: ${socket?.localPort})")
             rtcpSender = RTCPSender(clientAddress, clientPort + 1, ssrc, 44100, rtcpSocket)
             rtcpSender?.start()
+            if (stopped.get()) { stop(); return }
         } else {
+            // PLAY response is written before senders start (see SimpleRTSPServer)
             Log.d(tag, "Audio RTP sender started TCP interleaved channel $tcpChannel to ${clientAddress.hostAddress}")
-            Thread.sleep(100)
         }
 
         while (running.get()) {
-            val frame = frameProvider.getFrameBlocking(1000)
-            if (frame != null) {
+            val frame: NativeFrame? = try {
+                frameProvider.getFrameBlocking(1000)
+            } catch (e: InterruptedException) {
+                break
+            }
+            if (frame == null) continue
+            try {
                 sendAACFrame(frame)
                 flushTcpBatch()
+            } catch (e: java.io.IOException) {
+                Log.w(tag, "TCP write failed, stopping audio sender: ${e.message}")
+                running.set(false)
+            } catch (e: Exception) {
+                Log.e(tag, "Failed to send audio frame", e)
+            } finally {
                 frameProvider.recycleFrame(frame)
             }
         }
     }
 
     fun stop() {
+        stopped.set(true)
         running.set(false)
         rtcpSender?.stop()
         rtcpSender = null
-        if (!isTcp && ownsSocket) {
-            socket?.close()
+        if (!isTcp) {
+            try { socket?.close() } catch (_: Exception) {}
+            try { preCreatedSocket?.close() } catch (_: Exception) {}
+            try { rtcpSocket?.close() } catch (_: Exception) {}
         }
         socket = null
         Log.d(tag, "Audio RTP sender stopped")

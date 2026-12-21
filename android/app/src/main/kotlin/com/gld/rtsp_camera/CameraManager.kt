@@ -39,17 +39,16 @@ class CameraManager(
     var currentWbMode = CaptureRequest.CONTROL_AWB_MODE_AUTO
     var currentEffectMode = CaptureRequest.CONTROL_EFFECT_MODE_OFF
 
-    var isStreaming = false
+    @Volatile var isStreaming = false
     var encoderWidth = 0
     var encoderHeight = 0
 
     var callback: Callback? = null
 
     interface Callback {
-        fun onVideoFrame(data: ByteArray, timestampUs: Long)
-        fun onFrameSizeMismatch()
         fun onCameraCapabilitiesUpdated(caps: CameraCapabilities)
-        fun onActualFpsDetected(actualFps: Int)
+        /** Camera could not be opened/bound; shown to the user. Called on the main thread. */
+        fun onCameraError(message: String)
     }
 
     fun startCameraX() {
@@ -60,7 +59,17 @@ class CameraManager(
     }
 
     fun bindCameraUseCases() {
+        // CameraX binding must happen on the main thread
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            activity.runOnUiThread { bindCameraUseCases() }
+            return
+        }
         val provider = cameraProvider ?: return
+        // A destroyed activity can no longer own the camera
+        if (activity.isDestroyed || activity.isFinishing) {
+            try { provider.unbindAll() } catch (_: Exception) {}
+            return
+        }
         val rotation = surfaceView.display?.rotation ?: android.view.Surface.ROTATION_0
         val targetSize = android.util.Size(settingsManager.getWidth(), settingsManager.getHeight())
 
@@ -128,11 +137,15 @@ class CameraManager(
             }
         } catch (e: Exception) {
             Log.e("CameraManager", "Binding use cases failed", e)
-            if (useCases.size > 1 && screenPreview != null) {
-                Log.w("CameraManager", "Retrying screen preview-only as fallback...")
+            if (useCases.size > 1) {
+                // The device cannot run both streams at this size. Keep the one that matters:
+                // the encoder while streaming (the stream keeps working, the preview goes black),
+                // otherwise the on-screen preview.
+                val single: UseCase = encoderPreview ?: screenPreview!!
+                Log.w("CameraManager", "Retrying with a single use case as fallback: ${if (single === encoderPreview) "encoder" else "preview"}")
                 try {
                     provider.unbindAll()
-                    camera = provider.bindToLifecycle(activity, cameraSelector, screenPreview)
+                    camera = provider.bindToLifecycle(activity, cameraSelector, single)
                     camera?.cameraInfo?.let { info ->
                         camCaps = CameraCapabilities.fromCameraInfo(info)
                         callback?.onCameraCapabilitiesUpdated(camCaps!!)
@@ -140,7 +153,10 @@ class CameraManager(
                     applyCamera2Options()
                 } catch (e2: Exception) {
                     Log.e("CameraManager", "Fallback binding also failed", e2)
+                    callback?.onCameraError("Camera: ${e2.message ?: e2.javaClass.simpleName}")
                 }
+            } else {
+                callback?.onCameraError("Camera: ${e.message ?: e.javaClass.simpleName}")
             }
         }
     }

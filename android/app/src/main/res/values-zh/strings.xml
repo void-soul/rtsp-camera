@@ -48,4 +48,10 @@
     <string name="pref_sys_title">系统设置</string>
     <string name="pref_lang_title">界面语言 (Language)</string>
     <string name="encoder_failed">编码器初始化失败，请尝试降低分辨率或码率</string>
+    <string name="server_failed">RTSP 服务启动失败（%1$s），请更换端口</string>
+    <string name="notif_title">RTSP 推流中</string>
+    <string name="notif_streaming">推流进行中</string>
+    <string name="notif_stop">停止</string>
+    <string name="notif_channel">RTSP 推流</string>
+    <string name="notif_channel_desc">推流时显示推流状态</string>
 </resources>

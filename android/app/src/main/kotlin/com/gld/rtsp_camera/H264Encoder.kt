@@ -89,26 +89,13 @@ class H264Encoder(
             encoder?.start()
             Log.d(tag, "H264 encoder started: ${width}x${height} with format $colorFormat")
         } catch (e: Exception) {
+            // The camera feeds the encoder only through its input Surface, so a buffer-mode
+            // fallback would produce no video. Fail cleanly and let StreamManager report it.
             Log.e(tag, "Failed to initialize encoder with format $colorFormat", e)
-            if (colorFormat != MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar) {
-                Log.w(tag, "Retrying with COLOR_FormatYUV420SemiPlanar...")
-                try { encoder?.release() } catch (_: Exception) {}
-                encoder = null
-                format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar)
-                selectedColorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
-                try {
-                    encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                    encoder?.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    encoder?.start()
-                    Log.d(tag, "Fallback encoder started with SemiPlanar")
-                } catch (e2: Exception) {
-                    Log.e(tag, "Fallback also failed", e2)
-                    running.set(false)
-                }
-            } else {
-                running.set(false)
-            }
+            try { encoder?.release() } catch (_: Exception) {}
+            encoder = null
+            inputSurface = null
+            running.set(false)
         }
     }
 
@@ -265,10 +252,16 @@ class H264Encoder(
                 val outputBufferIndex = enc.dequeueOutputBuffer(bufferInfo, 20000)
 
                 if (outputBufferIndex >= 0) {
+                  try {
                     val outputBuffer = enc.getOutputBuffer(outputBufferIndex)
                     if (outputBuffer != null && bufferInfo.size > 0) {
                         val frame = frameProvider.obtainEmptyFrame()
-                        if (frame != null) {
+                        if (frame != null && bufferInfo.size > frame.buffer.size) {
+                            // Oversized access unit (e.g. 4K I-frame): drop it and ask for a fresh keyframe
+                            Log.w(tag, "Encoded frame ${bufferInfo.size}B exceeds pool buffer ${frame.buffer.size}B, dropping")
+                            frameProvider.recycleFrame(frame)
+                            requestSyncFrame()
+                        } else if (frame != null) {
                             outputBuffer.position(bufferInfo.offset)
                             outputBuffer.get(frame.buffer, 0, bufferInfo.size)
                             frame.length = bufferInfo.size
@@ -289,7 +282,10 @@ class H264Encoder(
                             if (frameCount % 60 == 0) Log.w(tag, "Frame pool exhausted at drain count $frameCount")
                         }
                     }
-                    enc.releaseOutputBuffer(outputBufferIndex, false)
+                  } finally {
+                    // Always hand the buffer back, otherwise the codec stalls once its output buffers run out
+                    try { enc.releaseOutputBuffer(outputBufferIndex, false) } catch (_: Exception) {}
+                  }
                 } else {
                     timeoutCount++
                     if (timeoutCount % 100 == 0) {
@@ -334,35 +330,6 @@ class H264Encoder(
                 Log.d(tag, "Requested dynamic I-Frame sync")
             } catch (e: Exception) {
                 Log.e(tag, "Failed to request sync frame", e)
-            }
-        }
-    }
-
-    /**
-     * Restart encoder with corrected FPS to match actual camera output.
-     * This fixes SPS VUI timing info and rate control for the real frame rate.
-     */
-    fun restartWithFps(newFps: Int): Boolean {
-        synchronized(encoderLock) {
-            if (newFps == framerate) return true
-            Log.d(tag, "Restarting encoder: FPS $framerate -> $newFps")
-            running.set(false)
-        }
-        // Join drain thread outside lock to avoid deadlock
-        try { drainThread?.join(500) } catch (_: Exception) {}
-        synchronized(encoderLock) {
-            try { encoder?.stop(); encoder?.release() } catch (_: Exception) {}
-            encoder = null
-            framerate = newFps
-            frameProvider.clearFilledQueue()
-            running.set(true)
-            initEncoder(inputSurface)
-            if (encoder != null) {
-                startDrainThread()
-                return true
-            } else {
-                running.set(false)
-                return false
             }
         }
     }

@@ -6,7 +6,7 @@ import os
 
 class H264Encoder {
     private var session: VTCompressionSession?
-    var lock = os_unfair_lock()
+    let lock = NSLock()
     
     fileprivate var callback: ((Data, Bool, Int64) -> Void)?
     
@@ -15,20 +15,20 @@ class H264Encoder {
     fileprivate var _vps: Data?
     
     var sps: Data? {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
+        lock.lock()
+        defer { lock.unlock() }
         return _sps
     }
     
     var pps: Data? {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
+        lock.lock()
+        defer { lock.unlock() }
         return _pps
     }
     
     var vps: Data? {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
+        lock.lock()
+        defer { lock.unlock() }
         return _vps
     }
     
@@ -37,8 +37,8 @@ class H264Encoder {
     fileprivate var _currentCodec: String = ""
     
     var currentCodec: String {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
+        lock.lock()
+        defer { lock.unlock() }
         return _currentCodec
     }
 
@@ -48,8 +48,8 @@ class H264Encoder {
     fileprivate var _currentFps: Double = 0.0
     
     var currentFps: Double {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
+        lock.lock()
+        defer { lock.unlock() }
         return _currentFps
     }
 
@@ -57,28 +57,28 @@ class H264Encoder {
     private var _forceKeyframe: Bool = false
 
     func requestKeyframe() {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
+        lock.lock()
+        defer { lock.unlock() }
         _forceKeyframe = true
     }
     
     func updateDynamicBitrate(bps: Int) {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         let activeSession = session
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
         guard let session = activeSession else { return }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
     }
     
     func setCallback(_ callback: @escaping (Data, Bool, Int64) -> Void) {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
+        lock.lock()
+        defer { lock.unlock() }
         self.callback = callback
     }
     
     func configure(width: Int32, height: Int32, codec: String, fps: Int, bitrateMbps: Int, gop: Int) {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
+        lock.lock()
+        defer { lock.unlock() }
         
         if session != nil && currentWidth == width && currentHeight == height && _currentCodec == codec {
             // Already configured for same dimensions/codec. We can adjust bitrate/FPS/GOP dynamically.
@@ -167,9 +167,9 @@ class H264Encoder {
     }
     
     func encode(pixelBuffer: CVPixelBuffer, timestampUs: Int64) {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         guard let session = session else {
-            os_unfair_lock_unlock(&lock)
+            lock.unlock()
             return
         }
         
@@ -183,7 +183,7 @@ class H264Encoder {
             let props: [CFString: Any] = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue]
             frameProperties = props as CFDictionary
         }
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
         
         let status = VTCompressionSessionEncodeFrame(
             session,
@@ -201,8 +201,8 @@ class H264Encoder {
     }
     
     func stop() {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
+        lock.lock()
+        defer { lock.unlock() }
         stopLocked()
     }
     
@@ -289,11 +289,11 @@ private let compressionCallback: VTCompressionOutputCallback = { (
                 
                 if vpsStatus == noErr, spsStatus == noErr, ppsStatus == noErr,
                    let vpsPtr = vpsPointer, let spsPtr = spsPointer, let ppsPtr = ppsPointer {
-                    os_unfair_lock_lock(&encoder.lock)
+                    encoder.lock.lock()
                     encoder._vps = Data(bytes: vpsPtr, count: vpsSize)
                     encoder._sps = Data(bytes: spsPtr, count: spsSize)
                     encoder._pps = Data(bytes: ppsPtr, count: ppsSize)
-                    os_unfair_lock_unlock(&encoder.lock)
+                    encoder.lock.unlock()
                 }
             }
         } else {
@@ -316,10 +316,10 @@ private let compressionCallback: VTCompressionOutputCallback = { (
             
             if spsStatus == noErr, ppsStatus == noErr,
                let spsPtr = spsPointer, let ppsPtr = ppsPointer {
-                os_unfair_lock_lock(&encoder.lock)
+                encoder.lock.lock()
                 encoder._sps = Data(bytes: spsPtr, count: spsSize)
                 encoder._pps = Data(bytes: ppsPtr, count: ppsSize)
-                os_unfair_lock_unlock(&encoder.lock)
+                encoder.lock.unlock()
             }
         }
     }
@@ -350,12 +350,12 @@ private let compressionCallback: VTCompressionOutputCallback = { (
     let startCode = Data([0x00, 0x00, 0x00, 0x01])
     
     if isKeyFrame {
-        os_unfair_lock_lock(&encoder.lock)
+        encoder.lock.lock()
         let localSps = encoder._sps
         let localPps = encoder._pps
         let localVps = encoder._vps
         let isH265 = (encoder._currentCodec.lowercased() == "h265")
-        os_unfair_lock_unlock(&encoder.lock)
+        encoder.lock.unlock()
         
         if isH265 {
             if let vps = localVps, let sps = localSps, let pps = localPps {
@@ -392,7 +392,7 @@ private let compressionCallback: VTCompressionOutputCallback = { (
     }
     
     // Update FPS counter
-    os_unfair_lock_lock(&encoder.lock)
+    encoder.lock.lock()
     encoder.frameCount += 1
     let now = CACurrentMediaTime()
     if encoder.lastFpsTimestamp == 0 {
@@ -406,7 +406,7 @@ private let compressionCallback: VTCompressionOutputCallback = { (
     }
     let cb = encoder.callback
     let totalFrames = encoder.frameCount
-    os_unfair_lock_unlock(&encoder.lock)
+    encoder.lock.unlock()
 
     // Log every 30 frames (~1/sec at 30fps) to confirm encoder is producing output
     if totalFrames % 30 == 0 {

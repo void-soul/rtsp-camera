@@ -19,7 +19,8 @@ class RTCPSender(
     private val preCreatedSocket: DatagramSocket? = null
 ) {
     // Adaptive bitrate: callback with fraction lost (0-255, where 255 = 100%)
-    var onPacketLoss: ((fractionLost: Int) -> Unit)? = null
+    // Invoked for every Receiver Report, including fractionLost == 0, so ABR can also recover.
+    @Volatile var onPacketLoss: ((fractionLost: Int) -> Unit)? = null
     private val tag = "RTCPSender"
     private val running = AtomicBoolean(false)
     private var socket: DatagramSocket? = null
@@ -41,7 +42,13 @@ class RTCPSender(
 
     fun start() {
         running.set(true)
-        socket = preCreatedSocket ?: DatagramSocket()
+        socket = try {
+            preCreatedSocket ?: DatagramSocket()
+        } catch (e: Exception) {
+            Log.w(tag, "Cannot open RTCP socket: ${e.message}")
+            running.set(false)
+            return
+        }
         socket?.soTimeout = 1000 // 1s timeout for receive loop
 
         Thread({
@@ -49,14 +56,14 @@ class RTCPSender(
             while (running.get()) {
                 try {
                     sendSenderReport()
-                    receiveRTCP()
                 } catch (e: Exception) {
                     if (running.get()) Log.w(tag, "RTCP error: ${e.message}")
                 }
-                // Wait for next interval, checking running flag every 100ms
+                // Until the next SR is due, keep reading Receiver Reports (each receive
+                // blocks at most soTimeout = 1s) so loss feedback is never stale.
                 val waitEnd = System.currentTimeMillis() + SR_INTERVAL_MS
                 while (running.get() && System.currentTimeMillis() < waitEnd) {
-                    try { Thread.sleep(100) } catch (e: InterruptedException) { break }
+                    receiveRTCP()
                 }
             }
             Log.d(tag, "RTCP sender stopped")
@@ -144,7 +151,9 @@ class RTCPSender(
             } else {
                 recvPacket?.setData(recvBuffer, 0, recvBuffer.size)
             }
-            socket?.receive(recvPacket)
+            val s = socket
+            if (s == null) { Thread.sleep(200); return }
+            s.receive(recvPacket)
 
             val len = recvPacket?.length ?: 0
             if (len >= 8) {
@@ -152,16 +161,16 @@ class RTCPSender(
                 // Parse RR (type 201) for ABR: extract fraction lost from first report block
                 if (pt == 201 && len >= 32) {
                     val fractionLost = recvBuffer[12].toInt() and 0xFF
-                    if (fractionLost > 0) {
-                        Log.d(tag, "RTCP RR: fraction lost=$fractionLost/256")
-                        onPacketLoss?.invoke(fractionLost)
-                    }
+                    if (fractionLost > 0) Log.d(tag, "RTCP RR: fraction lost=$fractionLost/256")
+                    onPacketLoss?.invoke(fractionLost)
                 }
             }
         } catch (e: java.net.SocketTimeoutException) {
             // Expected when no data available within timeout
         } catch (e: Exception) {
             if (running.get()) Log.w(tag, "Receive RTCP error: ${e.message}")
+            // Avoid a busy loop if the socket is broken
+            try { Thread.sleep(200) } catch (_: InterruptedException) {}
         }
     }
 }

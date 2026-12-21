@@ -147,6 +147,14 @@ class StreamManager: NSObject, ObservableObject {
         guard !isServerRunning else { return }
 
         let settings = SettingsManager.shared
+        // The encoder and the camera must agree on the size: never encode a resolution the
+        // current camera cannot deliver (e.g. a saved 12MP / 4:3 choice).
+        let caps = cameraManager.cameraCaps
+        if !caps.supports(settings.resolution) {
+            let fallback = caps.defaultResolution.resolutionKey
+            cameraManager.log("Saved resolution \(settings.resolution) not supported, streaming at \(fallback)")
+            settings.resolution = fallback
+        }
         let ip = Utils.getIPAddress()
         streamUrl = "rtsp://\(ip):\(settings.rtspPort)\(settings.rtspPath)"
         print("[RTSPCamera] startServer called, URL: \(streamUrl)")

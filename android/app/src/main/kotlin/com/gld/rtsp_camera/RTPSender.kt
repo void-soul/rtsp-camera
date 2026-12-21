@@ -23,8 +23,8 @@ class RTPSender(
     private val running = AtomicBoolean(false)
     private val isTcp = tcpOutputStream != null
     private val isH265 = videoCodec == "h265"
+    @Volatile
     private var socket: DatagramSocket? = null
-    private var ownsSocket = true
 
     @Volatile
     var totalSentFrames = 0L
@@ -77,21 +77,43 @@ class RTPSender(
         sentCodecConfig = false
     }
 
+    @Volatile
+    private var packetLossCallback: ((Int) -> Unit)? = null
+
+    /** May be called before start(): the RTCP listener reads it when each report arrives. */
     fun setPacketLossCallback(cb: (Int) -> Unit) {
-        // Will be set on rtcpSender after start
-        rtcpSender?.onPacketLoss = cb
+        packetLossCallback = cb
     }
+
+    /** Called (throttled to 1/s) whenever the client proves it is alive: RTCP report or TCP delivery. */
+    @Volatile
+    var onClientActivity: (() -> Unit)? = null
+    private var lastActivityNotifyMs = 0L
+
+    private fun notifyActivity() {
+        val now = System.currentTimeMillis()
+        if (now - lastActivityNotifyMs >= 1000) {
+            lastActivityNotifyMs = now
+            onClientActivity?.invoke()
+        }
+    }
+
+    /** Set once stop() has been called; a stopped sender can never be (re)started. */
+    private val stopped = AtomicBoolean(false)
 
     fun start() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+        if (stopped.get()) return
         running.set(true)
         if (!isTcp) {
-            if (preCreatedSocket != null) {
-                socket = preCreatedSocket
-                ownsSocket = false
-            } else {
-                socket = DatagramSocket()
-                ownsSocket = true
+            // The sender owns the session's sockets once PLAY has started, including the
+            // ones pre-created at SETUP, and closes them in stop().
+            socket = try {
+                preCreatedSocket ?: DatagramSocket()
+            } catch (e: Exception) {
+                Log.e(tag, "Cannot open RTP socket: ${e.message}")
+                running.set(false)
+                return
             }
             // Enlarge send buffer and set low-delay TOS for UDP
             try {
@@ -99,39 +121,59 @@ class RTPSender(
                 socket?.trafficClass = 0x10 // IPTOS_LOWDELAY
             } catch (e: Exception) { Log.w(tag, "Socket tuning failed: ${e.message}") }
             Log.d(tag, "RTP sender started to ${clientAddress.hostAddress}:$clientPort (local port: ${socket?.localPort})")
-            rtcpSender = RTCPSender(clientAddress, clientPort + 1, ssrc, clockRate, rtcpSocket)
-            rtcpSender?.start()
+            rtcpSender = RTCPSender(clientAddress, clientPort + 1, ssrc, clockRate, rtcpSocket).also {
+                it.onPacketLoss = { fractionLost ->
+                    onClientActivity?.invoke()
+                    packetLossCallback?.invoke(fractionLost)
+                }
+                it.start()
+            }
+            // stop() may have run while we were starting; make sure nothing is left open
+            if (stopped.get()) { stop(); return }
         } else {
+            // SimpleRTSPServer writes the PLAY response before starting the sender, so RTP
+            // data can never precede it on the interleaved connection.
             Log.d(tag, "RTP sender started TCP interleaved channel $tcpChannel to ${clientAddress.hostAddress}")
-            // Ensure RTSP PLAY response is sent before we start writing RTP data
-            Thread.sleep(100)
         }
 
         var sentFrameCount = 0
-        try {
-            while (running.get()) {
-                val frame = frameProvider.getFrameBlocking(1000)
-                if (frame != null) {
-                    sendH264Frame(frame)
-                    sentFrameCount++
-                    if (sentFrameCount <= 5 || sentFrameCount % 300 == 0) {
-                        Log.d(tag, "Sent frame #$sentFrameCount: size=${frame.length}, pts=${frame.presentationTimeUs}")
-                    }
-                    frameProvider.recycleFrame(frame)
-                }
+        while (running.get()) {
+            val frame: NativeFrame? = try {
+                frameProvider.getFrameBlocking(1000)
+            } catch (e: InterruptedException) {
+                break
             }
-        } catch (e: Exception) {
-            Log.e(tag, "RTP sender thread crashed after $sentFrameCount frames", e)
+            if (frame == null) continue
+            try {
+                sendH264Frame(frame)
+                sentFrameCount++
+                if (sentFrameCount <= 5 || sentFrameCount % 300 == 0) {
+                    Log.d(tag, "Sent frame #$sentFrameCount: size=${frame.length}, pts=${frame.presentationTimeUs}")
+                }
+            } catch (e: java.io.IOException) {
+                // TCP connection is gone; the RTSP session teardown will clean up
+                Log.w(tag, "TCP write failed, stopping sender: ${e.message}")
+                running.set(false)
+            } catch (e: Exception) {
+                // One bad frame must not kill the stream
+                Log.e(tag, "Failed to send frame #$sentFrameCount", e)
+            } finally {
+                frameProvider.recycleFrame(frame)
+            }
         }
         Log.d(tag, "RTP sender loop exiting (sent $sentFrameCount frames)")
     }
 
     fun stop() {
+        stopped.set(true)
         running.set(false)
         rtcpSender?.stop()
         rtcpSender = null
-        if (!isTcp && ownsSocket) {
-            socket?.close()
+        if (!isTcp) {
+            try { socket?.close() } catch (_: Exception) {}
+            // Also close sockets handed over at SETUP if start() never ran
+            try { preCreatedSocket?.close() } catch (_: Exception) {}
+            try { rtcpSocket?.close() } catch (_: Exception) {}
         }
         socket = null
         Log.d(tag, "RTP sender stopped")
@@ -212,11 +254,6 @@ class RTPSender(
 
         // Flush any batched TCP data at frame boundary
         flushTcpBatch()
-
-        // Pacing: for large I-frames, spread packets to avoid burst loss
-        if (!isTcp && packetCount > 10) {
-            Thread.sleep(0, 500_000)
-        }
 
         if (frame.presentationTimeUs <= 0) {
             timestamp = (timestamp + frameIntervalTicks) and 0xFFFFFFFFL
@@ -468,6 +505,7 @@ class RTPSender(
                 output.write(tcpBatchBuffer, 0, tcpBatchLen)
                 output.flush()
             }
+            notifyActivity()
             tcpTotalBytes += tcpBatchLen
             val now = System.currentTimeMillis()
             if (now - tcpLastLogTime > 5000 && tcpTotalBytes > 0) {

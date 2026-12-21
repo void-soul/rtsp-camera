@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# End-to-end smoke test on an Android emulator (run by CI inside android-emulator-runner).
+# Installs the debug APK, starts streaming via the debug-only autostart extra, then pulls
+# the RTSP stream over TCP with ffmpeg twice (the second pull checks that a new client is
+# accepted after the first one disconnects). Fails if too few video frames arrive.
+set -uo pipefail
+
+APK="${1:-android/app/build/outputs/apk/debug/app-debug.apk}"
+PKG=com.gld.rtsp_camera
+PORT=9527
+URL="rtsp://127.0.0.1:${PORT}/live"
+OUT=smoke-out
+MIN_FRAMES=30
+mkdir -p "$OUT"
+
+fail() {
+  echo "::error::$1"
+  adb exec-out screencap -p > "$OUT/screen.png" 2>/dev/null || true
+  adb logcat -d > "$OUT/logcat.txt" 2>/dev/null || true
+  exit 1
+}
+
+adb wait-for-device
+adb install -r -g "$APK" || fail "APK install failed"
+adb shell appops set "$PKG" RUN_IN_BACKGROUND allow || true
+adb logcat -c || true
+adb forward "tcp:${PORT}" "tcp:${PORT}" || fail "adb forward failed"
+
+adb shell am start -W -n "$PKG/.MainActivity" --ez com.gld.rtsp_camera.AUTOSTART true \
+  || fail "Activity did not start"
+
+# Wait for the RTSP server to answer OPTIONS (up to ~60 s)
+ready=0
+for i in $(seq 1 30); do
+  if printf 'OPTIONS %s RTSP/1.0\r\nCSeq: 1\r\n\r\n' "$URL" | timeout 3 nc 127.0.0.1 "$PORT" 2>/dev/null | grep -q "RTSP/1.0 200"; then
+    ready=1; break
+  fi
+  sleep 2
+done
+[ "$ready" = 1 ] || fail "RTSP server never answered OPTIONS on port $PORT"
+echo "RTSP server is up"
+
+pull() {
+  local n=$1
+  timeout 90 ffmpeg -hide_banner -loglevel warning -rtsp_transport tcp -i "$URL" \
+    -t 10 -map 0:v:0 -c copy -y "$OUT/pull$n.mkv" || fail "ffmpeg pull #$n failed"
+  local frames
+  frames=$(ffprobe -v error -select_streams v:0 -count_packets \
+    -show_entries stream=codec_name,width,height,nb_read_packets -of csv=p=0 "$OUT/pull$n.mkv")
+  echo "Pull #$n: codec,width,height,frames = $frames"
+  local count=${frames##*,}
+  [ "${count:-0}" -ge "$MIN_FRAMES" ] || fail "Pull #$n received only ${count:-0} video frames"
+}
+
+pull 1
+sleep 3
+pull 2
+
+adb logcat -d > "$OUT/logcat.txt" || true
+echo "Smoke test passed"
