@@ -70,7 +70,7 @@ Settings UI                        Low-latency Queue (capacity 5)
 
 - **Frame pool** — Pre-allocated buffer pools avoid GC/ARC pressure during streaming (10 × 2MB video buffers, reusable NALU arrays)
 - **Low-latency queue** — Frame provider uses capacity-5 blocking queue (~167 ms at 30 FPS); overflow triggers keyframe request
-- **FPS auto-detection** — Automatically detects actual camera FPS; restarts encoder if below target to fix SPS VUI timing
+- **Adaptive bitrate** — RTCP Receiver Reports lower the bitrate on packet loss and restore it once the network is clean
 - **Dynamic parameters** — Bitrate, FPS, GOP adjustable during active stream without restart
 - **Frame-level backpressure** — `DispatchSemaphore(value: 4)` on iOS; `BlockingQueue` + synchronous socket writes on Android
 - **TCP micro-pacing** — Per-packet 80 µs spacing to prevent burst delivery over NWConnection (iOS)
@@ -144,9 +144,10 @@ No unit tests configured yet.
 
 GitHub Actions (`.github/workflows/build.yml`):
 - Triggers on push to `main`/`master`, pull requests, and manual dispatch
-- **Android**: Builds release APK on `ubuntu-latest`
-- **iOS**: Builds unsigned IPA on `macos-14` with Xcode 15.4
-- **Release**: Creates GitHub release with APK and IPA artifacts on push to main
+- **Android**: Runs unit tests, then builds a signed release APK on `ubuntu-latest` (debug APK for pull requests or when signing secrets are missing)
+- **iOS**: Builds an unsigned IPA on `macos-14` with Xcode 15.4
+- Every run uploads the APK/IPA as workflow artifacts
+- **Release**: Pushing a version tag creates a GitHub release: `git tag v1.1.0 && git push origin v1.1.0`
 
 ## Platform Differences
 

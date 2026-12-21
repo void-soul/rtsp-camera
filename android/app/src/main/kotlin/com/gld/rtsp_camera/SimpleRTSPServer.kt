@@ -5,6 +5,7 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.DatagramSocket
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
@@ -19,8 +20,15 @@ class SimpleRTSPServer(
     private val audioEnabled: Boolean,
     private val videoCodec: String = "h264"
 ) {
+    companion object {
+        /** A session with no RTSP request, RTCP report or successful TCP write for this long is considered dead. */
+        const val STALE_SESSION_MS = 60_000L
+        /** Advertised in the Session header so clients send keep-alives in time (RFC 2326 §12.37). */
+        const val SESSION_TIMEOUT_S = 60
+    }
+
     private val tag = "SimpleRTSPServer"
-    private var serverSocket: ServerSocket? = null
+    @Volatile private var serverSocket: ServerSocket? = null
     private val running = AtomicBoolean(false)
     private val clients = ConcurrentHashMap<String, RTSPSession>()
 
@@ -33,6 +41,7 @@ class SimpleRTSPServer(
     private var onStopStreaming: (() -> Unit)? = null
     private var onClientChange: ((ip: String?) -> Unit)? = null
     private var onTransportNegotiated: ((transport: String) -> Unit)? = null
+    private var onServerError: ((message: String) -> Unit)? = null
 
     fun setSessionCallback(callback: (java.net.InetAddress, Int, Int, DatagramSocket?, DatagramSocket?, DatagramSocket?, DatagramSocket?, OutputStream?, Int, Int) -> Unit) {
         onSessionPlay = callback
@@ -48,54 +57,96 @@ class SimpleRTSPServer(
         onTransportNegotiated = callback
     }
 
+    /** Called (from a background thread) when the server cannot listen, e.g. the port is taken. */
+    fun setErrorCallback(callback: (String) -> Unit) {
+        onServerError = callback
+    }
+
+    /** Record that the current client is alive (RTCP report received, TCP data delivered). */
+    fun markClientAlive() {
+        val now = System.currentTimeMillis()
+        for (s in clients.values) s.lastActivityMs = now
+    }
+
     fun start() {
-        if (running.get()) return
-        running.set(true)
-        Thread {
-            try {
-                serverSocket = ServerSocket(port)
-                serverSocket?.reuseAddress = true
-                Log.d(tag, "RTSP server started on port $port")
-                while (running.get()) {
-                    val client = serverSocket?.accept() ?: break
-                    client.tcpNoDelay = true // Disable Nagle for low-latency TCP interleaved
-                    try {
-                        client.sendBufferSize = 512 * 1024 // Enlarge send buffer for high-bitrate video
-                    } catch (e: Exception) {
-                        Log.w(tag, "Failed to set TCP send buffer size: ${e.message}")
-                    }
-                    val sessionId = "${client.inetAddress.hostAddress}:${client.port}"
-                    Log.d(tag, "New RTSP connection: $sessionId")
-
-                    // Single client enforcement: reject if already serving a client
-                    if (clients.isNotEmpty()) {
-                        Log.w(tag, "Rejecting $sessionId — single client limit reached")
-                        try {
-                            val out = client.getOutputStream()
-                            out.write("RTSP/1.0 453 Not Enough Bandwidth\r\nCSeq: 0\r\n\r\n".toByteArray())
-                            out.flush()
-                            client.close()
-                        } catch (e: Exception) {}
-                        continue
-                    }
-
-                    onClientChange?.invoke(client.inetAddress.hostAddress)
-                    val session = RTSPSession(client, sessionId)
-                    clients[sessionId] = session
-                    Thread { session.handle() }.start()
+        if (!running.compareAndSet(false, true)) return
+        Thread({
+            val ss = try {
+                // SO_REUSEADDR must be set before bind, otherwise a quick stop/start fails with EADDRINUSE
+                ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(port))
                 }
             } catch (e: Exception) {
-                if (running.get()) Log.e(tag, "Server loop error", e)
-            } finally {
-                stop()
+                Log.e(tag, "Cannot listen on port $port", e)
+                running.set(false)
+                onServerError?.invoke("Port $port: ${e.message}")
+                return@Thread
             }
-        }.start()
+            serverSocket = ss
+            if (!running.get()) { try { ss.close() } catch (_: Exception) {}; return@Thread }
+            Log.d(tag, "RTSP server started on port $port")
+            while (running.get()) {
+                val client = try {
+                    ss.accept()
+                } catch (e: Exception) {
+                    if (!running.get()) break
+                    // Transient accept failure (e.g. too many open files): keep serving
+                    Log.w(tag, "accept() failed: ${e.message}")
+                    try { Thread.sleep(200) } catch (_: InterruptedException) { break }
+                    continue
+                }
+                try {
+                    acceptClient(client)
+                } catch (e: Exception) {
+                    Log.w(tag, "Failed to set up client: ${e.message}")
+                    try { client.close() } catch (_: Exception) {}
+                }
+            }
+            Log.d(tag, "RTSP accept loop exited")
+        }, "RTSPServer").start()
+    }
+
+    private fun acceptClient(client: Socket) {
+        client.tcpNoDelay = true // Disable Nagle for low-latency TCP interleaved
+        try {
+            client.sendBufferSize = 512 * 1024 // Enlarge send buffer for high-bitrate video
+        } catch (e: Exception) {
+            Log.w(tag, "Failed to set TCP send buffer size: ${e.message}")
+        }
+        val sessionId = "${client.inetAddress.hostAddress}:${client.port}"
+        Log.d(tag, "New RTSP connection: $sessionId")
+
+        // Single client: a live client keeps the stream, but a client that vanished without
+        // TEARDOWN (Wi-Fi dropped, player killed) must not lock everyone out forever.
+        val existing = clients.values.firstOrNull()
+        if (existing != null) {
+            val idleMs = System.currentTimeMillis() - existing.lastActivityMs
+            if (idleMs > STALE_SESSION_MS) {
+                Log.w(tag, "Evicting stale session ${existing.id} (idle ${idleMs}ms) for $sessionId")
+                existing.close()
+            } else {
+                Log.w(tag, "Rejecting $sessionId — single client limit reached")
+                try {
+                    val out = client.getOutputStream()
+                    out.write("RTSP/1.0 453 Not Enough Bandwidth\r\nCSeq: 0\r\n\r\n".toByteArray())
+                    out.flush()
+                } catch (_: Exception) {}
+                try { client.close() } catch (_: Exception) {}
+                return
+            }
+        }
+
+        onClientChange?.invoke(client.inetAddress.hostAddress)
+        val session = RTSPSession(client, sessionId)
+        clients[sessionId] = session
+        Thread({ session.handle() }, "RTSPSession").start()
     }
 
     fun stop() {
-        if (!running.get()) return
-        running.set(false)
+        if (!running.getAndSet(false)) return
         try { serverSocket?.close() } catch (e: Exception) {}
+        serverSocket = null
         disconnectAllClients()
         Log.d(tag, "RTSP server stopped")
     }
@@ -113,16 +164,27 @@ class SimpleRTSPServer(
     }
 
     /**
-     * 分配一对连续的 RTP/RTCP 端口
+     * 分配一对连续的 RTP/RTCP 端口并打开对应 Socket。端口被占用时尝试下一对。
      */
-    private fun allocateRtpPortPair(): Int {
-        var port = nextRtpPort.getAndAdd(2)
-        // 确保端口不超过 60000
-        if (port > 60000) {
-            nextRtpPort.set(50000)
-            port = nextRtpPort.getAndAdd(2)
+    private fun openRtpSocketPair(): Pair<DatagramSocket, DatagramSocket>? {
+        repeat(20) {
+            var port = nextRtpPort.getAndAdd(2)
+            // 确保端口不超过 60000
+            if (port > 60000) {
+                nextRtpPort.set(50000)
+                port = nextRtpPort.getAndAdd(2)
+            }
+            var rtp: DatagramSocket? = null
+            try {
+                rtp = DatagramSocket(port).apply { sendBufferSize = 256 * 1024 }
+                val rtcp = DatagramSocket(port + 1)
+                return Pair(rtp, rtcp)
+            } catch (e: Exception) {
+                try { rtp?.close() } catch (_: Exception) {}
+                Log.w(tag, "RTP port pair $port-${port + 1} unavailable: ${e.message}")
+            }
         }
-        return port
+        return null
     }
 
     /**
@@ -134,13 +196,14 @@ class SimpleRTSPServer(
         return (1..8).map { chars[rng.nextInt(chars.length)] }.joinToString("")
     }
 
-    inner class RTSPSession(val socket: Socket, private val sessionId: String) {
+    inner class RTSPSession(val socket: Socket, val id: String) {
+        @Volatile var lastActivityMs = System.currentTimeMillis()
         private var cSeq = 0
         private var clientVideoPort = 0
         private var clientAudioPort = 0
-        private var isPlaying = false
+        @Volatile private var isPlaying = false
         private var rtspSessionId = generateSessionId()
-        private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+        private val closed = AtomicBoolean(false)
 
         // 在 SETUP 时预创建 RTP/RTCP Socket，以便在 Transport 头中报告正确的 server_port
         private var videoRtpSocket: DatagramSocket? = null
@@ -153,20 +216,32 @@ class SimpleRTSPServer(
         private var videoTcpChannel = 0
         private var audioTcpChannel = 2
 
+        /** Work that must run only after the current response has been written (PLAY). */
+        private var afterResponse: (() -> Unit)? = null
+
         fun handle() {
             try {
                 val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
                 val output = socket.getOutputStream()
                 while (running.get() && !socket.isClosed) {
                     val request = readRequest(reader) ?: break
+                    lastActivityMs = System.currentTimeMillis()
                     val response = processRequest(request)
-                    synchronized(output) {
-                        output.write(response.toByteArray())
-                        output.flush()
+                    if (!socket.isClosed) {
+                        synchronized(output) {
+                            output.write(response.toByteArray())
+                            output.flush()
+                        }
+                    }
+                    // Start RTP only once the client has the PLAY response, so interleaved
+                    // RTP data can never arrive before it.
+                    afterResponse?.let { action ->
+                        afterResponse = null
+                        action()
                     }
                 }
             } catch (e: Exception) {
-                Log.d(tag, "Session $sessionId error: ${e.message}")
+                Log.d(tag, "Session $id error: ${e.message}")
             } finally {
                 close()
             }
@@ -174,16 +249,31 @@ class SimpleRTSPServer(
 
         private fun readRequest(reader: BufferedReader): String? {
             val lines = mutableListOf<String>()
-            var line: String?
+            var contentLength = 0
             while (true) {
-                line = reader.readLine() ?: return null
-                if (line.isEmpty()) break
+                val line = reader.readLine() ?: return null
+                if (line.isEmpty()) {
+                    if (lines.isEmpty()) continue // tolerate stray CRLF between requests
+                    break
+                }
                 lines.add(line)
                 if (line.startsWith("CSeq:", ignoreCase = true)) {
                     cSeq = line.substringAfter(":").trim().toIntOrNull() ?: 0
+                } else if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                    contentLength = line.substringAfter(":").trim().toIntOrNull() ?: 0
                 }
             }
-            return if (lines.isEmpty()) null else lines.joinToString("\r\n")
+            // Consume a request body (e.g. GET_PARAMETER/SET_PARAMETER) so it is not parsed as the next request
+            if (contentLength > 0) {
+                val body = CharArray(contentLength)
+                var read = 0
+                while (read < contentLength) {
+                    val n = reader.read(body, read, contentLength - read)
+                    if (n < 0) return null
+                    read += n
+                }
+            }
+            return lines.joinToString("\r\n")
         }
 
         private fun processRequest(request: String): String {
@@ -200,13 +290,13 @@ class SimpleRTSPServer(
                 "DESCRIBE" -> {
                     onStartStreaming?.invoke()
                     val sdp = buildSDP()
-                    buildResponse("200 OK", "Content-Type: application/sdp\r\nContent-Length: ${sdp.length}", sdp)
+                    buildResponse("200 OK", "Content-Base: rtsp://${socket.localAddress.hostAddress}:$port$path/\r\nContent-Type: application/sdp\r\nContent-Length: ${sdp.toByteArray().size}", sdp)
                 }
                 "SETUP" -> {
                     val transport = lines.find { it.startsWith("Transport:", true) } ?: ""
                     val isTcpRequest = transport.contains("TCP", ignoreCase = true) || transport.contains("interleaved", ignoreCase = true)
-                    val portMatch = Regex("client_port=(\\d+)-(\\d+)").find(transport)
-                    val rtpPort = portMatch?.groupValues?.get(1)?.toInt() ?: 0
+                    val portMatch = Regex("client_port=(\\d+)(?:-(\\d+))?").find(transport)
+                    val rtpPort = portMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
 
                     if (isTcpRequest) {
                         if (!useTcp) {
@@ -216,7 +306,7 @@ class SimpleRTSPServer(
                         // If we were already playing over UDP, allow re-PLAY with new transport
                         if (isPlaying) isPlaying = false
                         // Parse interleaved channels from Transport header, default to 0-1 for video, 2-3 for audio
-                        val interleavedMatch = Regex("interleaved=(\\d+)-(\\d+)").find(transport)
+                        val interleavedMatch = Regex("interleaved=(\\d+)(?:-(\\d+))?").find(transport)
                         if (interleavedMatch != null && url.contains("track0")) {
                             videoTcpChannel = interleavedMatch.groupValues[1].toInt()
                         } else if (interleavedMatch != null && url.contains("track1")) {
@@ -227,61 +317,75 @@ class SimpleRTSPServer(
                         onTransportNegotiated?.invoke("UDP")
                     }
 
-                    var serverPortRange = "50000-50001"
+                    var serverPortRange: String? = null
                     if (url.contains("track0")) {
                         clientVideoPort = rtpPort
                         if (!useTcp) {
-                            try {
-                                val allocated = allocateRtpPortPair()
-                                videoRtpSocket = DatagramSocket(allocated).apply { sendBufferSize = 256 * 1024 }
-                                videoRtcpSocket = DatagramSocket(allocated + 1)
-                                serverPortRange = "$allocated-${allocated + 1}"
-                                Log.d(tag, "Video SETUP: client port $rtpPort, server port $allocated-${allocated + 1}")
-                            } catch (e: Exception) {
-                                Log.e(tag, "Failed to create video RTP/RTCP sockets", e)
+                            // A repeated SETUP replaces the previous sockets instead of leaking them
+                            closeQuietly(videoRtpSocket, videoRtcpSocket)
+                            val pair = openRtpSocketPair()
+                            videoRtpSocket = pair?.first
+                            videoRtcpSocket = pair?.second
+                            if (pair != null) {
+                                serverPortRange = "${pair.first.localPort}-${pair.second.localPort}"
+                                Log.d(tag, "Video SETUP: client port $rtpPort, server port $serverPortRange")
                             }
                         }
                     } else if (url.contains("track1")) {
                         clientAudioPort = rtpPort
                         if (!useTcp) {
-                            try {
-                                val allocated = allocateRtpPortPair()
-                                audioRtpSocket = DatagramSocket(allocated).apply { sendBufferSize = 256 * 1024 }
-                                audioRtcpSocket = DatagramSocket(allocated + 1)
-                                serverPortRange = "$allocated-${allocated + 1}"
-                                Log.d(tag, "Audio SETUP: client port $rtpPort, server port $allocated-${allocated + 1}")
-                            } catch (e: Exception) {
-                                Log.e(tag, "Failed to create audio RTP/RTCP sockets", e)
+                            closeQuietly(audioRtpSocket, audioRtcpSocket)
+                            val pair = openRtpSocketPair()
+                            audioRtpSocket = pair?.first
+                            audioRtcpSocket = pair?.second
+                            if (pair != null) {
+                                serverPortRange = "${pair.first.localPort}-${pair.second.localPort}"
+                                Log.d(tag, "Audio SETUP: client port $rtpPort, server port $serverPortRange")
                             }
                         }
                     }
 
                     if (useTcp) {
                         val ch = if (url.contains("track0")) videoTcpChannel else audioTcpChannel
-                        buildResponse("200 OK", "Transport: RTP/AVP/TCP;unicast;interleaved=$ch-${ch+1}\r\nSession: $rtspSessionId")
+                        buildResponse("200 OK", "Transport: RTP/AVP/TCP;unicast;interleaved=$ch-${ch+1}\r\nSession: $rtspSessionId;timeout=$SESSION_TIMEOUT_S")
+                    } else if (serverPortRange == null) {
+                        Log.e(tag, "No free UDP port pair for SETUP $url")
+                        buildResponse("500 Internal Server Error", "Session: $rtspSessionId")
                     } else {
-                        buildResponse("200 OK", "Transport: RTP/AVP;unicast;client_port=$rtpPort-${rtpPort+1};server_port=$serverPortRange\r\nSession: $rtspSessionId")
+                        buildResponse("200 OK", "Transport: RTP/AVP;unicast;client_port=$rtpPort-${rtpPort+1};server_port=$serverPortRange\r\nSession: $rtspSessionId;timeout=$SESSION_TIMEOUT_S")
                     }
                 }
                 "PLAY" -> {
                     if (!isPlaying) {
                         isPlaying = true
+                        val address = socket.inetAddress
                         if (useTcp) {
                             Log.d(tag, "PLAY TCP: videoCh=$videoTcpChannel, audioCh=$audioTcpChannel")
-                            onSessionPlay?.invoke(socket.inetAddress, 0, 0, null, null, null, null, socket.getOutputStream(), videoTcpChannel, audioTcpChannel)
+                            val out = socket.getOutputStream()
+                            val vCh = videoTcpChannel
+                            val aCh = audioTcpChannel
+                            afterResponse = { onSessionPlay?.invoke(address, 0, 0, null, null, null, null, out, vCh, aCh) }
                         } else {
                             Log.d(tag, "PLAY UDP: vPort=$clientVideoPort, aPort=$clientAudioPort")
-                            onSessionPlay?.invoke(socket.inetAddress, clientVideoPort, clientAudioPort, videoRtpSocket, audioRtpSocket, videoRtcpSocket, audioRtcpSocket, null, 0, 2)
+                            // Ownership of the UDP sockets passes to the RTP senders from here on
+                            val vS = videoRtpSocket; val aS = audioRtpSocket
+                            val vR = videoRtcpSocket; val aR = audioRtcpSocket
+                            val vP = clientVideoPort; val aP = clientAudioPort
+                            videoRtpSocket = null; audioRtpSocket = null
+                            videoRtcpSocket = null; audioRtcpSocket = null
+                            afterResponse = { onSessionPlay?.invoke(address, vP, aP, vS, aS, vR, aR, null, 0, 2) }
                         }
                     }
-                    buildResponse("200 OK", "Session: $rtspSessionId")
+                    buildResponse("200 OK", "Session: $rtspSessionId\r\nRange: npt=0.000-")
                 }
                 "TEARDOWN" -> {
-                    close()
+                    // Reply first; the loop exits because the socket is closed afterwards
+                    afterResponse = { close() }
                     buildResponse("200 OK", "Session: $rtspSessionId")
                 }
-                "GET_PARAMETER" -> buildResponse("200 OK", "Session: $rtspSessionId")
-                else -> buildResponse("200 OK", "Session: $rtspSessionId")
+                // PAUSE is acknowledged but ignored (live source), as before
+                "GET_PARAMETER", "SET_PARAMETER", "PAUSE" -> buildResponse("200 OK", "Session: $rtspSessionId")
+                else -> buildResponse("405 Method Not Allowed", "Allow: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER")
             }
         }
 
@@ -324,7 +428,7 @@ class SimpleRTSPServer(
             val audioSection = if (audioEnabled) {
                 "m=audio 0 RTP/AVP 97\r\n" +
                 "a=rtpmap:97 mpeg4-generic/44100/1\r\n" +
-                "a=fmtp:97 streamtype=5;profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3;config=1210\r\n" +
+                "a=fmtp:97 streamtype=5;profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3;config=1208\r\n" +
                 "a=control:$base/track1\r\n"
             } else {
                 ""
@@ -352,19 +456,20 @@ class SimpleRTSPServer(
             return "RTSP/1.0 $s\r\nCSeq: $cSeq\r\n$h\r\n\r\n$b"
         }
 
+        private fun closeQuietly(vararg sockets: DatagramSocket?) {
+            for (s in sockets) try { s?.close() } catch (_: Exception) {}
+        }
+
         fun close() {
             if (!closed.compareAndSet(false, true)) return
             try {
                 if (!socket.isClosed) socket.close()
             } catch (e: Exception) {}
-            // 关闭 RTP/RTCP Socket（仅当 PLAY 未触发时需要；PLAY 后由 RTPSender 管理）
-            if (!isPlaying) {
-                try { videoRtpSocket?.close() } catch (e: Exception) {}
-                try { audioRtpSocket?.close() } catch (e: Exception) {}
-                try { videoRtcpSocket?.close() } catch (e: Exception) {}
-                try { audioRtcpSocket?.close() } catch (e: Exception) {}
-            }
-            clients.remove(sessionId)
+            // Sockets not yet handed to the RTP senders (PLAY never happened) are closed here;
+            // after PLAY the senders own and close them.
+            closeQuietly(videoRtpSocket, audioRtpSocket, videoRtcpSocket, audioRtcpSocket)
+            videoRtpSocket = null; audioRtpSocket = null; videoRtcpSocket = null; audioRtcpSocket = null
+            clients.remove(id)
             if (clients.isEmpty()) {
                 Log.d(tag, "All clients disconnected, stopping stream")
                 onClientChange?.invoke(null)

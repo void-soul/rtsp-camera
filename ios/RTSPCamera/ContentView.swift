@@ -140,6 +140,8 @@ struct LabelValueView: View {
 struct ContentView: View {
     @ObservedObject private var streamManager = StreamManager.shared
     @ObservedObject private var cameraManager = StreamManager.shared.cameraManager
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var showCameraLog = false
 
     @State private var showCopiedToast = false
     @State private var showNetworkDialog = false
@@ -205,8 +207,11 @@ struct ContentView: View {
                 Color.black.ignoresSafeArea()
             }
 
-            // Layer 2: Center status (when preview off or idle)
-            if !previewEnabled || !cameraManager.isRunning {
+            // Layer 2: Camera status with the reason and a log when the camera is not running;
+            // otherwise the stream address when the preview is turned off.
+            if !cameraManager.isRunning {
+                cameraStatusView
+            } else if !previewEnabled {
                 centerStatusView
             }
 
@@ -285,19 +290,86 @@ struct ContentView: View {
             // Sync the in-memory language table with the persisted preference on launch.
             L.language = SettingsManager.shared.resolvedLanguage
 
-            // Explicitly request video and audio permissions on startup
-            AVCaptureDevice.requestAccess(for: .video) { videoGranted in
-                if videoGranted {
-                    AVCaptureDevice.requestAccess(for: .audio) { _ in
-                        DispatchQueue.main.async {
-                            startCameraPreview()
-                        }
-                    }
-                } else {
-                    print("Camera permission denied")
-                }
+            // Check (and if needed request) camera + microphone permission, reporting
+            // denied/restricted access on screen instead of failing silently.
+            cameraManager.ensureAuthorized(includeAudio: true) { granted in
+                if granted { startCameraPreview() }
             }
         }
+        .onChange(of: scenePhase) { phase in
+            // Coming back from Settings (permission granted) or from another app that held
+            // the camera: bring the camera back without needing a relaunch.
+            if phase == .active && !cameraManager.isRunning && cameraManager.cameraError != nil {
+                cameraManager.retry()
+            }
+        }
+        .onReceive(cameraManager.$cameraCaps) { _ in
+            // The camera may have replaced an unsupported saved resolution; keep RES in sync
+            resolution = SettingsManager.shared.resolution
+        }
+    }
+
+    // MARK: - Camera Status (camera not running: reason, actions, log)
+
+    private var cameraStatusView: some View {
+        VStack(spacing: 12) {
+            if let error = cameraManager.cameraError {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 28))
+                    .foregroundColor(.yellow)
+                Text(error)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(.white)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 520)
+                HStack(spacing: 12) {
+                    if cameraManager.cameraErrorIsPermission {
+                        Button(L.tr("cam_open_settings")) {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    Button(L.tr("cam_retry")) { cameraManager.retry() }
+                        .buttonStyle(.bordered)
+                }
+            } else {
+                ProgressView().tint(.white)
+                Text(L.tr("cam_starting"))
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(0.6))
+            }
+
+            Button(showCameraLog ? L.tr("cam_hide_log") : L.tr("cam_show_log")) {
+                showCameraLog.toggle()
+            }
+            .font(.caption)
+            .foregroundColor(.white.opacity(0.7))
+
+            if showCameraLog {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(cameraManager.diagnostics.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.8))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(8)
+                }
+                .frame(maxWidth: 560, maxHeight: 160)
+                .background(Color.white.opacity(0.08))
+                .cornerRadius(6)
+                Button(L.tr("cam_copy_log")) {
+                    UIPasteboard.general.string = cameraManager.diagnostics.joined(separator: "\n")
+                    showCopiedToast = true
+                }
+                .font(.caption)
+            }
+        }
+        .padding()
     }
 
     // MARK: - Center Status (idle / preview off)

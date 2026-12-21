@@ -28,7 +28,7 @@ class VideoFrameProvider {
     private let queueCapacity: Int
     private var framePool = [NativeFrame]()
     private var filledQueue = [NativeFrame]()
-    private var lock = os_unfair_lock()
+    private let lock = NSLock()
     private let semaphore: DispatchSemaphore
 
     private(set) var totalDroppedFrames: Int = 0
@@ -51,8 +51,8 @@ class VideoFrameProvider {
     /// Allocate buffer pool lazily when streaming starts.
     /// Public entry point: acquires the lock then delegates to `prepareLocked()`.
     func prepare() {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
+        lock.lock()
+        defer { lock.unlock() }
         prepareLocked()
     }
 
@@ -70,8 +70,8 @@ class VideoFrameProvider {
     private var obtainLogCount = 0
     /// Get an empty frame from the pool, or steal/recycle the oldest from the filledQueue if the pool is empty
     func obtainEmptyFrame() -> NativeFrame? {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
+        lock.lock()
+        defer { lock.unlock() }
         if !isPrepared { prepareLocked() }
 
         if let frame = framePool.popLast() {
@@ -102,7 +102,7 @@ class VideoFrameProvider {
     private var addFrameCount = 0
     /// Add a filled frame to the bounded queue
     func addFrame(_ frame: NativeFrame) {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         addFrameCount += 1
         if addFrameCount <= 3 || addFrameCount % 90 == 0 {
             print("[RTSPCamera] VideoFrameProvider: addFrame #\(addFrameCount), len=\(frame.length), queue=\(filledQueue.count)/\(queueCapacity)")
@@ -122,7 +122,7 @@ class VideoFrameProvider {
             }
         }
         filledQueue.append(frame)
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
         semaphore.signal()
     }
 
@@ -130,28 +130,28 @@ class VideoFrameProvider {
     func getFrameBlocking(timeoutMs: Int) -> NativeFrame? {
         let result = semaphore.wait(timeout: .now() + .milliseconds(timeoutMs))
         guard result == .success else { return nil }
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
+        lock.lock()
+        defer { lock.unlock() }
         return filledQueue.isEmpty ? nil : filledQueue.removeFirst()
     }
 
     /// Return a frame to the pool
     func recycleFrame(_ frame: NativeFrame) {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         recycleFrameLocked(frame)
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
     }
 
     /// Drop all queued frames
     func clearFilledQueue() {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         for frame in filledQueue {
             frame.length = 0
             framePool.append(frame)
         }
         filledQueue.removeAll()
         lastKeyframeRequestTime = 0
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
     }
 
     func clear() {
@@ -159,10 +159,10 @@ class VideoFrameProvider {
     }
 
     func resetDroppedFrameStats() {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         totalDroppedFrames = 0
         lastKeyframeRequestTime = 0
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
     }
 
     // MARK: - SPS/PPS/VPS management
@@ -218,7 +218,7 @@ class AudioFrameProvider {
     private let queueCapacity = 100
     private var framePool = [NativeFrame]()
     private var filledQueue = [NativeFrame]()
-    private var lock = os_unfair_lock()
+    private let lock = NSLock()
     private let semaphore: DispatchSemaphore
 
     init() {
@@ -230,8 +230,8 @@ class AudioFrameProvider {
     }
 
     func obtainEmptyFrame() -> NativeFrame? {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
+        lock.lock()
+        defer { lock.unlock() }
         if let frame = framePool.popLast() {
             return frame
         }
@@ -251,7 +251,7 @@ class AudioFrameProvider {
     }
 
     func addFrame(_ frame: NativeFrame) {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         if filledQueue.count >= queueCapacity {
             if let oldest = filledQueue.first {
                 recycleFrameLocked(oldest)
@@ -259,31 +259,31 @@ class AudioFrameProvider {
             }
         }
         filledQueue.append(frame)
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
         semaphore.signal()
     }
 
     func getFrameBlocking(timeoutMs: Int) -> NativeFrame? {
         let result = semaphore.wait(timeout: .now() + .milliseconds(timeoutMs))
         guard result == .success else { return nil }
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
+        lock.lock()
+        defer { lock.unlock() }
         return filledQueue.isEmpty ? nil : filledQueue.removeFirst()
     }
 
     func recycleFrame(_ frame: NativeFrame) {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         recycleFrameLocked(frame)
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
     }
 
     func clear() {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         for frame in filledQueue {
             frame.length = 0
             framePool.append(frame)
         }
         filledQueue.removeAll()
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
     }
 }

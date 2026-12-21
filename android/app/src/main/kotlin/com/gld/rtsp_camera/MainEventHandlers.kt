@@ -2,6 +2,7 @@ package com.gld.rtsp_camera
 
 import android.util.Log
 import android.view.View
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 
 class MainEventHandlers(
@@ -14,49 +15,12 @@ class MainEventHandlers(
 ) {
     fun setupCallbacks() {
         cameraManager.callback = object : CameraManager.Callback {
-            override fun onVideoFrame(data: ByteArray, timestampUs: Long) {
-                streamManager.encodeFrame(data, timestampUs)
-            }
-
-            override fun onFrameSizeMismatch() {
-                val enc = streamManager.getVideoEncoder()
-                val h265Enc = streamManager.getH265Encoder()
-                if (enc == null && h265Enc == null) return
-                enc?.release(); h265Enc?.release()
-                val newW = cameraManager.actualVideoWidth; val newH = cameraManager.actualVideoHeight
-                val isH265 = h265Enc != null
-                if (isH265) {
-                    val newEnc = H265Encoder(newW, newH, settingsManager.bitrate, settingsManager.fps, settingsManager.gop, videoProvider)
-                    cameraManager.encoderWidth = newW; cameraManager.encoderHeight = newH
-                    streamManager.setH265Encoder(newEnc)
-                    if (!newEnc.start()) {
-                        // Fall back to H.264
-                        Log.w("MainEventHandlers", "H.265 restart failed, falling back to H.264")
-                        streamManager.setActiveCodec("h264")
-                        val fallback = H264Encoder(newW, newH, settingsManager.bitrate, settingsManager.fps, settingsManager.gop, videoProvider)
-                        streamManager.setVideoEncoder(fallback)
-                        fallback.start()
-                    }
-                } else {
-                    val newEnc = H264Encoder(newW, newH, settingsManager.bitrate, settingsManager.fps, settingsManager.gop, videoProvider)
-                    cameraManager.encoderWidth = newW; cameraManager.encoderHeight = newH
-                    streamManager.setVideoEncoder(newEnc)
-                    newEnc.start()
-                }
-            }
-
             override fun onCameraCapabilitiesUpdated(caps: CameraCapabilities) {
                 uiController.applyCapabilityUI()
             }
 
-            override fun onActualFpsDetected(actualFps: Int) {
-                val targetFps = settingsManager.fps
-                Log.d("MainEventHandlers", "onActualFpsDetected: actual=${actualFps}, target=${targetFps}")
-                if (actualFps < targetFps - 5) {
-                    Log.d("MainEventHandlers", "Camera delivers ${actualFps}fps vs target ${targetFps}fps, adjusting encoder")
-                    streamManager.restartEncoderWithFps(actualFps)
-                    streamManager.resetVideoSPSPPS()
-                }
+            override fun onCameraError(message: String) {
+                Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
             }
         }
 
@@ -88,6 +52,10 @@ class MainEventHandlers(
             override fun onTransportNegotiated(transport: String) {
                 uiController.updateTransportLabel(transport)
             }
+
+            override fun onStreamError(message: String) {
+                Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
+            }
         }
 
         uiController.callback = object : UiController.Callback {
@@ -109,20 +77,8 @@ class MainEventHandlers(
             override fun onNetworkSettingsChanged() { uiController.updateRtspAddress() }
             override fun onResolutionChanged() {
                 if (streamManager.isStreaming()) {
-                    // 推流中切换分辨率：先重启编码器（创建新 Surface），再重新绑定 CameraX。
-                    // 整个流程在后台线程执行，避免 MediaCodec.configure/release 阻塞主线程。
-                    val newW = settingsManager.getWidth()
-                    val newH = settingsManager.getHeight()
-                    if (newW >= 100 && newH >= 100) {
-                        cameraManager.getCameraExecutor().execute {
-                            try {
-                                streamManager.restartEncoderForResolution(newW, newH)
-                                cameraManager.bindCameraUseCases()
-                            } catch (e: Exception) {
-                                Log.e("MainEventHandlers", "Failed to change resolution during streaming", e)
-                            }
-                        }
-                    }
+                    // The RES control is disabled while streaming; ignore any stray event
+                    Log.w("MainEventHandlers", "Resolution change ignored while streaming")
                 } else {
                     // 未推流：直接重新绑定摄像头即可
                     cameraManager.bindCameraUseCases()

@@ -391,7 +391,7 @@ private class RTSPSession {
         let audioSection = server.audioEnabled ?
             "m=audio 0 RTP/AVP 97\r\n" +
             "a=rtpmap:97 mpeg4-generic/44100/1\r\n" +
-            "a=fmtp:97 streamtype=5;profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3;config=1210\r\n" +
+            "a=fmtp:97 streamtype=5;profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3;config=1208\r\n" +
             "a=control:\(base)/track1\r\n" : ""
             
         return "v=0\r\n" +

@@ -118,6 +118,7 @@ class H265Encoder(
                 Log.e(tag, "Failed to initialize H265 encoder even with auto profile/level", e2)
                 try { encoder?.release() } catch (_: Exception) {}
                 encoder = null
+                inputSurface = null
                 running.set(false)
             }
         }
@@ -195,10 +196,15 @@ class H265Encoder(
                 val enc = encoder ?: return
                 val outputBufferIndex = enc.dequeueOutputBuffer(bufferInfo, 20000)
                 if (outputBufferIndex >= 0) {
+                  try {
                     val outputBuffer = enc.getOutputBuffer(outputBufferIndex)
                     if (outputBuffer != null && bufferInfo.size > 0) {
                         val frame = frameProvider.obtainEmptyFrame()
-                        if (frame != null) {
+                        if (frame != null && bufferInfo.size > frame.buffer.size) {
+                            Log.w(tag, "Encoded frame ${bufferInfo.size}B exceeds pool buffer ${frame.buffer.size}B, dropping")
+                            frameProvider.recycleFrame(frame)
+                            requestSyncFrame()
+                        } else if (frame != null) {
                             outputBuffer.position(bufferInfo.offset)
                             outputBuffer.get(frame.buffer, 0, bufferInfo.size)
                             frame.length = bufferInfo.size
@@ -222,7 +228,9 @@ class H265Encoder(
                             if (frameCount % 60 == 0) Log.w(tag, "Frame pool exhausted at drain count $frameCount")
                         }
                     }
-                    enc.releaseOutputBuffer(outputBufferIndex, false)
+                  } finally {
+                    try { enc.releaseOutputBuffer(outputBufferIndex, false) } catch (_: Exception) {}
+                  }
                 } else {
                     // timeout or info change
                     timeoutCount++
@@ -270,33 +278,6 @@ class H265Encoder(
             Log.d(tag, "Requested dynamic I-Frame sync")
         } catch (e: Exception) {
             Log.e(tag, "Failed to request sync frame", e)
-        }
-    }
-
-    /** Restart encoder with corrected FPS to match actual camera output. */
-    fun restartWithFps(newFps: Int): Boolean {
-        if (newFps == framerate) return true
-        Log.d(tag, "Restarting encoder: FPS $framerate -> $newFps")
-        synchronized(encoderLock) {
-            running.set(false)
-        }
-        try { drainThread?.join(500) } catch (_: Exception) {}
-        synchronized(encoderLock) {
-            try { encoder?.stop(); encoder?.release() } catch (_: Exception) {}
-            encoder = null
-            framerate = newFps
-        }
-        frameProvider.clearFilledQueue()
-        running.set(true)
-        initEncoder(inputSurface)
-        synchronized(encoderLock) {
-            if (encoder != null) {
-                startDrainThread()
-                return true
-            } else {
-                running.set(false)
-                return false
-            }
         }
     }
 

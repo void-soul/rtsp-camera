@@ -25,7 +25,7 @@ Data pipeline: `Camera2 → Surface → MediaCodec (H264Encoder) → H264FramePr
 ### Layer Responsibilities
 
 - **Activity/UI**: `MainActivity` (lifecycle, permissions), `UiController` (popups, ruler wheel, status), `MainEventHandlers` (callback wiring), `RulerWheelView` (custom scroll wheel)
-- **Camera**: `CameraManager` (CameraX binding, YUV→NV12, center-crop, FPS detection, Camera2 interop), `CameraCapabilities` (hardware feature data class)
+- **Camera**: `CameraManager` (CameraX binding of preview + encoder Surface, Camera2 interop, binding-error reporting), `CameraCapabilities` (hardware feature data class)
 - **Encoding**: `H264Encoder` (MediaCodec H.264, Surface/Buffer input, dynamic bitrate), `AudioEncoder` (AAC-LC at 44.1kHz), `H264FrameProvider` / `AudioFrameProvider` (zero-allocation frame pools with blocking queues)
 - **Streaming**: `StreamManager` (pipeline orchestration, WakeLock, session lifecycle), `SimpleRTSPServer` (RTSP protocol, SDP generation, single-client), `RTPSender` / `AudioRTPSender` / `RTCPSender` (RTP packetization, FU-A fragmentation, RTCP SR)
 - **Config**: `SettingsManager` (SharedPreferences singleton, value migration), `Utils` (IP detection, locale wrapping)
@@ -34,9 +34,9 @@ Data pipeline: `Camera2 → Surface → MediaCodec (H264Encoder) → H264FramePr
 
 - **Frame pool**: Pre-allocated buffer pools (10 × 2MB video, 50 × 4KB audio) avoid GC pressure during streaming
 - **Low-latency queue**: H264FrameProvider uses capacity-5 queue (~167ms at 30fps); overflow triggers keyframe request
-- **FPS auto-adjustment**: Detects actual camera FPS, restarts encoder if below target to fix SPS VUI timing
+- **Adaptive bitrate**: RTCP Receiver Reports drive ABR (step down on >5% loss, step back up after ~15 s clean); the user bitrate is the ceiling
 - **Dynamic parameters**: Bitrate, FPS, GOP adjustable during active stream without restart
-- **Single client**: RTSP server rejects additional clients with "453 Not Enough Bandwidth"
+- **Single client**: RTSP server rejects additional clients with "453 Not Enough Bandwidth", unless the current session has been idle (no RTSP request, RTCP report or TCP delivery) for 60 s, in which case the new client replaces it
 
 ## Build Configuration
 

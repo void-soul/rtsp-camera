@@ -37,35 +37,65 @@ class CameraCapabilities {
         (640,  480,  "VGA 4:3",   "4:3"),
     ]
 
-    init(device: AVCaptureDevice) {
-        self.minZoom = device.minAvailableVideoZoomFactor
-        self.maxZoom = min(device.maxAvailableVideoZoomFactor, 10.0)
+    /// Largest frame the H.264/HEVC hardware encoders accept for streaming (4K UHD).
+    /// 12MP 4032x3024 photo formats exceed H.264 level 5.2 and fail to encode.
+    static let maxEncodablePixels = 3840 * 2160
+
+    /// Safe fallback used when no camera device is available (e.g. Simulator, restricted camera).
+    static let fallbackResolutions: [ResolutionEntry] = [
+        ResolutionEntry(width: 1920, height: 1080, label: "1080p 16:9", aspectRatio: "16:9"),
+        ResolutionEntry(width: 1280, height: 720, label: "720p 16:9", aspectRatio: "16:9"),
+    ]
+
+    init(device: AVCaptureDevice?) {
+        guard let device = device else {
+            self.minZoom = 1.0
+            self.maxZoom = 1.0
+            resolvedResolutions = Self.fallbackResolutions
+            supportedWbPresets = ["AUTO"]
+            supportedWbModes = [.continuousAutoWhiteBalance]
+            return
+        }
+        let minZ = device.minAvailableVideoZoomFactor
+        self.minZoom = minZ
+        self.maxZoom = max(minZ, min(device.maxAvailableVideoZoomFactor, 10.0))
         resolveResolutions(device: device)
         resolveWhiteBalance(device: device)
+        if resolvedResolutions.isEmpty { resolvedResolutions = Self.fallbackResolutions }
+    }
+
+    /// Whether `key` ("WxH") is one of the resolutions this device can stream.
+    func supports(_ key: String) -> Bool {
+        resolvedResolutions.contains { $0.resolutionKey == key }
+    }
+
+    /// The resolution to use when the saved one is not supported: 1080p if available, else the closest smaller one.
+    var defaultResolution: ResolutionEntry {
+        resolvedResolutions.first { $0.width == 1920 && $0.height == 1080 }
+            ?? resolvedResolutions.first { $0.width * $0.height <= 1920 * 1080 }
+            ?? resolvedResolutions.last!
     }
 
     // MARK: - Resolution Detection
 
     private func resolveResolutions(device: AVCaptureDevice) {
-        // Build a quick-lookup set of available pixel counts for fast filtering.
-        // We use pixel count rather than exact dimensions because AVCaptureDevice
-        // formats often report slightly different widths for the same nominal
-        // resolution (e.g. 1920 vs 1922).
+        // Only video formats that can run at a usable frame rate count. We compare pixel
+        // counts with a tolerance because formats often report slightly different widths
+        // for the same nominal resolution (e.g. 1920 vs 1922).
         var availablePixelCounts = Set<Int>()
         for format in device.formats {
+            let maxFps = format.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 0
+            guard maxFps >= 24 else { continue }
             let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             availablePixelCounts.insert(Int(dims.width) * Int(dims.height))
         }
 
-        let maxPixels = availablePixelCounts.max() ?? (1920 * 1080)
-
         for (w, h, label, ar) in Self.candidateResolutions {
             let targetPixels = w * h
-            // Only include resolutions the device can actually deliver.
-            // Allow ±15% tolerance for format variations.
-            let tolerance = targetPixels / 7
-            let found = availablePixelCounts.contains { abs($0 - targetPixels) <= tolerance }
-            if found || targetPixels <= maxPixels {
+            guard targetPixels <= Self.maxEncodablePixels else { continue }
+            // The device must actually have a matching format (±5%), not merely a bigger one
+            let tolerance = targetPixels / 20
+            if availablePixelCounts.contains(where: { abs($0 - targetPixels) <= tolerance }) {
                 resolvedResolutions.append(ResolutionEntry(width: w, height: h, label: label, aspectRatio: ar))
             }
         }
@@ -105,6 +135,6 @@ class CameraCapabilities {
     /// Best matching ResolutionEntry for a given resolution key, falling back to the
     /// first entry.
     func bestMatch(for key: String) -> ResolutionEntry {
-        resolvedResolutions.first { $0.resolutionKey == key } ?? resolvedResolutions.first!
+        resolvedResolutions.first { $0.resolutionKey == key } ?? defaultResolution
     }
 }
