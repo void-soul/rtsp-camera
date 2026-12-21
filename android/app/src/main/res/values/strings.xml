@@ -49,6 +49,7 @@
     <string name="pref_lang_title">Interface Language</string>
     <string name="encoder_failed">Encoder initialization failed. Try lower resolution or bitrate.</string>
     <string name="server_failed">RTSP server could not start (%1$s). Try another port.</string>
+    <string name="thermal_throttle">Phone is hot: bitrate limited to %1$d Mbps to avoid stutter</string>
     <string name="notif_title">RTSP streaming</string>
     <string name="notif_streaming">Streaming in progress</string>
     <string name="notif_stop">Stop</string>

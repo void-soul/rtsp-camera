@@ -7,7 +7,26 @@ import java.util.concurrent.TimeUnit
 /**
  * Holder for a frame buffer to allow zero-allocation passing.
  */
-class NativeFrame(val buffer: ByteArray, var length: Int = 0, var presentationTimeUs: Long = 0)
+class NativeFrame(buffer: ByteArray, var length: Int = 0, var presentationTimeUs: Long = 0) {
+    var buffer: ByteArray = buffer
+        private set
+
+    /**
+     * Grows the buffer to hold [size] bytes (with headroom, so later frames rarely grow it
+     * again). Large 4K / high-bitrate keyframes used to be dropped, which made the encoder
+     * send keyframe after keyframe. Returns false only above [MAX_FRAME_BYTES].
+     */
+    fun ensureCapacity(size: Int): Boolean {
+        if (size <= buffer.size) return true
+        if (size > MAX_FRAME_BYTES) return false
+        buffer = ByteArray(minOf(MAX_FRAME_BYTES, size + size / 4))
+        return true
+    }
+
+    companion object {
+        const val MAX_FRAME_BYTES = 16 * 1024 * 1024
+    }
+}
 
 class H264FrameProvider {
     private val tag = "H264FrameProvider"

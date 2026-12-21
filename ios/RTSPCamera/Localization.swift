@@ -57,6 +57,7 @@ enum L {
         "cam_starting":        ["en": "Starting camera…",                     "zh": "正在启动相机…"],
         "cam_open_settings":   ["en": "Open Settings",                        "zh": "打开设置"],
         "cam_retry":           ["en": "Retry",                                "zh": "重试"],
+        "thermal_limited":     ["en": "Hot: bitrate limited",                 "zh": "温度过高：已限制码率"],
         "cam_show_log":        ["en": "Show camera log",                      "zh": "显示相机日志"],
         "cam_hide_log":        ["en": "Hide camera log",                      "zh": "隐藏相机日志"],
         "cam_copy_log":        ["en": "Copy log",                             "zh": "复制日志"],

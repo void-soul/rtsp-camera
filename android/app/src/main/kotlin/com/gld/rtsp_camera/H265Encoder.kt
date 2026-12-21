@@ -38,91 +38,60 @@ class H265Encoder(
         }
     }
 
-    private fun initEncoder(persistentSurface: android.view.Surface? = null) {
-        var format = MediaFormat.createVideoFormat(
-            MediaFormat.MIMETYPE_VIDEO_HEVC,
-            width, height
-        )
-        val colorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-        selectedColorFormat = colorFormat
-        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, selectedColorFormat)
+    private fun buildFormat(caps: android.media.MediaCodecInfo.CodecCapabilities?, tuned: Boolean): MediaFormat {
+        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height)
+        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
         format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate * 1000000)
         format.setInteger(MediaFormat.KEY_FRAME_RATE, framerate)
         val iInterval = if (gop > 0) (gop.toFloat() / framerate).coerceAtLeast(1f).toInt() else 1
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iInterval)
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-            format.setInteger(MediaFormat.KEY_LATENCY, 0)
+        if (!tuned) return format
+
+        EncoderTuning.applyLowLatency(format, caps, framerate)
+        // Declare the level this stream needs (a fixed level 5 is out of spec for 4K60).
+        // Only when the codec advertises it; otherwise the encoder picks profile and level.
+        val main = MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+        val level = EncoderTuning.hevcLevelFor(width, height, framerate)
+        if (EncoderTuning.supportsProfileLevel(caps, main, level)) {
+            format.setInteger(MediaFormat.KEY_PROFILE, main)
+            format.setInteger(MediaFormat.KEY_LEVEL, level)
         }
-        
-        Log.d(tag, "Encoder Config: ${width}x${height}, Bitrate=${bitrate}Mbps, FPS=$framerate, GOP=$gop, I-Interval=$iInterval, ColorFormat=$selectedColorFormat")
+        Log.d(tag, "Encoder config: ${width}x${height}, ${bitrate}Mbps, ${framerate}fps, GOP=$gop, I-interval=$iInterval, level=$level")
+        return format
+    }
 
-        format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
-        format.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel5)
-
-        try {
-            val codecName = selectBestEncoder(selectedColorFormat)
-            encoder = if (codecName != null) {
-                Log.d(tag, "Using encoder: $codecName")
-                MediaCodec.createByCodecName(codecName)
-            } else {
-                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
-            }
-            encoder?.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            if (selectedColorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface) {
+    private fun initEncoder(persistentSurface: android.view.Surface?) {
+        selectedColorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+        val selected = EncoderTuning.selectEncoder(MediaFormat.MIMETYPE_VIDEO_HEVC, selectedColorFormat)
+        // First with the low-latency settings, then plain, for encoders that reject a key
+        for (tuned in listOf(true, false)) {
+            try {
+                val codec = if (selected != null) MediaCodec.createByCodecName(selected.first)
+                            else MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
+                encoder = codec
+                Log.d(tag, "Using encoder: ${codec.name} (tuned=$tuned)")
+                codec.configure(buildFormat(selected?.second, tuned), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 if (persistentSurface != null) {
-                    encoder?.setInputSurface(persistentSurface)
+                    codec.setInputSurface(persistentSurface)
                     inputSurface = persistentSurface
                 } else {
-                    inputSurface = encoder?.createInputSurface()
+                    inputSurface = codec.createInputSurface()
                 }
-            }
-            encoder?.start()
-            Log.d(tag, "H265 encoder started: ${width}x${height} with format $selectedColorFormat")
-        } catch (e: Exception) {
-            Log.w(tag, "Failed to initialize H265 encoder with HEVCProfileMain + HEVCHighTierLevel5: ${e.message}")
-            try { encoder?.release() } catch (_: Exception) {}
-            encoder = null
-            
-            // Retry configuring without explicit profile/level keys for maximum hardware compatibility
-            Log.i(tag, "Retrying H265 encoder with auto profile/level...")
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                format.removeKey(MediaFormat.KEY_PROFILE)
-                format.removeKey(MediaFormat.KEY_LEVEL)
-            } else {
-                format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height).apply {
-                    setInteger(MediaFormat.KEY_COLOR_FORMAT, selectedColorFormat)
-                    setInteger(MediaFormat.KEY_BIT_RATE, bitrate * 1000000)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, framerate)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iInterval)
-                }
-            }
-            try {
-                val codecName = selectBestEncoder(selectedColorFormat)
-                encoder = if (codecName != null) {
-                    MediaCodec.createByCodecName(codecName)
-                } else {
-                    MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
-                }
-                encoder?.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                if (selectedColorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface) {
-                    if (persistentSurface != null) {
-                        encoder?.setInputSurface(persistentSurface)
-                        inputSurface = persistentSurface
-                    } else {
-                        inputSurface = encoder?.createInputSurface()
-                    }
-                }
-                encoder?.start()
-                Log.d(tag, "H265 encoder started (auto profile/level): ${width}x${height} with format $selectedColorFormat")
-            } catch (e2: Exception) {
-                Log.e(tag, "Failed to initialize H265 encoder even with auto profile/level", e2)
+                codec.start()
+                Log.d(tag, "H265 encoder started: ${width}x${height}")
+                return
+            } catch (e: Exception) {
+                // The camera feeds the encoder only through its input Surface, so a buffer-mode
+                // fallback would produce no video. Fail cleanly and let StreamManager report it.
+                Log.e(tag, "Failed to start encoder (tuned=$tuned)", e)
                 try { encoder?.release() } catch (_: Exception) {}
                 encoder = null
                 inputSurface = null
-                running.set(false)
             }
         }
+        running.set(false)
     }
+
 
     fun encode(data: ByteArray, presentationTimeUs: Long) {
         val enc = encoder ?: return
@@ -200,8 +169,8 @@ class H265Encoder(
                     val outputBuffer = enc.getOutputBuffer(outputBufferIndex)
                     if (outputBuffer != null && bufferInfo.size > 0) {
                         val frame = frameProvider.obtainEmptyFrame()
-                        if (frame != null && bufferInfo.size > frame.buffer.size) {
-                            Log.w(tag, "Encoded frame ${bufferInfo.size}B exceeds pool buffer ${frame.buffer.size}B, dropping")
+                        if (frame != null && !frame.ensureCapacity(bufferInfo.size)) {
+                            Log.w(tag, "Encoded frame ${bufferInfo.size}B exceeds the ${NativeFrame.MAX_FRAME_BYTES}B limit, dropping")
                             frameProvider.recycleFrame(frame)
                             requestSyncFrame()
                         } else if (frame != null) {

@@ -49,6 +49,7 @@
     <string name="pref_lang_title">界面语言 (Language)</string>
     <string name="encoder_failed">编码器初始化失败，请尝试降低分辨率或码率</string>
     <string name="server_failed">RTSP 服务启动失败（%1$s），请更换端口</string>
+    <string name="thermal_throttle">手机温度过高：码率已限制为 %1$d Mbps，以免卡顿</string>
     <string name="notif_title">RTSP 推流中</string>
     <string name="notif_streaming">推流进行中</string>
     <string name="notif_stop">停止</string>
