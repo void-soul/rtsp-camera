@@ -72,7 +72,7 @@ Data pipeline: `Camera2 → Surface → MediaCodec (H264Encoder) → H264FramePr
 
 GitHub Actions workflow (`.github/workflows/build.yml`):
 - **Android**: Runs unit tests, then builds a signed release APK on pushes (debug APK for pull requests or when signing secrets are missing)
-- **iOS**: Builds an unsigned IPA on macos-14 (Xcode 15.4) by target
+- **iOS**: Builds an unsigned IPA on macos-15 (default Xcode) by target
 - **Versioning**: `BUILD_NUMBER` (the run number) sets Android `versionCode`/`versionName` and the iOS build number
 - **Release**: Pushing a `v*` tag creates a GitHub release with whichever of the APK/IPA built successfully
 
