@@ -204,6 +204,7 @@ class StreamManager: NSObject, ObservableObject {
         }
 
         isServerRunning = true
+        startThermalMonitor()
 
         // Configure audio session for background playback
         configureAudioSession()
@@ -271,6 +272,7 @@ class StreamManager: NSObject, ObservableObject {
         rtspServer?.stop()
         rtspServer = nil
         isServerRunning = false
+        stopThermalMonitor()
         clientDisconnected = false
         streamUrl = ""
 
@@ -334,6 +336,9 @@ class StreamManager: NSObject, ObservableObject {
     private var abrTargetBitrate: Int = 0
     private var abrLastLossCheckTime: TimeInterval = 0
     private var abrZeroLossDuration: TimeInterval = 0
+    // Share of the user bitrate allowed at the current temperature (1.0 = no limit)
+    private var thermalFactor: Double = 1.0
+    private var thermalObserver: NSObjectProtocol?
 
     private func startStreaming(
         clientHost: String,
@@ -390,7 +395,11 @@ class StreamManager: NSObject, ObservableObject {
         videoSender?.start()
         
         // Set up ABR (Adaptive Bitrate) feedback
-        abrTargetBitrate = settings.bitrate * 1000 * 1000 // Convert Mbps to bps
+        // Start at the bitrate the current temperature allows (the user bitrate when cool)
+        abrTargetBitrate = abrCeiling()
+        if abrTargetBitrate < settings.bitrate * 1_000_000 {
+            videoEncoder.updateDynamicBitrate(bps: abrTargetBitrate)
+        }
         abrLastLossCheckTime = CACurrentMediaTime()
         abrZeroLossDuration = 0
         setupABR()
@@ -492,6 +501,59 @@ class StreamManager: NSObject, ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async(execute: task)
     }
     
+    // MARK: - Thermal protection
+    // Lower the bitrate before iOS throttles the phone (dropped frames, stutter) or stops the
+    // camera for overheating. ABR never climbs above this ceiling.
+
+    /// Highest bitrate (bps) ABR may use: the user bitrate, lowered while the phone is hot.
+    private func abrCeiling() -> Int {
+        let user = SettingsManager.shared.bitrate * 1_000_000
+        return max(user / 5, Int(Double(user) * thermalFactor))
+    }
+
+    private func startThermalMonitor() {
+        guard thermalObserver == nil else { return }
+        thermalObserver = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.applyThermalState(ProcessInfo.processInfo.thermalState)
+        }
+        applyThermalState(ProcessInfo.processInfo.thermalState)
+    }
+
+    private func stopThermalMonitor() {
+        if let observer = thermalObserver {
+            NotificationCenter.default.removeObserver(observer)
+            thermalObserver = nil
+        }
+        thermalFactor = 1.0
+    }
+
+    private func applyThermalState(_ state: ProcessInfo.ThermalState) {
+        let factor: Double
+        switch state {
+        case .fair: factor = 0.75
+        case .serious: factor = 0.5
+        case .critical: factor = 0.3
+        default: factor = 1.0 // .nominal and future states
+        }
+        guard factor != thermalFactor else { return }
+        let hotter = factor < thermalFactor
+        thermalFactor = factor
+        let ceiling = abrCeiling()
+        print("[RTSPCamera] Thermal state \(state.rawValue): bitrate ceiling \(ceiling / 1_000_000) Mbps")
+        guard abrTargetBitrate > 0 else { return } // no client streaming yet
+        if hotter && abrTargetBitrate > ceiling {
+            abrTargetBitrate = ceiling
+            videoEncoder.updateDynamicBitrate(bps: ceiling)
+        } else if !hotter && currentLossPercent < 1.0 {
+            // Cooled down and the network is clean: go straight back up
+            abrTargetBitrate = ceiling
+            videoEncoder.updateDynamicBitrate(bps: ceiling)
+        }
+        abrTargetBitrateMbps = Double(abrTargetBitrate) / 1_000_000.0
+    }
+
     private func setupABR() {
         // Wire up RTCP feedback for ABR
         videoSender?.onPacketLoss = { [weak self] fractionLost in
@@ -518,9 +580,9 @@ class StreamManager: NSObject, ObservableObject {
         } else {
             // No significant loss
             abrZeroLossDuration += elapsed
-            if abrZeroLossDuration >= 30.0 {
+            if abrZeroLossDuration >= 30.0 && abrTargetBitrate < abrCeiling() {
                 // Increase bitrate by 10% after 30 seconds of zero loss
-                let maxBitrate = SettingsManager.shared.bitrate * 1000 * 1000
+                let maxBitrate = abrCeiling()
                 let newBitrate = min(abrTargetBitrate * 110 / 100 + 1, maxBitrate)
                 abrTargetBitrate = newBitrate
                 videoEncoder.updateDynamicBitrate(bps: newBitrate)
@@ -607,7 +669,8 @@ class StreamManager: NSObject, ObservableObject {
         let settings = SettingsManager.shared
         let codecStr = settings.videoCodec.uppercased()
         let resStr = settings.resolution
-        let abrStr = String(format: "ABR: %.1f/%d Mbps | Loss: %.1f%%", abrTargetBitrateMbps, settings.bitrate, currentLossPercent)
+        var abrStr = String(format: "ABR: %.1f/%d Mbps | Loss: %.1f%%", abrTargetBitrateMbps, settings.bitrate, currentLossPercent)
+        if thermalFactor < 1.0 { abrStr += " | " + L.tr("thermal_limited") }
         let framesStr = "Frames: Sent \(totalSentFrames) / Drop \(totalDroppedFrames)"
         let systemStr = "\(perfCpu) | \(perfMem) | \(perfNet) | \(perfBat)"
         perfStatus = "\(codecStr) \(resStr) | \(framesStr) | \(abrStr) | \(systemStr)"

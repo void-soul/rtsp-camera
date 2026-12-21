@@ -27,6 +27,9 @@ class StreamManager(
     @Volatile private var targetBitrate: Int = 0
     @Volatile private var minBitrate: Int = 1
     @Volatile private var lastLossTime = 0L
+    // Share of the user bitrate allowed at the current temperature (1.0 = no limit)
+    @Volatile private var thermalFactor = 1.0
+    private var thermalListener: Any? = null
 
     @Volatile private var rtspserver: SimpleRTSPServer? = null
 
@@ -259,8 +262,9 @@ class StreamManager(
 
     private fun setupAbr(sender: RTPSender) {
         targetBitrate = settingsManager.bitrate
-        currentBitrate = targetBitrate
         minBitrate = maxOf(1, targetBitrate / 5)
+        currentBitrate = bitrateCeiling()
+        if (currentBitrate < targetBitrate) updateEncoderBitrate(currentBitrate) // already hot
         lastLossTime = 0L
         sender.setPacketLossCallback { fractionLost ->
             // fractionLost: 0-255, where 255 = 100% loss. Called for every RTCP Receiver Report.
@@ -275,10 +279,10 @@ class StreamManager(
                     updateEncoderBitrate(newBr)
                 }
                 lastLossTime = now
-            } else if (fractionLost <= 2 && currentBitrate < targetBitrate &&
+            } else if (fractionLost <= 2 && currentBitrate < bitrateCeiling() &&
                        now - lastLossTime > 15_000) {
                 // ~15s without real loss: step back up towards the user's bitrate
-                val newBr = minOf(targetBitrate, maxOf(currentBitrate + 1, (currentBitrate * 1.15).toInt()))
+                val newBr = minOf(bitrateCeiling(), maxOf(currentBitrate + 1, (currentBitrate * 1.15).toInt()))
                 Log.d(tag, "ABR: recovering $currentBitrate→$newBr Mbps")
                 currentBitrate = newBr
                 updateEncoderBitrate(newBr)
@@ -332,9 +336,67 @@ class StreamManager(
     /** User changed the bitrate: becomes the new ABR ceiling. */
     fun updateBitrate(mbps: Int) {
         targetBitrate = mbps
-        currentBitrate = mbps
         minBitrate = maxOf(1, mbps / 5)
-        updateEncoderBitrate(mbps)
+        currentBitrate = bitrateCeiling()
+        updateEncoderBitrate(currentBitrate)
+    }
+
+    /** Highest bitrate ABR may use: the user's bitrate, lowered while the phone is hot. */
+    private fun bitrateCeiling(): Int {
+        val user = if (targetBitrate > 0) targetBitrate else settingsManager.bitrate // before ABR setup
+        return maxOf(minBitrate, (user * thermalFactor).toInt())
+    }
+
+    // ==================== Thermal protection ====================
+    // Lower the bitrate before the phone throttles itself (frame drops, stutter) or the
+    // camera service shuts the camera down. Android 10+ reports the thermal status.
+
+    private fun startThermalMonitor() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || thermalListener != null) return
+        try {
+            val pm = activity.getSystemService(Context.POWER_SERVICE) as PowerManager
+            val listener = PowerManager.OnThermalStatusChangedListener { status -> applyThermalStatus(status) }
+            pm.addThermalStatusListener(activity.mainExecutor, listener) // also reports the current status
+            thermalListener = listener
+        } catch (e: Exception) { Log.w(tag, "Thermal monitor unavailable: ${e.message}") }
+    }
+
+    private fun stopThermalMonitor() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val listener = thermalListener as? PowerManager.OnThermalStatusChangedListener ?: return
+        thermalListener = null
+        try {
+            (activity.getSystemService(Context.POWER_SERVICE) as PowerManager).removeThermalStatusListener(listener)
+        } catch (_: Exception) {}
+        thermalFactor = 1.0
+    }
+
+    private fun applyThermalStatus(status: Int) {
+        val factor = when (status) {
+            PowerManager.THERMAL_STATUS_MODERATE -> 0.75
+            PowerManager.THERMAL_STATUS_SEVERE -> 0.5
+            PowerManager.THERMAL_STATUS_CRITICAL,
+            PowerManager.THERMAL_STATUS_EMERGENCY,
+            PowerManager.THERMAL_STATUS_SHUTDOWN -> 0.3
+            else -> 1.0 // NONE, LIGHT
+        }
+        if (factor == thermalFactor) return
+        val hotter = factor < thermalFactor
+        thermalFactor = factor
+        Log.w(tag, "Thermal status $status: bitrate ceiling ${bitrateCeiling()} Mbps (factor $factor)")
+        if (!cameraManager.isStreaming) return
+        val ceiling = bitrateCeiling()
+        if (hotter) {
+            if (currentBitrate > ceiling) {
+                currentBitrate = ceiling
+                updateEncoderBitrate(ceiling)
+            }
+            reportError(activity.getString(R.string.thermal_throttle, ceiling))
+        } else if (System.currentTimeMillis() - lastLossTime > 15_000 && currentBitrate < ceiling) {
+            // Cooled down and the network is clean: go straight back up
+            currentBitrate = ceiling
+            updateEncoderBitrate(ceiling)
+        }
     }
 
     fun setFramerate(fps: Int) {
@@ -366,10 +428,12 @@ class StreamManager(
             }
             wifiLock?.acquire()
         } catch (e: Exception) { Log.w(tag, "Failed to acquire WifiLock: ${e.message}") }
+        startThermalMonitor()
     }
 
     private fun releaseLocks() {
         try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (e: Exception) {}
         try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (e: Exception) {}
+        stopThermalMonitor()
     }
 }

@@ -39,64 +39,58 @@ class H264Encoder(
         }
     }
 
-    private fun initEncoder(persistentSurface: android.view.Surface?) {
-        val format = MediaFormat.createVideoFormat(
-            MediaFormat.MIMETYPE_VIDEO_AVC,
-            width, height
-        )
-
-        val colorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-        selectedColorFormat = colorFormat
-
-        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat)
+    private fun buildFormat(caps: android.media.MediaCodecInfo.CodecCapabilities?, tuned: Boolean): MediaFormat {
+        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
+        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
         format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate * 1000000)
-        // CBR: constant bitrate avoids I-frame burst spikes that cause UDP packet loss
-        // and PotPlayer buffering. The hardware encoder still has some burst tolerance
-        // due to the internal CPB, but the average rate is tightly constrained.
-        format.setInteger(MediaFormat.KEY_BITRATE_MODE,
-            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
         format.setInteger(MediaFormat.KEY_FRAME_RATE, framerate)
         val iInterval = if (gop > 0) (gop.toFloat() / framerate).coerceAtLeast(1f).toInt() else 1
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iInterval)
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-            format.setInteger(MediaFormat.KEY_LATENCY, 0)
-        }
-        
-        Log.d(tag, "Encoder Config: ${width}x${height}, Bitrate=${bitrate}Mbps, FPS=$framerate, GOP=$gop, I-Interval=$iInterval, ColorFormat=$colorFormat")
-        
-        format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
-        format.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel41)
+        if (!tuned) return format
 
-        try {
-            val codecName = selectBestEncoder(colorFormat)
-            encoder = if (codecName != null) {
-                Log.d(tag, "Using encoder: $codecName")
-                MediaCodec.createByCodecName(codecName)
-            } else {
-                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            }
-            encoder?.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            
-            if (colorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface) {
+        EncoderTuning.applyLowLatency(format, caps, framerate)
+        // Declare the level this stream needs (a fixed 4.1 is out of spec for 4K or 1080p60).
+        // Only when the codec advertises it; otherwise the encoder picks profile and level.
+        val high = MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+        val level = EncoderTuning.avcLevelFor(width, height, framerate, bitrate * 1_000_000L)
+        if (EncoderTuning.supportsProfileLevel(caps, high, level)) {
+            format.setInteger(MediaFormat.KEY_PROFILE, high)
+            format.setInteger(MediaFormat.KEY_LEVEL, level)
+        }
+        Log.d(tag, "Encoder config: ${width}x${height}, ${bitrate}Mbps, ${framerate}fps, GOP=$gop, I-interval=$iInterval, level=$level")
+        return format
+    }
+
+    private fun initEncoder(persistentSurface: android.view.Surface?) {
+        selectedColorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+        val selected = EncoderTuning.selectEncoder(MediaFormat.MIMETYPE_VIDEO_AVC, selectedColorFormat)
+        // First with the low-latency settings, then plain, for encoders that reject a key
+        for (tuned in listOf(true, false)) {
+            try {
+                val codec = if (selected != null) MediaCodec.createByCodecName(selected.first)
+                            else MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                encoder = codec
+                Log.d(tag, "Using encoder: ${codec.name} (tuned=$tuned)")
+                codec.configure(buildFormat(selected?.second, tuned), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 if (persistentSurface != null) {
-                    encoder?.setInputSurface(persistentSurface)
+                    codec.setInputSurface(persistentSurface)
                     inputSurface = persistentSurface
                 } else {
-                    inputSurface = encoder?.createInputSurface()
+                    inputSurface = codec.createInputSurface()
                 }
+                codec.start()
+                Log.d(tag, "H264 encoder started: ${width}x${height}")
+                return
+            } catch (e: Exception) {
+                // The camera feeds the encoder only through its input Surface, so a buffer-mode
+                // fallback would produce no video. Fail cleanly and let StreamManager report it.
+                Log.e(tag, "Failed to start encoder (tuned=$tuned)", e)
+                try { encoder?.release() } catch (_: Exception) {}
+                encoder = null
+                inputSurface = null
             }
-            
-            encoder?.start()
-            Log.d(tag, "H264 encoder started: ${width}x${height} with format $colorFormat")
-        } catch (e: Exception) {
-            // The camera feeds the encoder only through its input Surface, so a buffer-mode
-            // fallback would produce no video. Fail cleanly and let StreamManager report it.
-            Log.e(tag, "Failed to initialize encoder with format $colorFormat", e)
-            try { encoder?.release() } catch (_: Exception) {}
-            encoder = null
-            inputSurface = null
-            running.set(false)
         }
+        running.set(false)
     }
 
     /**
@@ -256,9 +250,9 @@ class H264Encoder(
                     val outputBuffer = enc.getOutputBuffer(outputBufferIndex)
                     if (outputBuffer != null && bufferInfo.size > 0) {
                         val frame = frameProvider.obtainEmptyFrame()
-                        if (frame != null && bufferInfo.size > frame.buffer.size) {
-                            // Oversized access unit (e.g. 4K I-frame): drop it and ask for a fresh keyframe
-                            Log.w(tag, "Encoded frame ${bufferInfo.size}B exceeds pool buffer ${frame.buffer.size}B, dropping")
+                        if (frame != null && !frame.ensureCapacity(bufferInfo.size)) {
+                            // Larger than any sane access unit: drop it and ask for a fresh keyframe
+                            Log.w(tag, "Encoded frame ${bufferInfo.size}B exceeds the ${NativeFrame.MAX_FRAME_BYTES}B limit, dropping")
                             frameProvider.recycleFrame(frame)
                             requestSyncFrame()
                         } else if (frame != null) {
