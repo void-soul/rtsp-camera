@@ -31,6 +31,21 @@ struct CameraPreviewView: UIViewRepresentable {
     }
 }
 
+// MARK: - Theme (shared with the Android look)
+enum Theme {
+    static let accent = Color(red: 1, green: 0.84, blue: 0)         // #FFD700
+    static let liveRed = Color(red: 1, green: 0.27, blue: 0.23)      // #FF453A
+    static let liveGreen = Color(red: 0.19, green: 0.82, blue: 0.35) // #30D158
+    static let chip = Color.white.opacity(0.15)
+    static let hairline = Color.white.opacity(0.12)
+    static let topScrim = LinearGradient(
+        colors: [Color.black.opacity(0.7), Color.black.opacity(0.4), .clear],
+        startPoint: .top, endPoint: .bottom)
+    static let bottomScrim = LinearGradient(
+        colors: [.clear, Color.black.opacity(0.5), Color.black.opacity(0.8)],
+        startPoint: .top, endPoint: .bottom)
+}
+
 // MARK: - Parameter Popup Menu (inline, like Android PopupMenu)
 struct ParamMenu: View {
     let title: String
@@ -62,14 +77,16 @@ struct ParamMenu: View {
         } label: {
             VStack(spacing: 1) {
                 Text(title)
-                    .font(.system(size: 9))
-                    .foregroundColor(.white.opacity(0.6))
+                    .font(.system(size: 8, weight: .semibold))
+                    .tracking(0.5)
+                    .foregroundColor(.white.opacity(0.55))
                 Text(buttonLabel?(selection) ?? displayValue)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundColor(isActive ? Color(red: 1, green: 0.84, blue: 0) : .white)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(isActive ? Theme.accent : .white)
             }
-            .padding(.horizontal, 6)
+            .padding(.horizontal, 8)
             .padding(.vertical, 3)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.chip))
             .contentShape(Rectangle())
         }
         .disabled(disabled)
@@ -95,14 +112,20 @@ struct ControlButton: View {
         Button(action: action) {
             VStack(spacing: 2) {
                 Text(label)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(.white)
+                    .font(.system(size: 10, weight: .semibold))
+                    .tracking(0.5)
+                    .foregroundColor(isActive ? Theme.accent : .white.opacity(0.85))
                 Text(value)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundColor(Color(red: 1, green: 0.84, blue: 0))
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundColor(Theme.accent)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isActive ? Theme.chip : .clear)
+                    .padding(.horizontal, 4)
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -112,9 +135,9 @@ struct ControlButton: View {
 // MARK: - Divider
 struct VerticalDivider: View {
     var body: some View {
-        Rectangle()
-            .fill(Color.white.opacity(0.2))
-            .frame(width: 1, height: 14)
+        // The parameter chips carry their own background now, so this is just a gap.
+        Color.clear
+            .frame(width: 4, height: 14)
     }
 }
 
@@ -385,9 +408,9 @@ struct ContentView: View {
                         showCopiedToast = true
                     }
                 if let client = streamManager.clientIp {
-                    Text(client)
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundColor(Color(red: 1, green: 0.27, blue: 0.27))
+                    Text("● \(client)")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(Theme.liveGreen)
                 }
                 Text(streamManager.transportMode)
                     .font(.system(size: 13))
@@ -411,6 +434,16 @@ struct ContentView: View {
                     .foregroundColor(.white.opacity(0.3))
             }
         }
+        .padding(.horizontal, 28)
+        .padding(.vertical, 18)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(white: 0.08).opacity(0.75))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Theme.hairline, lineWidth: 1)
+                )
+        )
     }
 
     // MARK: - Top Bar
@@ -478,23 +511,31 @@ struct ContentView: View {
 
             // Center: RTSP URL
             if streamManager.isServerRunning {
-                HStack(spacing: 4) {
+                HStack(spacing: 6) {
                     Text(streamManager.streamUrl)
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.5))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.white)
                         .lineLimit(1)
-                        .onTapGesture {
-                            UIPasteboard.general.string = streamManager.streamUrl
-                            showCopiedToast = true
-                        }
+                        .truncationMode(.middle)
                     Text(streamManager.transportMode)
-                        .font(.system(size: 8))
-                        .foregroundColor(.white.opacity(0.4))
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.55))
                     if let client = streamManager.clientIp {
-                        Text(client)
-                            .font(.system(size: 8, weight: .bold))
-                            .foregroundColor(Color(red: 1, green: 0.27, blue: 0.27))
+                        Text("● \(client)")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundColor(Theme.liveGreen)
                     }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule().fill(Theme.chip)
+                        .overlay(Capsule().stroke(Theme.hairline, lineWidth: 1))
+                )
+                .contentShape(Capsule())
+                .onTapGesture {
+                    UIPasteboard.general.string = streamManager.streamUrl
+                    showCopiedToast = true
                 }
             }
 
@@ -566,9 +607,9 @@ struct ContentView: View {
                     Button("EN")   { setLanguage("en") }
                 } label: {
                     Image(systemName: "globe")
-                        .font(.system(size: 14))
-                        .foregroundColor(.white)
-                        .frame(width: 30, height: 30)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(.white.opacity(0.85))
+                        .frame(width: 32, height: 32)
                 }
 
                 // Help button
@@ -577,17 +618,20 @@ struct ContentView: View {
                 }
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(Color.black.opacity(0.27))
+        .padding(.horizontal, 10)
+        .padding(.top, 6)
+        .padding(.bottom, 18)
+        .background(Theme.topScrim.ignoresSafeArea(edges: .top))
     }
 
     private func topBarButton(icon: String, isActive: Bool = false, disabled: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 14))
-                .foregroundColor(isActive ? Color(red: 1, green: 0.84, blue: 0) : .white)
-                .frame(width: 30, height: 30)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundColor(isActive ? Theme.accent : .white.opacity(0.85))
+                .frame(width: 32, height: 32)
+                .background(Circle().fill(isActive ? Theme.accent.opacity(0.18) : .clear))
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .disabled(disabled)
@@ -619,8 +663,11 @@ struct ContentView: View {
                 showFilterPopup = true
             }
         }
-        .frame(height: 44)
-        .background(Color.black.opacity(0.67))
+        .frame(height: 48)
+        .padding(.horizontal, 8)
+        .padding(.top, 22)
+        .padding(.bottom, 8)
+        .background(Theme.bottomScrim.ignoresSafeArea(edges: .bottom))
     }
     
     // MARK: - White Balance Popup
@@ -861,22 +908,21 @@ struct ContentView: View {
                     applySettingsAndStart()
                 }
             }) {
+                // Record-style button: red dot to start, red rounded square to stop.
+                let running = streamManager.isServerRunning
                 ZStack {
-                    // White ring
                     Circle()
                         .strokeBorder(Color.white, lineWidth: 3)
-                        .frame(width: 64, height: 64)
-                    // Red fill
-                    Circle()
-                        .fill(Color(red: 1, green: 0.27, blue: 0.23))
-                        .frame(width: 48, height: 48)
-                    // Icon
-                    Image(systemName: streamManager.isServerRunning ? "xmark" : "play.fill")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundColor(.white)
+                        .frame(width: 68, height: 68)
+                    RoundedRectangle(cornerRadius: running ? 7 : 26, style: .continuous)
+                        .fill(Theme.liveRed)
+                        .frame(width: running ? 28 : 52, height: running ? 28 : 52)
                 }
+                .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+                .animation(.spring(response: 0.3, dampingFraction: 0.75), value: running)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(streamManager.isServerRunning ? "Stop streaming" : "Start streaming")
             .padding(.trailing, 16)
         }
         .frame(maxHeight: .infinity)

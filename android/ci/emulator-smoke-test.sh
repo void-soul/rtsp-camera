@@ -39,6 +39,8 @@ for i in $(seq 1 30); do
 done
 [ "$ready" = 1 ] || fail "RTSP server never answered OPTIONS on port $PORT"
 echo "RTSP server is up"
+sleep 2
+adb exec-out screencap -p > "$OUT/screen-streaming.png" 2>/dev/null || true
 
 pull() {
   local n=$1
@@ -52,7 +54,12 @@ pull() {
   [ "${count:-0}" -ge "$MIN_FRAMES" ] || fail "Pull #$n received only ${count:-0} video frames"
 }
 
+# Screenshot the app while a viewer is connected, halfway through the first pull
+( sleep 5; adb exec-out screencap -p > "$OUT/screen-viewer.png" 2>/dev/null ) &
 pull 1
+wait
+# One decoded frame of what the viewer actually received
+ffmpeg -hide_banner -loglevel error -i "$OUT/pull1.mkv" -frames:v 1 -y "$OUT/stream-frame.png" || true
 sleep 3
 pull 2
 

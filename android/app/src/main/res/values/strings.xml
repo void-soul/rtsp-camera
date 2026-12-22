@@ -53,6 +53,8 @@
     <string name="notif_title">RTSP streaming</string>
     <string name="notif_streaming">Streaming in progress</string>
     <string name="notif_stop">Stop</string>
+    <string name="action_start_stream">Start streaming</string>
+    <string name="action_stop_stream">Stop streaming</string>
     <string name="notif_channel">RTSP streaming</string>
     <string name="notif_channel_desc">Shows the stream status while streaming</string>
 </resources>

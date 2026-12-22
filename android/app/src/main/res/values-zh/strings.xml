@@ -53,6 +53,8 @@
     <string name="notif_title">RTSP 推流中</string>
     <string name="notif_streaming">推流进行中</string>
     <string name="notif_stop">停止</string>
+    <string name="action_start_stream">开始推流</string>
+    <string name="action_stop_stream">停止推流</string>
     <string name="notif_channel">RTSP 推流</string>
     <string name="notif_channel_desc">推流时显示推流状态</string>
 </resources>

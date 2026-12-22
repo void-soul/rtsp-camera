@@ -19,4 +19,10 @@
     <color name="divider">#33FFFFFF</color>
     <color name="bottom_bar_bg">#AA000000</color>
     <color name="overlay_bg">#222222</color>
+
+    <!-- Polished UI -->
+    <color name="chip_bg">#26FFFFFF</color>
+    <color name="hairline">#1FFFFFFF</color>
+    <color name="live_red">#FF453A</color>
+    <color name="live_green">#30D158</color>
 </resources>

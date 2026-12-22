@@ -11,13 +11,18 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
-    <!-- 2. 预览关闭时的中心状态：仅显示 RTSP 地址 + 客户端 IP -->
+    <!-- 2. 预览关闭时的中心状态：RTSP 地址 + 客户端 IP + 推流时长 -->
     <LinearLayout
         android:id="@+id/layoutCenterStatus"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:orientation="vertical"
         android:gravity="center"
+        android:background="@drawable/bg_hud"
+        android:paddingStart="28dp"
+        android:paddingEnd="28dp"
+        android:paddingTop="18dp"
+        android:paddingBottom="18dp"
         android:visibility="gone"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
@@ -28,25 +33,27 @@
             android:id="@+id/tvCenterUrl"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:textColor="#99FFFFFF"
-            android:textSize="20sp" />
+            android:fontFamily="monospace"
+            android:textColor="@color/text_primary"
+            android:textSize="18sp" />
 
         <TextView
             android:id="@+id/tvCenterClient"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:textColor="#FF4444"
-            android:textSize="18sp"
-            android:textStyle="bold"
-            android:layout_marginTop="12dp" />
+            android:textColor="@color/live_green"
+            android:textSize="15sp"
+            android:fontFamily="sans-serif-medium"
+            android:layout_marginTop="10dp" />
 
         <TextView
             android:id="@+id/tvStreamDuration"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:textColor="#66FFFFFF"
-            android:textSize="14sp"
-            android:layout_marginTop="8dp" />
+            android:fontFamily="monospace"
+            android:textColor="@color/text_secondary"
+            android:textSize="13sp"
+            android:layout_marginTop="6dp" />
     </LinearLayout>
 
     <!-- 3. 顶部单行工具栏：左侧参数 | 中间RTSP地址(可点击复制) | 右侧按钮 -->
@@ -56,258 +63,106 @@
         android:layout_height="wrap_content"
         android:orientation="horizontal"
         android:gravity="center_vertical"
-        android:background="#44000000"
-        android:paddingStart="6dp"
-        android:paddingEnd="6dp"
+        android:background="@drawable/bg_scrim_top"
+        android:paddingStart="10dp"
+        android:paddingEnd="8dp"
         android:paddingTop="8dp"
-        android:paddingBottom="8dp"
+        android:paddingBottom="20dp"
         app:layout_constraintTop_toTopOf="parent">
 
-        <!-- ====== 左侧：分辨率 / 码率 / 帧率 / 关键帧 ====== -->
-        <TextView
-            android:id="@+id/tvResolution"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:background="?attr/selectableItemBackground"
-            android:clickable="true"
-            android:focusable="true"
-            android:paddingStart="5dp"
-            android:paddingEnd="5dp"
-            android:paddingTop="3dp"
-            android:paddingBottom="3dp"
-            android:text="1920x1080"
-            android:textColor="#FFFFFF"
-            android:textSize="11sp" />
-
-        <View android:layout_width="1dp" android:layout_height="10dp"
-            android:background="#33FFFFFF" android:layout_marginHorizontal="3dp" />
-
-        <TextView
-            android:id="@+id/tvBitrate"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:background="?attr/selectableItemBackground"
-            android:clickable="true"
-            android:focusable="true"
-            android:paddingStart="5dp"
-            android:paddingEnd="5dp"
-            android:paddingTop="3dp"
-            android:paddingBottom="3dp"
-            android:text="10 Mbps"
-            android:textColor="#FFFFFF"
-            android:textSize="11sp" />
-
-        <View android:layout_width="1dp" android:layout_height="10dp"
-            android:background="#33FFFFFF" android:layout_marginHorizontal="3dp" />
-
-        <TextView
-            android:id="@+id/tvFps"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:background="?attr/selectableItemBackground"
-            android:clickable="true"
-            android:focusable="true"
-            android:paddingStart="5dp"
-            android:paddingEnd="5dp"
-            android:paddingTop="3dp"
-            android:paddingBottom="3dp"
-            android:text="30 FPS"
-            android:textColor="#FFD700"
-            android:textSize="11sp" />
-
-        <View android:layout_width="1dp" android:layout_height="10dp"
-            android:background="#33FFFFFF" android:layout_marginHorizontal="3dp" />
-
-        <TextView
-            android:id="@+id/tvGop"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:background="?attr/selectableItemBackground"
-            android:clickable="true"
-            android:focusable="true"
-            android:paddingStart="5dp"
-            android:paddingEnd="5dp"
-            android:paddingTop="3dp"
-            android:paddingBottom="3dp"
-            android:text="K:60"
-            android:textColor="#FFFFFF"
-            android:textSize="11sp" />
-
-        <View android:layout_width="1dp" android:layout_height="10dp"
-            android:background="#33FFFFFF" android:layout_marginHorizontal="3dp" />
-
-        <TextView
-            android:id="@+id/tvQueue"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:background="?attr/selectableItemBackground"
-            android:clickable="true"
-            android:focusable="true"
-            android:paddingStart="5dp"
-            android:paddingEnd="5dp"
-            android:paddingTop="3dp"
-            android:paddingBottom="3dp"
-            android:text="Q:5"
-            android:textColor="#FFFFFF"
-            android:textSize="11sp" />
-
-        <View android:layout_width="1dp" android:layout_height="10dp"
-            android:background="#33FFFFFF" android:layout_marginHorizontal="3dp" />
-
-        <TextView
-            android:id="@+id/tvCodec"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:background="?attr/selectableItemBackground"
-            android:clickable="true"
-            android:focusable="true"
-            android:paddingStart="5dp"
-            android:paddingEnd="5dp"
-            android:paddingTop="3dp"
-            android:paddingBottom="3dp"
-            android:text="H.265"
-            android:textColor="#FFFFFF"
-            android:textSize="11sp" />
+        <!-- ====== 左侧：分辨率 / 码率 / 帧率 / 关键帧 / 队列 / 编码 ====== -->
+        <TextView android:id="@+id/tvResolution" style="@style/TopChip" android:text="1920x1080" />
+        <TextView android:id="@+id/tvBitrate" style="@style/TopChip" android:text="10 Mbps" />
+        <TextView android:id="@+id/tvFps" style="@style/TopChip" android:text="30 FPS" android:textColor="@color/text_accent" />
+        <TextView android:id="@+id/tvGop" style="@style/TopChip" android:text="K:60" />
+        <TextView android:id="@+id/tvQueue" style="@style/TopChip" android:text="Q:5" />
+        <TextView android:id="@+id/tvCodec" style="@style/TopChip" android:text="H.265" />
 
         <!-- ====== 中间：RTSP 地址 (弹性空间 + 可点击复制) ====== -->
-        <LinearLayout
+        <FrameLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:gravity="center"
-            android:orientation="horizontal"
-            android:layout_marginStart="8dp"
-            android:layout_marginEnd="8dp"
-            android:background="?attr/selectableItemBackground"
-            android:clickable="true"
-            android:focusable="true"
-            android:paddingStart="6dp"
-            android:paddingEnd="6dp"
-            android:paddingTop="4dp"
-            android:paddingBottom="4dp"
-            android:id="@+id/btnRtspUrlLayout">
+            android:layout_marginStart="6dp"
+            android:layout_marginEnd="6dp">
 
-            <TextView
-                android:id="@+id/tvStreamUrl"
+            <LinearLayout
+                android:id="@+id/btnRtspUrlLayout"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="rtsp://..."
-                android:textColor="#88FFFFFF"
-                android:textSize="10sp"
-                android:maxWidth="280dp"
-                android:singleLine="true"
-                android:ellipsize="middle" />
+                android:layout_gravity="center"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:background="@drawable/bg_url_pill"
+                android:clickable="true"
+                android:focusable="true"
+                android:minHeight="30dp"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:paddingTop="4dp"
+                android:paddingBottom="4dp">
 
-            <TextView
-                android:id="@+id/tvTransport"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="UDP"
-                android:textColor="#66FFFFFF"
-                android:textSize="9sp"
-                android:layout_marginStart="6dp" />
+                <TextView
+                    android:id="@+id/tvStreamUrl"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="rtsp://..."
+                    android:fontFamily="monospace"
+                    android:textColor="@color/text_primary"
+                    android:textSize="11sp"
+                    android:maxWidth="260dp"
+                    android:singleLine="true"
+                    android:ellipsize="middle" />
 
-            <TextView
-                android:id="@+id/tvClientIp"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text=""
-                android:textColor="#FF4444"
-                android:textSize="9sp"
-                android:textStyle="bold"
-                android:layout_marginStart="6dp" />
+                <TextView
+                    android:id="@+id/tvTransport"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="UDP"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="10sp"
+                    android:fontFamily="sans-serif-medium"
+                    android:layout_marginStart="8dp" />
 
-            <TextView
-                android:id="@+id/tvWifi"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text=""
-                android:textColor="#88FFFFFF"
-                android:textSize="9sp"
-                android:layout_marginStart="6dp" />
-        </LinearLayout>
+                <TextView
+                    android:id="@+id/tvClientIp"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text=""
+                    android:textColor="@color/live_green"
+                    android:textSize="10sp"
+                    android:fontFamily="sans-serif-medium"
+                    android:layout_marginStart="8dp" />
 
-        <!-- ====== 右侧：语言 / 预览 / 音频 / 闪光灯 / 翻转 / 网络 ====== -->
-        <TextView
-            android:id="@+id/tvLanguage"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:background="?attr/selectableItemBackground"
-            android:clickable="true"
-            android:focusable="true"
-            android:paddingStart="5dp"
-            android:paddingEnd="5dp"
-            android:paddingTop="3dp"
-            android:paddingBottom="3dp"
-            android:text="中"
-            android:textColor="#88FFFFFF"
-            android:textSize="11sp" />
+                <TextView
+                    android:id="@+id/tvWifi"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text=""
+                    android:textColor="@color/text_secondary"
+                    android:textSize="10sp"
+                    android:layout_marginStart="8dp" />
+            </LinearLayout>
+        </FrameLayout>
 
-        <ImageButton
-            android:id="@+id/btnPreview"
-            android:layout_width="32dp"
-            android:layout_height="32dp"
-            android:layout_marginStart="3dp"
-            android:background="?attr/selectableItemBackgroundBorderless"
-            android:src="@android:drawable/ic_menu_view"
-            app:tint="#FFFFFF"
-            android:contentDescription="Preview" />
+        <!-- ====== 右侧：语言 / 预览 / 音频 / 闪光灯 / 翻转 / 网络 / 性能 / 帮助 ====== -->
+        <TextView android:id="@+id/tvLanguage" style="@style/TopChip" android:text="中"
+            android:textColor="@color/text_secondary" android:layout_marginEnd="2dp" />
 
-        <ImageButton
-            android:id="@+id/btnAudio"
-            android:layout_width="32dp"
-            android:layout_height="32dp"
-            android:layout_marginStart="3dp"
-            android:background="?attr/selectableItemBackgroundBorderless"
-            android:src="@android:drawable/ic_btn_speak_now"
-            app:tint="#FFFFFF"
-            android:contentDescription="Audio" />
-
-        <ImageButton
-            android:id="@+id/btnFlash"
-            android:layout_width="32dp"
-            android:layout_height="32dp"
-            android:layout_marginStart="3dp"
-            android:background="?attr/selectableItemBackgroundBorderless"
-            android:src="@drawable/ic_flash_off"
-            android:contentDescription="Flash" />
-
-        <ImageButton
-            android:id="@+id/btnFlip"
-            android:layout_width="32dp"
-            android:layout_height="32dp"
-            android:layout_marginStart="3dp"
-            android:background="?attr/selectableItemBackgroundBorderless"
-            android:src="@android:drawable/ic_menu_rotate"
-            app:tint="#FFFFFF"
-            android:contentDescription="Flip" />
-
-        <ImageButton
-            android:id="@+id/btnSettings"
-            android:layout_width="32dp"
-            android:layout_height="32dp"
-            android:layout_marginStart="3dp"
-            android:background="?attr/selectableItemBackgroundBorderless"
-            android:src="@drawable/ic_network"
-            android:contentDescription="Network" />
-
-        <ImageButton
-            android:id="@+id/btnPerfToggle"
-            android:layout_width="32dp"
-            android:layout_height="32dp"
-            android:layout_marginStart="3dp"
-            android:background="?attr/selectableItemBackgroundBorderless"
-            android:src="@drawable/ic_perf"
-            android:contentDescription="Performance Monitor" />
-
-        <ImageButton
-            android:id="@+id/btnHelp"
-            android:layout_width="32dp"
-            android:layout_height="32dp"
-            android:layout_marginStart="3dp"
-            android:background="?attr/selectableItemBackgroundBorderless"
-            android:src="@drawable/ic_help"
-            android:contentDescription="Help" />
+        <ImageButton android:id="@+id/btnPreview" style="@style/TopIcon"
+            android:src="@drawable/ic_eye" android:contentDescription="Preview" />
+        <ImageButton android:id="@+id/btnAudio" style="@style/TopIcon"
+            android:src="@drawable/ic_mic" android:contentDescription="Audio" />
+        <ImageButton android:id="@+id/btnFlash" style="@style/TopIcon"
+            android:src="@drawable/ic_flash_off" android:contentDescription="Flash" />
+        <ImageButton android:id="@+id/btnFlip" style="@style/TopIcon"
+            android:src="@drawable/ic_flip_camera" android:contentDescription="Flip" />
+        <ImageButton android:id="@+id/btnSettings" style="@style/TopIcon"
+            android:src="@drawable/ic_network" android:contentDescription="Network" />
+        <ImageButton android:id="@+id/btnPerfToggle" style="@style/TopIcon"
+            android:src="@drawable/ic_perf" android:contentDescription="Performance Monitor" />
+        <ImageButton android:id="@+id/btnHelp" style="@style/TopIcon"
+            android:src="@drawable/ic_help" android:contentDescription="Help" />
     </LinearLayout>
 
     <!-- Performance Monitor HUD Overlay -->
@@ -316,85 +171,40 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:background="#A6000000"
-        android:padding="8dp"
+        android:background="@drawable/bg_hud"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp"
+        android:paddingTop="7dp"
+        android:paddingBottom="10dp"
         android:elevation="4dp"
         android:visibility="gone"
         android:layout_marginStart="12dp"
-        android:layout_marginTop="12dp"
         app:layout_constraintTop_toBottomOf="@id/layoutTopControls"
         app:layout_constraintStart_toStartOf="parent">
 
-        <TextView
-            android:id="@+id/tvPerfNetwork"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:textColor="#00FF00"
-            android:textSize="10sp"
-            android:fontFamily="monospace"
-            android:text="NET: 0.00 MB/s" />
-
-        <TextView
-            android:id="@+id/tvPerfCpu"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:textColor="#33B5E5"
-            android:textSize="10sp"
-            android:fontFamily="monospace"
-            android:text="CPU: 0.0%"
-            android:layout_marginTop="2dp" />
-
-        <TextView
-            android:id="@+id/tvPerfMemory"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:textColor="#FFBB33"
-            android:textSize="10sp"
-            android:fontFamily="monospace"
-            android:text="MEM: 0.0 MB"
-            android:layout_marginTop="2dp" />
-
-        <TextView
-            android:id="@+id/tvPerfAbrLoss"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:textColor="#FF8800"
-            android:textSize="10sp"
-            android:fontFamily="monospace"
-            android:text="ABR: -- / Loss: --"
-            android:layout_marginTop="2dp"
-            android:visibility="gone" />
-
-        <TextView
-            android:id="@+id/tvPerfFpsQueue"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:textColor="#FF00FF"
-            android:textSize="10sp"
-            android:fontFamily="monospace"
-            android:text="FPS: -- / Buf: --"
-            android:layout_marginTop="2dp"
-            android:visibility="gone" />
-
-        <TextView
-            android:id="@+id/tvPerfFrames"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:textColor="#FF4444"
-            android:textSize="10sp"
-            android:fontFamily="monospace"
-            android:text="Sent: -- / Drop: --"
-            android:layout_marginTop="2dp"
-            android:visibility="gone" />
+        <TextView android:id="@+id/tvPerfNetwork" style="@style/HudLine"
+            android:textColor="#30D158" android:text="NET: 0.00 MB/s" />
+        <TextView android:id="@+id/tvPerfCpu" style="@style/HudLine"
+            android:textColor="#64D2FF" android:text="CPU: 0.0%" />
+        <TextView android:id="@+id/tvPerfMemory" style="@style/HudLine"
+            android:textColor="#FFD60A" android:text="MEM: 0.0 MB" />
+        <TextView android:id="@+id/tvPerfAbrLoss" style="@style/HudLine"
+            android:textColor="#FF9F0A" android:text="ABR: -- / Loss: --" android:visibility="gone" />
+        <TextView android:id="@+id/tvPerfFpsQueue" style="@style/HudLine"
+            android:textColor="#BF5AF2" android:text="FPS: -- / Buf: --" android:visibility="gone" />
+        <TextView android:id="@+id/tvPerfFrames" style="@style/HudLine"
+            android:textColor="#FF6961" android:text="Sent: -- / Drop: --" android:visibility="gone" />
     </LinearLayout>
 
-    <!-- 右侧：开始/停止按钮 -->
+    <!-- 右侧：开始/停止按钮 (idle: red dot, streaming: red stop square) -->
     <ImageButton
         android:id="@+id/fabAction"
         android:layout_width="72dp"
         android:layout_height="72dp"
         android:layout_marginEnd="24dp"
         android:background="@drawable/ic_shutter_pro"
+        android:contentDescription="Start / stop streaming"
+        android:elevation="6dp"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
@@ -405,10 +215,11 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:minHeight="0dp"
-        android:background="@color/mi_pro_bg_semi"
+        android:background="@drawable/bg_scrim_bottom"
+        android:paddingTop="28dp"
         android:orientation="vertical"
         android:gravity="center_vertical"
-        android:paddingBottom="24dp"
+        android:paddingBottom="16dp"
         app:layout_constraintBottom_toBottomOf="parent">
 
         <!-- 刻度拨轮 -->
