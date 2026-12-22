@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Record button while streaming: white ring with a red rounded square (stop) -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="oval">
+            <stroke android:width="3dp" android:color="#FFFFFF" />
+            <size android:width="72dp" android:height="72dp" />
+        </shape>
+    </item>
+    <item android:top="22dp" android:left="22dp" android:right="22dp" android:bottom="22dp">
+        <shape android:shape="rectangle">
+            <solid android:color="@color/live_red" />
+            <corners android:radius="6dp" />
+        </shape>
+    </item>
+</layer-list>

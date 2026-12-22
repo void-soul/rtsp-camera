@@ -26,7 +26,7 @@ class MainEventHandlers(
 
         streamManager.callback = object : StreamManager.Callback {
             override fun onClientIpChanged(ip: String?) {
-                uiController.tvClientIp.text = if (ip != null) " $ip" else ""
+                uiController.tvClientIp.text = if (ip != null) "● $ip" else ""
                 // Flash red border when client disconnects while streaming is active
                 if (ip == null && streamManager.isStreaming()) {
                     uiController.startAlertBorder()

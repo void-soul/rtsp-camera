@@ -421,10 +421,10 @@ class UiController(
             HelpItem(android.R.drawable.ic_menu_agenda, "Q(帧队列容量)", "发送前暂存的视频帧数。较小值(2-3)延迟最低但易因网络抖动丢包卡顿；较大值(15-30)更平滑但积压延迟。建议网络好设小，网络差调大。"),
             HelpItem(R.drawable.ic_network, "网络设置", "配置RTSP端口和路径。"),
             HelpItem(R.drawable.ic_network, "UDP/TCP 传输", "UDP 适合实时低延迟，丢包仅产生瞬间花屏；若被 PC 防火墙拦截会降级为 TCP，网络拥塞时会导致画面卡住并累积高延迟。"),
-            HelpItem(android.R.drawable.ic_menu_view, "预览渲染", "开关预览画面，关闭可降低发热。"),
-            HelpItem(android.R.drawable.ic_btn_speak_now, "音频", "开关麦克风声音推送。"),
+            HelpItem(R.drawable.ic_eye, "预览渲染", "开关预览画面，关闭可降低发热。"),
+            HelpItem(R.drawable.ic_mic, "音频", "开关麦克风声音推送。"),
             HelpItem(R.drawable.ic_flash_off, "闪光灯", "开关手电筒/闪光灯。"),
-            HelpItem(android.R.drawable.ic_menu_rotate, "摄像头切换", "切换前置/后置摄像头。推流中不可切换。"),
+            HelpItem(R.drawable.ic_flip_camera, "摄像头切换", "切换前置/后置摄像头。推流中不可切换。"),
             HelpItem(android.R.drawable.ic_menu_sort_by_size, "变焦/曝光/对焦", "通过底部拨轮调节。不同镜头支持程度不同。"),
             HelpItem(android.R.drawable.ic_menu_sort_by_size, "白平衡/滤镜", "通过底部按钮选择。不同镜头支持程度不同。"),
             HelpItem(android.R.drawable.ic_menu_preferences, "语言", "切换界面语言(中文/English/自动)。"),
@@ -436,10 +436,10 @@ class UiController(
             HelpItem(android.R.drawable.ic_menu_agenda, "Q (Queue Capacity)", "Number of frames cached before sending. Smaller (2-3) = lowest latency but prone to stutters; larger (15-30) = smoother but aggregates latency under packet loss."),
             HelpItem(R.drawable.ic_network, "Network", "Configure RTSP port & path."),
             HelpItem(R.drawable.ic_network, "UDP/TCP Transport", "UDP is ideal for real-time video (drops cause brief glitches but no lag); TCP is used if UDP is blocked by firewall, accumulating latency under network congestion."),
-            HelpItem(android.R.drawable.ic_menu_view, "Preview", "Toggle preview rendering. Disable to reduce heat."),
-            HelpItem(android.R.drawable.ic_btn_speak_now, "Audio", "Toggle microphone streaming."),
+            HelpItem(R.drawable.ic_eye, "Preview", "Toggle preview rendering. Disable to reduce heat."),
+            HelpItem(R.drawable.ic_mic, "Audio", "Toggle microphone streaming."),
             HelpItem(R.drawable.ic_flash_off, "Flash", "Toggle flashlight / torch."),
-            HelpItem(android.R.drawable.ic_menu_rotate, "Camera Switch", "Switch front/rear camera. Not available during streaming."),
+            HelpItem(R.drawable.ic_flip_camera, "Camera Switch", "Switch front/rear camera. Not available during streaming."),
             HelpItem(android.R.drawable.ic_menu_sort_by_size, "Zoom/EV/Focus", "Adjust via bottom dial. Support varies by camera."),
             HelpItem(android.R.drawable.ic_menu_sort_by_size, "WB/Filter", "Select via bottom buttons. Support varies by camera."),
             HelpItem(android.R.drawable.ic_menu_preferences, "Language", "Switch interface language (中文/English/Auto)."),
@@ -592,9 +592,11 @@ class UiController(
     }
 
     fun updateTogglesUI() {
-        val activeColor = Color.parseColor("#FFD700"); val inactiveColor = Color.WHITE
+        val activeColor = Color.parseColor("#FFD700"); val inactiveColor = Color.parseColor("#B3FFFFFF")
         val disabledAlpha = 0.35f
+        btnAudio.setImageResource(if (settingsManager.audioEnabled) R.drawable.ic_mic else R.drawable.ic_mic_off)
         btnAudio.setColorFilter(if (settingsManager.audioEnabled) activeColor else inactiveColor)
+        btnPreview.setImageResource(if (settingsManager.previewEnabled) R.drawable.ic_eye else R.drawable.ic_eye_off)
         btnPreview.setColorFilter(if (settingsManager.previewEnabled) activeColor else inactiveColor)
         btnFlash.setImageResource(if (isTorchOn) R.drawable.ic_flash_on else R.drawable.ic_flash_off)
         btnFlash.setColorFilter(if (isTorchOn) activeColor else inactiveColor)
@@ -628,7 +630,7 @@ class UiController(
             val enabled = settingsManager.perfMonitorEnabled
             layoutPerfMonitor.visibility = if (enabled) View.VISIBLE else View.GONE
             val activeColor = Color.parseColor("#FFD700")
-            val inactiveColor = Color.WHITE
+            val inactiveColor = Color.parseColor("#B3FFFFFF")
             btnPerfToggle.setColorFilter(if (enabled) activeColor else inactiveColor)
         }
     }
@@ -731,7 +733,10 @@ class UiController(
     }
 
     fun updateFab(streaming: Boolean) {
-        fabAction.setImageResource(if (streaming) android.R.drawable.ic_menu_close_clear_cancel else android.R.drawable.ic_media_play)
+        // Idle: red dot (start). Streaming: red rounded square (stop).
+        fabAction.setImageDrawable(null)
+        fabAction.setBackgroundResource(if (streaming) R.drawable.ic_shutter_stop else R.drawable.ic_shutter_pro)
+        fabAction.contentDescription = activity.getString(if (streaming) R.string.action_stop_stream else R.string.action_start_stream)
         btnSettings.isEnabled = !streaming; btnFlip.isEnabled = !streaming
         tvResolution.isEnabled = !streaming; tvBitrate.isEnabled = true; tvFps.isEnabled = true; tvGop.isEnabled = true
         updateTogglesUI()
