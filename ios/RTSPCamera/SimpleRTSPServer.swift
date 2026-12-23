@@ -7,8 +7,15 @@ class SimpleRTSPServer {
     fileprivate let videoCodec: String
     fileprivate let audioEnabled: Bool
     
+    var bindIP = ""
+    var captureTime = false
+    var cameraID = ""
+    var onTransportEvent: ((String) -> Void)?
+    var onFailure: ((String) -> Void)?
+    var onLocalAddress: ((String) -> Void)?
+    var onVideoLoss: ((UInt8) -> Void)?
     private var listener: NWListener?
-    private let queue = DispatchQueue(label: "com.gld.rtsp_camera.rtspServerQueue")
+    fileprivate let queue = DispatchQueue(label: "com.gld.rtsp_camera.rtspServerQueue")
     private var isRunning = false
     
     // Callbacks to communicate with StreamManager/MainActivity equivalent
@@ -16,7 +23,7 @@ class SimpleRTSPServer {
     var onSessionStop: (() -> Void)?
     var onClientChange: ((String?) -> Void)?
     
-    // Active sessions: IP:Port -> Session
+    // Session state and connection callbacks share the server queue.
     private var activeSession: RTSPSession?
     
     // SPS, PPS, VPS data providers
@@ -36,20 +43,33 @@ class SimpleRTSPServer {
         
         do {
             let parameters = NWParameters.tcp
+            parameters.serviceClass = .interactiveVideo
+            parameters.allowLocalEndpointReuse = true
             if let tcpOptions = parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
                 tcpOptions.noDelay = true
             }
-            listener = try NWListener(using: parameters, on: NWEndpoint.Port(integerLiteral: port))
+            let listenPort = NWEndpoint.Port(integerLiteral: port)
+            if bindIP.isEmpty {
+                listener = try NWListener(using: parameters, on: listenPort)
+            } else {
+                parameters.requiredLocalEndpoint = .hostPort(host: .init(bindIP), port: listenPort)
+                listener = try NWListener(using: parameters)
+            }
             
             listener?.newConnectionHandler = { [weak self] connection in
                 self?.handleNewConnection(connection)
             }
             
-            listener?.stateUpdateHandler = { state in
+            listener?.stateUpdateHandler = { [weak self] state in
+                guard let self else { return }
                 switch state {
                 case .ready:
                     print("RTSP Server listening on port \(self.port)")
+                case .waiting(let error):
+                    // A temporary path change does not invalidate existing connections.
+                    self.onTransportEvent?("RTSP listener waiting: \(error)")
                 case .failed(let error):
+                    self.onFailure?(error.localizedDescription)
                     print("RTSP Server listener failed: \(error)")
                 default:
                     break
@@ -59,26 +79,44 @@ class SimpleRTSPServer {
             listener?.start(queue: queue)
             isRunning = true
         } catch {
+            onFailure?(error.localizedDescription)
             print("Failed to start RTSP listener: \(error)")
         }
     }
     
     func stop() {
-        isRunning = false
-        listener?.cancel()
-        listener = nil
-        
-        activeSession?.close()
-        activeSession = nil
+        queue.async {
+            self.isRunning = false
+            self.listener?.cancel()
+            self.listener = nil
+            self.activeSession?.close()
+            self.activeSession = nil
+        }
     }
-    
+
+    func recordActivity(_ connection: NWConnection) {
+        queue.async { [weak self] in
+            guard let session = self?.activeSession, session.connection === connection else { return }
+            session.lastActivity = ProcessInfo.processInfo.systemUptime
+        }
+    }
+
     private func handleNewConnection(_ connection: NWConnection) {
         queue.async { [weak self] in
             guard let self = self else { return }
             
+            guard self.isRunning else { connection.cancel(); return }
             let clientIp = self.getIPAddress(from: connection.endpoint) ?? "Unknown"
             
             if let oldSession = self.activeSession {
+                if oldSession.isPlaying && ProcessInfo.processInfo.systemUptime - oldSession.lastActivity < 60 {
+                    let rejected = RTSPSession(connection: connection, server: self)
+                    rejected.rejectBusy = true
+                    rejected.start()
+                    // Retain the short-lived session until its reply or the request deadline.
+                    self.queue.asyncAfter(deadline: .now() + 5) { rejected.close() }
+                    return
+                }
                 print("New connection from \(clientIp) while session from \(oldSession.getClientIp()) is active. Closing old session.")
                 oldSession.close()
                 self.activeSession = nil
@@ -117,16 +155,21 @@ class SimpleRTSPServer {
 
 // MARK: - RTSP Session
 private class RTSPSession {
-    private let connection: NWConnection
+    let connection: NWConnection
     private weak var server: SimpleRTSPServer?
-    private let queue = DispatchQueue(label: "com.gld.rtsp_camera.sessionHandlerQueue")
+    private let queue: DispatchQueue
+    var lastActivity = ProcessInfo.processInfo.systemUptime
+    var rejectBusy = false
+    private var closing = false
     
     private var cSeq = 0
     private var clientVideoPort: UInt16 = 0
     private var clientAudioPort: UInt16 = 0
-    private var isPlaying = false
+    var isPlaying = false
     private let rtspSessionId = String(format: "%08X", UInt32.random(in: 0...UInt32.max))
     
+    private var videoSetup = false
+    private var audioSetup = false
     private var useTcp = false
     private var videoTcpChannel = 0
     private var audioTcpChannel = 2
@@ -134,6 +177,7 @@ private class RTSPSession {
     private var requestBuffer = Data()
     
     init(connection: NWConnection, server: SimpleRTSPServer) {
+        self.queue = server.queue
         self.connection = connection
         self.server = server
     }
@@ -143,9 +187,10 @@ private class RTSPSession {
             guard let self = self else { return }
             switch state {
             case .ready:
+                if !self.rejectBusy, let ip = self.localIP { self.server?.onLocalAddress?(ip) }
                 print("[RTSPCamera] Session connection ready")
             case .failed(let error):
-                print("[RTSPCamera] Session connection failed: \(error)")
+                self.server?.onTransportEvent?("RTSP connection failed: \(error)")
                 self.handleDisconnect()
             case .cancelled:
                 print("[RTSPCamera] Session connection cancelled")
@@ -159,10 +204,9 @@ private class RTSPSession {
     }
     
     func close() {
+        closing = true
         connection.cancel()
-        if isPlaying {
-            isPlaying = false
-        }
+        isPlaying = false
     }
     
     private func readNext() {
@@ -170,12 +214,13 @@ private class RTSPSession {
             guard let self = self else { return }
             
             if let error = error {
-                print("Session read error: \(error)")
+                self.server?.onTransportEvent?("RTSP read error: \(error)")
                 self.handleDisconnect()
                 return
             }
             
             if isComplete {
+                self.server?.onTransportEvent?("RTSP client closed connection")
                 self.handleDisconnect()
                 return
             }
@@ -185,7 +230,7 @@ private class RTSPSession {
                 self.processBuffer()
             }
             
-            self.readNext()
+            if !self.closing { self.readNext() }
         }
     }
     
@@ -195,7 +240,13 @@ private class RTSPSession {
                 guard requestBuffer.count >= 4 else { return }
                 let length = (Int(requestBuffer[2]) << 8) | Int(requestBuffer[3])
                 guard requestBuffer.count >= 4 + length else { return }
-                requestBuffer.removeSubrange(0..<(4 + length)) // Discard client RTCP interleaved packets
+                lastActivity = ProcessInfo.processInfo.systemUptime
+                // Receiver Report, first report block: fraction lost at offset 12.
+                if Int(requestBuffer[1]) == videoTcpChannel + 1, length >= 32,
+                   requestBuffer[5] == 201, requestBuffer[4] & 0x1f > 0 {
+                    server?.onVideoLoss?(requestBuffer[16])
+                }
+                requestBuffer.removeSubrange(0..<(4 + length))
             } else {
                 let delimiter = Data([0x0D, 0x0A, 0x0D, 0x0A])
                 guard let range = requestBuffer.range(of: delimiter) else {
@@ -211,8 +262,10 @@ private class RTSPSession {
                 
                 if let requestString = String(data: requestData, encoding: .utf8) {
                     print("[RTSPCamera] Client Request:\n\(requestString.trimmingCharacters(in: .whitespacesAndNewlines))")
+                    lastActivity = ProcessInfo.processInfo.systemUptime
                     let (response, isPlayRequest) = processRequest(requestString)
                     print("[RTSPCamera] Server Response:\n\(response.trimmingCharacters(in: .whitespacesAndNewlines))")
+                    let closeAfterReply = closing
                     connection.send(content: response.data(using: .utf8), completion: .contentProcessed({ [weak self] error in
                         guard let self = self else { return }
                         if let error = error {
@@ -220,22 +273,26 @@ private class RTSPSession {
                         } else {
                             print("[RTSPCamera] Response sent successfully, isPlayRequest = \(isPlayRequest)")
                         }
-                        if isPlayRequest {
+                        if closeAfterReply || error != nil {
+                            self.handleDisconnect()
+                        } else if isPlayRequest && !self.closing {
                             self.triggerSessionPlay()
                         }
                     }))
+                    if closing { return }
                 }
             }
         }
     }
     
+    private var didStart = false
     private func triggerSessionPlay() {
         print("[RTSPCamera] triggerSessionPlay called. isPlaying = \(isPlaying)")
-        if !isPlaying {
-            isPlaying = true
+        if !didStart {
+            didStart = true
             let clientIp = getClientIp()
             print("[RTSPCamera] Triggering server.onSessionPlay: host=\(clientIp), videoPort=\(clientVideoPort), audioPort=\(clientAudioPort), useTcp=\(useTcp)")
-            server?.onSessionPlay?(clientIp, clientVideoPort, clientAudioPort, useTcp, connection, videoTcpChannel, audioTcpChannel)
+            server?.onSessionPlay?(clientIp, clientVideoPort, clientAudioPort, useTcp, connection, videoTcpChannel, audioSetup ? audioTcpChannel : -1)
         }
     }
     
@@ -257,6 +314,11 @@ private class RTSPSession {
             }
         }
         
+        if rejectBusy {
+            closing = true
+            return (buildResponse("453 Not Enough Bandwidth", "Connection: close"), false)
+        }
+
         print("RTSP \(method) for \(url)")
         
         switch method {
@@ -282,6 +344,9 @@ private class RTSPSession {
             
             let isTcpRequest = transportHeader.lowercased().contains("tcp") || transportHeader.lowercased().contains("interleaved")
             
+            guard !(videoSetup || audioSetup) || isTcpRequest == useTcp else {
+                return (buildResponse("461 Unsupported Transport", ""), false)
+            }
             // Extract ports
             var clientPort: UInt16 = 0
             if let portRangeRange = transportHeader.range(of: "client_port=") {
@@ -298,6 +363,7 @@ private class RTSPSession {
                     let channelsSubstring = transportHeader[interleavedRangeRange.upperBound...]
                     let channels = channelsSubstring.components(separatedBy: ";").first?.components(separatedBy: "-") ?? []
                     if let firstChannel = channels.first, let channelVal = Int(firstChannel.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                        guard (0...254).contains(channelVal) else { return (buildResponse("461 Unsupported Transport", ""), false) }
                         if url.contains("track0") {
                             videoTcpChannel = channelVal
                         } else if url.contains("track1") {
@@ -307,6 +373,10 @@ private class RTSPSession {
                 }
             }
             
+            if !isTcpRequest && (clientPort == 0 || clientPort == UInt16.max) {
+                return (buildResponse("461 Unsupported Transport", ""), false)
+            }
+            if url.contains("track1") { audioSetup = true } else { videoSetup = true }
             var transportResp = ""
             if useTcp {
                 let ch = url.contains("track0") ? videoTcpChannel : audioTcpChannel
@@ -323,11 +393,13 @@ private class RTSPSession {
             return (buildResponse("200 OK", transportResp), false)
             
         case "PLAY":
+            guard videoSetup else { return (buildResponse("455 Method Not Valid in This State", ""), false) }
+            isPlaying = true
             print("[RTSPCamera] PLAY request parsed successfully. Session: \(rtspSessionId)")
             return (buildResponse("200 OK", "Session: \(rtspSessionId)"), true)
             
         case "TEARDOWN":
-            handleDisconnect()
+            closing = true
             return (buildResponse("200 OK", "Session: \(rtspSessionId)"), false)
             
         case "GET_PARAMETER", "SET_PARAMETER":
@@ -338,6 +410,11 @@ private class RTSPSession {
         }
     }
     
+    private var localIP: String? {
+        guard case let .hostPort(host, _) = connection.currentPath?.localEndpoint else { return nil }
+        return String(describing: host).components(separatedBy: "%")[0]
+    }
+
     private func buildSDP() -> String {
         guard let server = server else { return "" }
         let isH265 = (server.videoCodec == "h265")
@@ -348,8 +425,9 @@ private class RTSPSession {
         
         print("[RTSPCamera] buildSDP: SPS length = \(sps?.count ?? -1), PPS length = \(pps?.count ?? -1), VPS length = \(vps?.count ?? -1)")
         
-        let ip = Utils.getIPAddress()
-        let base = "rtsp://\(ip):\(server.port)\(server.path)"
+        let ip = localIP ?? Utils.getIPAddress()
+        let authority = ip.contains(":") ? "[\(ip)]" : ip
+        let base = "rtsp://\(authority):\(server.port)\(server.path)"
         
         var videoSection = ""
         if isH265 {
@@ -388,6 +466,10 @@ private class RTSPSession {
                            "a=control:\(base)/track0\r\n"
         }
         
+        if server.captureTime {
+            videoSection += "a=extmap:1 urn:ietf:params:rtp-hdrext:ntp-64\r\n"
+            videoSection += "a=x-camera-id:\(server.cameraID)\r\n"
+        }
         let audioSection = server.audioEnabled ?
             "m=audio 0 RTP/AVP 97\r\n" +
             "a=rtpmap:97 mpeg4-generic/44100/1\r\n" +
@@ -395,9 +477,9 @@ private class RTSPSession {
             "a=control:\(base)/track1\r\n" : ""
             
         return "v=0\r\n" +
-               "o=- 0 0 IN IP4 \(ip)\r\n" +
+               "o=- 0 0 IN \(ip.contains(":") ? "IP6" : "IP4") \(ip)\r\n" +
                "s=RTSP Camera\r\n" +
-               "c=IN IP4 0.0.0.0\r\n" +
+               (ip.contains(":") ? "c=IN IP6 ::\r\n" : "c=IN IP4 0.0.0.0\r\n") +
                "t=0 0\r\n" +
                "a=range:npt=now-\r\n" +
                videoSection +
@@ -427,7 +509,7 @@ private class RTSPSession {
     }
     
     private func handleDisconnect() {
-        connection.cancel()
+        close()
         server?.clearSession(session: self)
     }
 }

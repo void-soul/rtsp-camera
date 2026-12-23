@@ -17,6 +17,23 @@ class SettingsManager {
         set { defaults.set(newValue, forKey: "fps") }
     }
     
+    var recommended: Bool {
+        get { defaults.bool(forKey: "recommended") }
+        set { defaults.set(newValue, forKey: "recommended") }
+    }
+
+    @discardableResult
+    func applyRecommendation(hdr: Bool) -> Bool {
+        guard recommended else { return false }
+        let profile = StreamProfile(width: getWidth(), height: getHeight(), fps: fps, hdr: hdr)
+        let reset = bitrate != profile.bitrate || adaptiveBitrate != profile.adaptive
+        if bitrate != profile.bitrate { bitrate = profile.bitrate }
+        if gop != profile.gop { gop = profile.gop }
+        if videoCodec != profile.codec { videoCodec = profile.codec }
+        if adaptiveBitrate != profile.adaptive { adaptiveBitrate = profile.adaptive }
+        return reset
+    }
+
     var bitrate: Int {
         get { defaults.integer(forKey: "bitrate") == 0 ? 30 : defaults.integer(forKey: "bitrate") }
         set { defaults.set(newValue, forKey: "bitrate") } // in Mbps
@@ -27,6 +44,16 @@ class SettingsManager {
         set { defaults.set(newValue, forKey: "gop") }
     }
     
+    var bindIP: String {
+        get { defaults.string(forKey: "bindIP") ?? "" }
+        set { defaults.set(newValue, forKey: "bindIP") }
+    }
+
+    var adaptiveBitrate: Bool {
+        get { defaults.object(forKey: "adaptiveBitrate") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "adaptiveBitrate") }
+    }
+
     var rtspPort: Int {
         get { defaults.integer(forKey: "rtspPort") == 0 ? 9527 : defaults.integer(forKey: "rtspPort") }
         set { defaults.set(newValue, forKey: "rtspPort") }

@@ -1,0 +1,331 @@
+import AVFoundation
+import VideoToolbox
+
+// Fail on a stalled encoder teardown instead of leaving CI blocked forever.
+DispatchQueue.global().asyncAfter(deadline: .now() + 45) { fatalError("Test timeout") }
+
+func checkSlowReader() {
+    let queue = FrameProvider(capacity: 2, byteLimit: 8)
+    let blocked = DispatchSemaphore(value: 0)
+    let resume = DispatchSemaphore(value: 0)
+    let recovered = DispatchSemaphore(value: 0)
+    var requests = 0
+    queue.keyframeRequester = { requests += 1 }
+    queue.setConsumer { frame in
+        if frame.timestampUs == 0 {
+            blocked.signal()
+            resume.wait()
+        } else {
+            precondition(frame.isKeyFrame && frame.timestampUs == 5)
+            recovered.signal()
+        }
+    }
+    let data = Data(repeating: 1, count: 4)
+    queue.add(data, timestampUs: 0, isKeyFrame: true)
+    precondition(blocked.wait(timeout: .now() + 2) == .success)
+    for t in 1...4 { queue.add(data, timestampUs: Int64(t)) }
+    precondition(requests == 1 && queue.totalDroppedFrames == 4)
+    queue.add(data, timestampUs: 5, isKeyFrame: true)
+    resume.signal()
+    precondition(recovered.wait(timeout: .now() + 2) == .success)
+    queue.setConsumer(nil)
+    precondition(!queue.hasConsumer)
+    print("Slow reader and keyframe recovery passed")
+}
+
+func checkTimestampGaps() {
+    let provider = FrameProvider(capacity: 10, byteLimit: 128)
+    provider.setExpectedFPS(60)
+    provider.setConsumer { _ in }
+    let data = Data([1])
+    provider.add(data, timestampUs: 0)
+    provider.recordCaptureDrop()
+    provider.add(data, timestampUs: 116_678)
+    precondition(provider.totalDroppedFrames == 6)
+    // Capture callbacks can arrive after the encoder has already shown the gap.
+    provider.recordCaptureDrop()
+    provider.add(data, timestampUs: 133_345)
+    precondition(provider.totalDroppedFrames == 6)
+    provider.setExpectedFPS(30)
+    provider.add(data, timestampUs: 300_000)
+    provider.add(data, timestampUs: 333_333)
+    precondition(provider.totalDroppedFrames == 6)
+    provider.setConsumer(nil)
+    precondition(provider.totalDroppedFrames == 0)
+}
+
+func checkVideo() {
+    let encoder = H264Encoder()
+    var pixelBuffer: CVPixelBuffer?
+    let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
+    precondition(CVPixelBufferCreate(nil, 1280, 720, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                     attributes, &pixelBuffer) == kCVReturnSuccess)
+    var frames = 0
+    encoder.setCallback { data, _, _ in
+        precondition(!data.isEmpty)
+        frames += 1
+    }
+    for i in 0..<40 {
+        let before = frames
+        let codec = i.isMultiple(of: 2) ? "h265" : "h264"
+        encoder.configure(width: 1280, height: 720, codec: codec, fps: 60, bitrateMbps: 5, gop: 10)
+        for j in 0..<6 {
+            encoder.encode(pixelBuffer: pixelBuffer!, timestampUs: Int64(j * 16_667))
+        }
+        encoder.stop()
+        precondition(frames > before && !encoder.needsParameterSets)
+    }
+    print("40 H.264/HEVC start-stop cycles, \(frames) frames")
+}
+
+func checkHDRTransition() {
+    guard VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) else { return }
+    let encoder = H264Encoder()
+    var frames = 0
+    encoder.setCallback { data, _, _ in
+        precondition(!data.isEmpty)
+        frames += 1
+    }
+    for hdr in [false, true, false] {
+        let type = hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        var buffer: CVPixelBuffer?
+        let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
+        precondition(CVPixelBufferCreate(nil, 1280, 720, type, attrs, &buffer) == kCVReturnSuccess)
+        encoder.configure(width: 1280, height: 720, codec: "h265", fps: 60, bitrateMbps: 5, gop: 10, hdr: hdr)
+        for i in 0..<12 {
+            encoder.encode(pixelBuffer: buffer!, timestampUs: Int64(i * 16_667))
+        }
+        let deadline = Date().addingTimeInterval(3)
+        while encoder.needsParameterSets && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        precondition(!encoder.needsParameterSets && encoder.vps != nil)
+    }
+    encoder.stop()
+    precondition(frames == 36)
+    print("HEVC SDR → HLG → SDR, \(frames) frames")
+}
+
+func checkAudio(rate: Int32) {
+    let encoder = AudioEncoder()
+    var timestamps: [Int64] = []
+    encoder.setCallback { data, pts in
+        precondition(!data.isEmpty)
+        timestamps.append(pts)
+    }
+    encoder.configure(sampleRate: 44_100, channels: 1)
+    let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(rate),
+                               channels: 1, interleaved: true)!
+    let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1024)!
+    pcm.frameLength = 1024
+    memset(pcm.int16ChannelData![0], 0, 2048)
+    for i in 0..<160 {
+        var sample: CMSampleBuffer?
+        let pts = CMTime(value: Int64(i * 1024), timescale: rate)
+        precondition(CMAudioSampleBufferCreateWithPacketDescriptions(
+            allocator: nil, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil,
+            formatDescription: format.formatDescription, sampleCount: 1024,
+            presentationTimeStamp: pts, packetDescriptions: nil, sampleBufferOut: &sample) == noErr)
+        precondition(CMSampleBufferSetDataBufferFromAudioBufferList(
+            sample!, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
+            flags: 0, bufferList: pcm.audioBufferList) == noErr)
+        encoder.encode(sampleBuffer: sample!)
+    }
+    encoder.stop()
+    // Allow for converter priming and one unflushed packet.
+    precondition(abs(Double(timestamps.count) - 160 * 44_100 / Double(rate)) <= 2)
+    for (a, b) in zip(timestamps, timestamps.dropFirst()) {
+        precondition((23_219...23_220).contains(b - a))
+    }
+    print("\(rate) Hz → 44100 Hz, \(timestamps.count) AAC packets")
+}
+
+checkSlowReader()
+checkTimestampGaps()
+checkVideo()
+checkHDRTransition()
+for rate: Int32 in [8000, 16000, 44100, 48000] { checkAudio(rate: rate) }
+
+func checkThermalPolicy() {
+    var policy = ThermalPolicy()
+    func sample(_ state: ProcessInfo.ThermalState, _ stress: Bool, _ now: Double, _ expected: Double) {
+        policy.update(state, stressed: stress, now: now)
+        precondition(policy.factor == expected, "Unexpected thermal limit at \(now)")
+    }
+    sample(.nominal, true, 0, 1)
+    sample(.fair, true, 100, 1)
+    sample(.serious, false, 200, 1)
+    sample(.serious, true, 201, 1)
+    sample(.serious, false, 210, 1)
+    sample(.serious, true, 211, 1)
+    sample(.serious, true, 221, 0.75)
+    sample(.serious, true, 256, 0.5)
+    sample(.serious, false, 257, 0.5)
+    sample(.serious, false, 286, 0.5)
+    sample(.serious, false, 287, 0.75)
+    sample(.serious, false, 317, 1)
+    sample(.serious, true, 318, 1)
+    sample(.serious, true, 328, 0.75)
+    sample(.fair, true, 329, 1)
+    sample(.critical, false, 330, 0)
+    print("Thermal policy passed")
+}
+checkThermalPolicy()
+
+func checkStreamProfiles() {
+    for (width, height, fps, hdr, expected) in [
+        (640, 480, 24, false, 1), (1280, 720, 30, false, 3),
+        (1280, 960, 60, false, 7), (1920, 1080, 30, false, 6),
+        (1920, 1080, 60, false, 10), (1920, 1080, 120, false, 20),
+        (2560, 1440, 60, false, 15), (2560, 1920, 60, false, 20),
+        (3840, 2160, 30, false, 15), (3840, 2160, 60, false, 25),
+        (3840, 2160, 60, true, 30), (3840, 2160, 120, true, 60)
+    ] {
+        let profile = StreamProfile(width: width, height: height, fps: fps, hdr: hdr)
+        precondition(profile.bitrate == expected && profile.gop == min(30, fps))
+        precondition(profile.codec == "h265" && profile.adaptive)
+    }
+    print("Stream profiles passed")
+}
+checkStreamProfiles()
+
+func checkVideoBurst(fps: Int, byteLimit: Int, count: Int) {
+    let q = FrameProvider(capacity: 10, byteLimit: byteLimit)
+    q.setExpectedFPS(fps)
+    let entered = DispatchSemaphore(value: 0)
+    let resume = DispatchSemaphore(value: 0)
+    let done = DispatchSemaphore(value: 0)
+    var requests = 0
+    q.keyframeRequester = { requests += 1 }
+    q.setConsumer { frame in
+        if frame.timestampUs == 0 {
+            entered.signal()
+            resume.wait()
+        } else {
+            precondition(frame.isKeyFrame)
+            done.signal()
+        }
+    }
+    let data = Data([1, 2])
+    func push(_ i: Int, key: Bool = false) {
+        q.add(data, timestampUs: Int64(i * 1_000_000 / fps), isKeyFrame: key)
+    }
+    push(0, key: true)
+    precondition(entered.wait(timeout: .now() + 2) == .success)
+    for i in 1...count { push(i) }
+    precondition(requests == 0 && q.totalDroppedFrames == 0)
+    push(count + 1)
+    push(count + 2)
+    precondition(requests == 1 && q.totalDroppedFrames == count + 2)
+    push(count + 3, key: true)
+    resume.signal()
+    precondition(done.wait(timeout: .now() + 2) == .success)
+    q.setConsumer(nil)
+}
+checkVideoBurst(fps: 30, byteLimit: 100, count: 5)
+checkVideoBurst(fps: 60, byteLimit: 100, count: 10)
+checkVideoBurst(fps: 120, byteLimit: 100, count: 10)
+checkVideoBurst(fps: 60, byteLimit: 6, count: 3)
+print("Burst limits and recovery passed")
+
+func checkSync() {
+    for unix in [1_800_000_000.125, 2_200_000_000.875] {
+        let stamp = NetworkTime.pack(unix)
+        precondition(NetworkTime.unpack(stamp, near: unix) == unix)
+        let ext = NetworkTime.extensionHeader(stamp)
+        precondition(ext.count == 16 && NetworkTime.read(ext, at: 5) == stamp)
+        var reply = Data([36,1]) + Data(repeating: 0, count: 22)
+        reply.append(NetworkTime.bytes(stamp))
+        for _ in 0..<2 { reply.append(NetworkTime.bytes(NetworkTime.pack(unix + 0.012))) }
+        let sample = ClockSample.parse(reply, sent: 0, received: 0.004, cookie: stamp, base: unix)
+        precondition(abs(sample!.offset - 0.010) < 0.000001)
+        precondition(ClockSample.parse(reply, sent: 0, received: 0.004, cookie: 0, base: unix) == nil)
+    }
+    var fit = ClockFit()
+    for i in 0...20 {
+        let t = Double(i * 10)
+        let sample = ClockSample(time: t, offset: 0.02 + t * 0.00002, delay: 0.002)
+        fit.update(Array(repeating: sample, count: 5), now: t, live: i > 0)
+    }
+    precondition(abs(fit.offset(at: 260) - 0.0252) < 1e-8)
+    let old = fit.offset(at: 260)
+    let jump = ClockSample(time: 260, offset: -0.1, delay: 0.002)
+    fit.update(Array(repeating: jump, count: 5), now: 260, live: true)
+    precondition(fit.offset(at: 260) == old && fit.offset(at: 261) > old - 0.002)
+    for rate: UInt32 in [90000,44100] {
+        var reports = SenderReports()
+        let report = reports.record(count: 2, payload: 50, ssrc: 7, timestamp: .max, rate: rate,
+                                    pts: SyncClock.now - 1, clock: CMClockGetHostTimeClock(), cname: "test")!
+        precondition(report[1] == 200 && report[29] == 202)
+        precondition(NetworkTime.read(report, at: 20) == (2 << 32) + 50)
+        precondition(abs(Int(NetworkTime.read(report, at: 16) >> 32) - Int(rate)) < 500)
+    }
+}
+checkSync()
+print("Clock fitting, NTP era, holdover, slew, RTP extension and compound SR passed")
+
+// A day of virtual uptime with opposite oscillator errors, jitter, a congested
+// path, and one minute of lost clock traffic every hour.
+func checkLongRun() {
+    var clocks = [ClockFit(), ClockFit()]
+    var worst = 0.0
+    for step in 0...8640 {
+        let t = Double(step * 10)
+        var estimates = [Double]()
+        for index in clocks.indices {
+            let sign = index == 0 ? 1.0 : -1.0
+            let error = sign * (0.1 + t * 35e-6)
+            let host = t + error
+            if step % 360 < 354 {
+                let jitter = sign * sin(t) * 0.0003
+                let batch = (0..<5).map { i in
+                    ClockSample(time: host, offset: -error + jitter + (i > 2 ? 0.03 : 0),
+                                delay: i > 2 ? 0.09 : 0.002)
+                }
+                clocks[index].update(batch, now: host, live: step > 0)
+            }
+            precondition(clocks[index].points.count <= 32)
+            estimates.append(host + clocks[index].offset(at: host))
+        }
+        worst = max(worst, abs(estimates[0] - estimates[1]))
+    }
+    precondition(worst < 0.003)
+    print("Simulated 24 hours, maximum clock difference (ms)", worst * 1000)
+}
+checkLongRun()
+
+// Simulate the frame reader blocked for 1.62 s, independently of the TCP
+// socket buffer size. The old ten-frame queue loses reference frames here.
+func checkTransportStall(recover: Bool) {
+    let q = FrameProvider(capacity: 10, byteLimit: 8 * 1024 * 1024)
+    q.setExpectedFPS(60)
+    if recover { q.setRecoveryWindow(frames: 120) }
+    let blocked = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    let done = DispatchSemaphore(value: 0)
+    q.keyframeRequester = {}
+    var previous = -1
+    q.setConsumer { frame in
+        let index = Int(frame.timestampUs * 60 + 500_000) / 1_000_000
+        if index == 0 {
+            blocked.signal()
+            release.wait()
+        }
+        if recover { precondition(index == previous + 1) }
+        previous = index
+        if index == 99 { done.signal() }
+    }
+    func push(_ n: Int) {
+        q.add(Data(repeating: UInt8(n), count: 62500), timestampUs: Int64(n * 1_000_000 / 60),
+              isKeyFrame: n % 30 == 0 || n == 99)
+    }
+    push(0)
+    precondition(blocked.wait(timeout: .now()+2) == .success)
+    for n in 1...99 { push(n) }
+    precondition(recover ? q.totalDroppedFrames == 0 : q.totalDroppedFrames > 0)
+    precondition(q.takePeakDepth() == (recover ? 99 : 10))
+    release.signal()
+    precondition(done.wait(timeout: .now()+2) == .success)
+    q.setConsumer(nil)
+}
+checkTransportStall(recover: false)
+checkTransportStall(recover: true)
+print("Bounded TCP recovery and legacy overflow reproduced at 30 Mbps")

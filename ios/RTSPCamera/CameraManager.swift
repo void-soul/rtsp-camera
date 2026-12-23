@@ -12,9 +12,87 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published var lensPosition: Float = 0.0 // For manual focus slider (0.0 to 1.0)
     @Published var whiteBalanceMode: AVCaptureDevice.WhiteBalanceMode = .continuousAutoWhiteBalance
     @Published var currentWBMode: String = "AUTO"
-    @Published var currentFilter: String = "None"
-    @Published var isOISEnabled = true
-    @Published var isEISEnabled = true
+    @Published private(set) var activeLensID = ""
+    @Published private(set) var changingLens = false
+    @Published private(set) var primaryLens = ""
+    @Published private(set) var highPressure = false
+    @Published private(set) var hdr = false
+    @Published private(set) var shutter = 0
+    @Published private(set) var lowLight = false
+    @Published private(set) var shutterOptions: [Int] = []
+
+    static func isHLG(_ f: AVCaptureDevice.Format) -> Bool {
+        CMFormatDescriptionGetMediaSubType(f.formatDescription) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange &&
+            f.supportedColorSpaces.contains(.HLG_BT2020)
+    }
+
+    func supportsHDR(_ device: AVCaptureDevice, fps: Int) -> Bool {
+        let s = SettingsManager.shared
+        return device.formats.contains {
+            Self.isHLG($0) && CameraCapabilities.matches($0, width: s.getWidth(), height: s.getHeight(), fps: fps)
+        }
+    }
+
+    func setHDR(_ enabled: Bool) {
+        let s = SettingsManager.shared
+        guard !changingLens, let d = lenses.first(where: { $0.uniqueID == activeLensID }),
+              !enabled || (s.videoCodec == "h265" && supportsHDR(d, fps: s.fps)) else { return }
+        changingLens = true
+        hdr = enabled
+        configureSession(width: s.getWidth(), height: s.getHeight(), fps: s.fps, audioEnabled: false)
+    }
+
+    // Only sessionQueue mutates the pending input. Do not persist the new
+    // lens until the first frame from its capture connection arrives.
+    private var pendingLens: AVCaptureDeviceInput?
+    private var previousLens: AVCaptureDeviceInput?
+    private var firstFrame: ((AVCaptureConnection, CMSampleBuffer) -> Void)?
+    var onLensFrame: (() -> Void)?
+    @Published private(set) var lensWarning = ""
+    private var selectedID = UserDefaults.standard.string(forKey: "lensID") ?? ""
+
+    // Preserve the original physical wide camera by default. Automatic switching
+    // is opt-in through the most capable virtual rear camera.
+    @Published private(set) var lenses: [AVCaptureDevice] = []
+    // Only sessionQueue reads the discovery result before the UI receives it.
+    private lazy var sessionLenses: [AVCaptureDevice] = {
+        let devices = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera, .builtInTelephotoCamera,
+                          .builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera],
+            mediaType: .video, position: .unspecified).devices
+        let physical = devices.filter { !$0.isVirtualDevice }
+        if let auto = devices.first(where: { $0.position == .back && $0.isVirtualDevice }) {
+            return [auto] + physical
+        }
+        return physical
+    }()
+
+    func lensName(_ device: AVCaptureDevice) -> String {
+        if device.position == .front { return L.tr("lens_front") }
+        if device.isVirtualDevice { return L.tr("lens_auto") }
+        switch device.deviceType {
+        case .builtInUltraWideCamera: return L.tr("lens_ultra")
+        case .builtInTelephotoCamera: return L.tr("lens_tele")
+        default: return L.tr("lens_wide")
+        }
+    }
+
+    private var primaryObservation: NSKeyValueObservation?
+    var autoLens: Bool { lenses.contains { $0.uniqueID == activeLensID && $0.isVirtualDevice } }
+
+    func refreshPressure() {
+        guard let device = lenses.first(where: { $0.uniqueID == activeLensID }) else { return }
+        let primary = device.activePrimaryConstituent ?? device
+        let name = lensName(primary)
+        if primaryLens != name { primaryLens = name }
+        let pressure = device.systemPressureState
+        // A system-temperature-only warning duplicates ProcessInfo. Keep the
+        // warning there and reserve this flag for independent capture stress.
+        let high = pressure.level == .critical || pressure.level == .shutdown ||
+            (pressure.level == .serious && pressure.factors != [.systemTemperature])
+        if highPressure != high { highPressure = high }
+    }
+    @Published var isOISEnabled = !SettingsManager.shared.recommended
 
     // MARK: Diagnostics (shown on screen when the camera is not running)
 
@@ -30,19 +108,20 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     /// Device capabilities — refreshed each time configureSession selects a device.
     /// Published so SwiftUI re-reads it on the main thread after a device change.
-    @Published private(set) var cameraCaps = CameraCapabilities(device: AVCaptureDevice.default(for: .video))
+    @Published private(set) var cameraCaps = CameraCapabilities(device: nil)
     private let audioOutput = AVCaptureAudioDataOutput()
 
     private var videoDeviceInput: AVCaptureDeviceInput?
     private var audioDeviceInput: AVCaptureDeviceInput?
 
-    private let sessionQueue = DispatchQueue(label: "com.gld.rtsp_camera.sessionQueue")
+    private let sessionQueue = DispatchQueue(label: "com.gld.rtsp_camera.sessionQueue", qos: .userInitiated)
     private let videoDataQueue = DispatchQueue(label: "com.gld.rtsp_camera.videoDataQueue", qos: .userInteractive)
     private let audioDataQueue = DispatchQueue(label: "com.gld.rtsp_camera.audioDataQueue", qos: .userInteractive)
 
     /// Read only on sessionQueue.
     private var position: AVCaptureDevice.Position = .back
 
+    var onVideoDrop: (() -> Void)?
     var onVideoSampleBuffer: ((CMSampleBuffer) -> Void)?
     var onAudioSampleBuffer: ((CMSampleBuffer) -> Void)?
 
@@ -55,6 +134,10 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     override init() {
         super.init()
         setupSessionNotifications()
+        sessionQueue.async {
+            let devices = self.sessionLenses
+            DispatchQueue.main.async { self.lenses = devices }
+        }
     }
 
     // MARK: - Logging
@@ -130,9 +213,14 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     // MARK: - Session configuration
 
-    func configureSession(width: Int, height: Int, fps: Int, audioEnabled: Bool) {
+    func configureSession(width: Int, height: Int, fps: Int, audioEnabled: Bool, streaming: Bool = false) {
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
+            if self.pendingLens != nil {
+                self.videoDataQueue.async { self.firstFrame = nil }
+                self.finishSwitch(failed: false)
+            }
+            defer { DispatchQueue.main.async { self.changingLens = false } }
             guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
                 self.log("configureSession skipped: camera not authorized")
                 return
@@ -140,12 +228,9 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
             self.log("Configuring \(width)x\(height)@\(fps)fps, audio=\(audioEnabled), position=\(self.position == .front ? "front" : "back")")
 
-            let wasRunning = self.captureSession.isRunning
-            if wasRunning {
-                self.captureSession.stopRunning()
-            }
-
+            // Commit input changes atomically so toggling audio keeps the preview attached.
             self.captureSession.beginConfiguration()
+            self.captureSession.automaticallyConfiguresCaptureDeviceForWideColor = false
 
             // Turn off automatic audio configuration so we can configure it ourselves
             self.captureSession.automaticallyConfiguresApplicationAudioSession = false
@@ -160,6 +245,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
             // Refresh capabilities whenever the active device changes
             let caps = CameraCapabilities(device: videoDevice)
+            let newLens = self.videoDeviceInput?.device != videoDevice
 
             // Never configure a resolution this device cannot stream (e.g. a saved 12MP or
             // a 4K choice after switching to the front camera): fall back and persist it.
@@ -171,8 +257,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 SettingsManager.shared.resolution = fallback.resolutionKey
             }
 
-            // Configure video input (reuse if possible). The input is added before the preset
-            // is chosen so canSetSessionPreset reflects this device's real capabilities.
+            // Keep the previous input until the replacement has been accepted.
+            let previous = self.videoDeviceInput
             if let currentInput = self.videoDeviceInput, currentInput.device != videoDevice {
                 self.captureSession.removeInput(currentInput)
                 self.videoDeviceInput = nil
@@ -186,7 +272,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                         self.log("Video input added")
                     } else {
                         // Usually a preset the device cannot do; reset to a neutral one and retry
-                        self.captureSession.sessionPreset = .high
+                        if self.captureSession.canSetSessionPreset(.high) { self.captureSession.sessionPreset = .high }
                         if self.captureSession.canAddInput(videoInput) {
                             self.captureSession.addInput(videoInput)
                             self.videoDeviceInput = videoInput
@@ -203,14 +289,28 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             }
 
             guard self.videoDeviceInput != nil else {
+                if let previous, self.captureSession.canAddInput(previous) {
+                    self.captureSession.addInput(previous)
+                    self.videoDeviceInput = previous
+                    self.selectedID = previous.device.uniqueID
+                    self.position = previous.device.position
+                }
                 self.captureSession.commitConfiguration()
                 self.setError(L.tr("cam_err_input"))
                 return
             }
 
-            // Set session preset (resolution), then pick an exact format + FPS
-            self.setSessionPreset(width: targetW, height: targetH)
-            self.configureFPS(device: videoDevice, targetWidth: targetW, targetHeight: targetH, fps: fps)
+            let key = "\(targetW)x\(targetH)"
+            let rate = caps.validatedFPS(fps, for: key)
+            if rate != fps {
+                self.log("Unsupported \(key)@\(fps), using \(rate) fps")
+                SettingsManager.shared.fps = rate
+            }
+            guard self.configureFPS(device: videoDevice, width: targetW, height: targetH, fps: rate) else {
+                self.captureSession.commitConfiguration()
+                self.setError(L.tr("cam_err_input"))
+                return
+            }
 
             // Configure audio input (reuse or add if enabled)
             if audioEnabled && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
@@ -247,9 +347,18 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             }
             // Always apply settings and delegate to ensure they are active (especially after graph rebuilds)
             self.videoOutput.alwaysDiscardsLateVideoFrames = true
-            self.videoOutput.videoSettings = [
-                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) // NV12
-            ]
+            // Camera and VideoToolbox share IOSurfaces directly. Request
+            // lossless packed 10-bit surfaces only when advertised by this output.
+            let packed = kCVPixelFormatType_Lossless_420YpCbCr10PackedBiPlanarVideoRange
+            let hdrType = self.videoOutput.availableVideoPixelFormatTypes.contains(packed)
+                ? packed : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            let pixelType = self.hdr ? hdrType : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            guard self.videoOutput.availableVideoPixelFormatTypes.contains(pixelType) else {
+                self.captureSession.commitConfiguration()
+                self.setError(L.tr("cam_err_input"))
+                return
+            }
+            self.videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: Int(pixelType)]
             self.videoOutput.setSampleBufferDelegate(self, queue: self.videoDataQueue)
 
             // Configure audio output
@@ -271,148 +380,134 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
             self.captureSession.commitConfiguration()
 
-            // Configure connection properties AFTER committing configuration
-            if let connection = self.videoOutput.connection(with: .video) {
-                connection.isEnabled = true
-                if connection.isVideoOrientationSupported {
-                    connection.videoOrientation = .landscapeRight
-                }
-                if connection.isVideoStabilizationSupported {
-                    connection.preferredVideoStabilizationMode = self.isOISEnabled ? .auto : .off
-                }
-            } else {
-                self.log("Warning: video connection not found after commitConfiguration")
-            }
-
-            let dims = CMVideoFormatDescriptionGetDimensions(videoDevice.activeFormat.formatDescription)
-            self.log("Active format \(dims.width)x\(dims.height), preset \(self.captureSession.sessionPreset.rawValue)")
-
-            if wasRunning {
-                self.startRunningLocked()
-            }
-
-            // Reset state trackers on main thread — sync zoom to device minimum
-            // (0.5x on ultra-wide devices, 1.0x otherwise).
-            DispatchQueue.main.async {
-                self.cameraCaps = caps
-                self.zoomFactor = caps.minZoom
-                self.exposureBias = 0.0
-                self.isTorchOn = false
-                self.focusMode = .continuousAutoFocus
-            }
+            self.configureConnection(videoDevice, streaming: streaming)
+            self.publishLens(videoDevice, newLens: newLens, formats: caps)
         }
     }
 
-    private func setSessionPreset(width: Int, height: Int) {
-        let maxDim = max(width, height)
-        let candidates: [AVCaptureSession.Preset]
-        if maxDim >= 3840 {
-            candidates = [.hd4K3840x2160, .hd1920x1080, .hd1280x720, .high]
-        } else if maxDim >= 1920 {
-            candidates = [.hd1920x1080, .hd1280x720, .high]
+    private func configureConnection(_ videoDevice: AVCaptureDevice, streaming: Bool) {
+        if let connection = self.videoOutput.connection(with: .video) {
+            // The preview has its own connection. Avoid delivering full-size
+            // pixel buffers to the CPU while only the viewfinder is in use.
+            connection.isEnabled = streaming
+            if connection.isVideoOrientationSupported {
+                connection.videoOrientation = .landscapeRight
+            }
+            if connection.isVideoStabilizationSupported && videoDevice.activeFormat.isVideoStabilizationModeSupported(.standard) {
+                connection.preferredVideoStabilizationMode = self.isOISEnabled ? .standard : .off
+            }
         } else {
-            candidates = [.hd1280x720, .high, .medium]
+            self.log("Warning: video connection not found")
         }
-        for preset in candidates where captureSession.canSetSessionPreset(preset) {
-            captureSession.sessionPreset = preset
-            return
+    }
+
+    private func publishLens(_ videoDevice: AVCaptureDevice, newLens: Bool, formats: CameraCapabilities? = nil) {
+        if newLens {
+            UserDefaults.standard.set(videoDevice.uniqueID, forKey: "lensID")
         }
-        log("No session preset accepted for \(width)x\(height)")
+        let activeCaps = CameraCapabilities(device: videoDevice, formats: formats)
+        let zoom = videoDevice.videoZoomFactor * activeCaps.zoomScale
+        let ev = videoDevice.exposureTargetBias
+        let focus = videoDevice.focusMode
+        let choices = Self.shutters(videoDevice)
+        let torch = videoDevice.isTorchActive
+        DispatchQueue.main.async {
+            self.activeCameraPosition = videoDevice.position
+            self.activeLensID = videoDevice.uniqueID
+            self.primaryObservation = videoDevice.isVirtualDevice ? videoDevice.observe(\.activePrimaryConstituent, options: [.new]) { [weak self] _, _ in
+                DispatchQueue.main.async { self?.refreshPressure() }
+            } : nil
+            self.refreshPressure()
+            self.cameraCaps = activeCaps
+            self.zoomFactor = zoom
+            self.exposureBias = ev
+            self.isTorchOn = torch
+            self.focusMode = focus
+            self.shutterOptions = choices
+            if newLens {
+                self.currentWBMode = "AUTO"
+                self.shutter = 0
+                self.lowLight = false
+            }
+        }
     }
 
     private func findVideoDevice(for position: AVCaptureDevice.Position) -> AVCaptureDevice? {
-        let discoverySession = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera, .builtInDualCamera, .builtInTripleCamera],
-            mediaType: .video,
-            position: position
-        )
-        return discoverySession.devices.first ?? AVCaptureDevice.default(for: .video)
+        sessionLenses.first { $0.uniqueID == selectedID } ??
+            sessionLenses.first { $0.position == position && $0.deviceType == .builtInWideAngleCamera } ??
+            AVCaptureDevice.default(for: .video)
     }
 
-    private func configureFPS(device: AVCaptureDevice, targetWidth: Int, targetHeight: Int, fps: Int) {
+    func supportsStream(_ device: AVCaptureDevice) -> Bool {
+        let s = SettingsManager.shared
+        return streamFormat(device, width: s.getWidth(), height: s.getHeight(), fps: s.fps) != nil
+    }
+
+    private func streamFormat(_ device: AVCaptureDevice, width: Int, height: Int, fps: Int) -> AVCaptureDevice.Format? {
+        device.formats.first {
+            CameraCapabilities.matches($0, width: width, height: height, fps: fps) &&
+                (hdr ? Self.isHLG($0) : CMFormatDescriptionGetMediaSubType($0.formatDescription) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        }
+    }
+
+    private func configureFPS(device: AVCaptureDevice, width: Int, height: Int, fps: Int) -> Bool {
+        guard let format = streamFormat(device, width: width, height: height, fps: fps) else { return false }
         do {
             try device.lockForConfiguration()
             defer { device.unlockForConfiguration() }
-
-            let targetFps = Double(fps)
-            let currentFormat = device.activeFormat
-
-            // Check the current format's resolution against the target. If the user changed
-            // RES we must re-select a format even when the current one already supports the
-            // target FPS, otherwise the session stays stuck at the old resolution.
-            let curDims = CMVideoFormatDescriptionGetDimensions(currentFormat.formatDescription)
-            let curW = Int(curDims.width)
-            let curH = Int(curDims.height)
-            let targetPixels = targetWidth * targetHeight
-            let curPixels = curW * curH
-            // Allow a small tolerance so we don't needlessly re-select identical formats.
-            let resolutionMatches = abs(curPixels - targetPixels) <= max(targetPixels / 50, 1)
-
-            let currentSupportsFps = currentFormat.videoSupportedFrameRateRanges.contains {
-                $0.minFrameRate <= targetFps && $0.maxFrameRate >= targetFps
+            let duration = CMTime(value: 1, timescale: CMTimeScale(fps))
+            if device.activeFormat == format && (!hdr || device.activeColorSpace == .HLG_BT2020) &&
+                device.activeVideoMinFrameDuration == duration &&
+                device.activeVideoMaxFrameDuration == duration { return true }
+            if device.exposureMode == .custom && device.isExposureModeSupported(.continuousAutoExposure) {
+                device.exposureMode = .continuousAutoExposure
             }
-
-            if !(currentSupportsFps && resolutionMatches) {
-                // Find the smallest format that covers the target size and supports the FPS
-                var bestFormat: AVCaptureDevice.Format?
-                var bestPixelDiff = Int.max
-                let tw = max(targetWidth, targetHeight)
-                let th = min(targetWidth, targetHeight)
-
-                for format in device.formats {
-                    let supportsFps = format.videoSupportedFrameRateRanges.contains {
-                        $0.minFrameRate <= targetFps && $0.maxFrameRate >= targetFps
-                    }
-                    guard supportsFps else { continue }
-                    let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-                    let w = Int(dims.width)
-                    let h = Int(dims.height)
-                    let fw = max(w, h)
-                    let fh = min(w, h)
-                    guard fw >= tw && fh >= th else { continue }
-                    // Same aspect ratio only, so a 16:9 request never gets a 4:3 sensor crop
-                    guard abs(Double(fw) / Double(fh) - Double(tw) / Double(th)) < 0.05 else { continue }
-
-                    let diff = (fw * fh) - targetPixels
-                    if diff < bestPixelDiff {
-                        bestPixelDiff = diff
-                        bestFormat = format
-                    }
-                }
-
-                if let newFormat = bestFormat {
-                    device.activeFormat = newFormat
-                } else {
-                    log("No format supports \(targetWidth)x\(targetHeight)@\(fps); keeping \(curW)x\(curH)")
-                }
+            device.activeFormat = format
+            if hdr { device.activeColorSpace = .HLG_BT2020 }
+            else if format.supportedColorSpaces.contains(.sRGB) { device.activeColorSpace = .sRGB }
+            // AVFoundation raises an Objective-C exception for out-of-range
+            // durations. Validate the actual format after the color-space change.
+            guard device.activeFormat == format,
+                  format.videoSupportedFrameRateRanges.contains(where: {
+                      $0.minFrameDuration <= duration && duration <= $0.maxFrameDuration
+                  }) else { return false }
+            if #available(iOS 18.0, *), device.isAutoVideoFrameRateEnabled {
+                device.isAutoVideoFrameRateEnabled = false
             }
-
-            // Set the frame rate on the active format, clamped to what it supports
-            let ranges = device.activeFormat.videoSupportedFrameRateRanges
-            var useFps = targetFps
-            if !ranges.contains(where: { $0.minFrameRate <= targetFps && $0.maxFrameRate >= targetFps }),
-               let best = ranges.max(by: { $0.maxFrameRate < $1.maxFrameRate }) {
-                useFps = max(best.minFrameRate, min(best.maxFrameRate, targetFps))
-                log("FPS \(fps) not supported by active format, using \(Int(useFps))")
+            if device.activeVideoMaxFrameDuration < duration {
+                device.activeVideoMaxFrameDuration = duration
             }
-            let duration = CMTime(value: 1, timescale: CMTimeScale(useFps.rounded()))
-            device.activeVideoMinFrameDuration = duration
-            device.activeVideoMaxFrameDuration = duration
+            if device.activeVideoMinFrameDuration != duration {
+                device.activeVideoMinFrameDuration = duration
+            }
+            if device.activeVideoMaxFrameDuration != duration {
+                device.activeVideoMaxFrameDuration = duration
+            }
+            DispatchQueue.main.async { self.shutter = 0 }
+            return true
         } catch {
             log("Error locking device for FPS configuration: \(error.localizedDescription)")
+            return false
         }
     }
 
     // MARK: - Start / stop
 
-    func start() {
+    func start(completion: (() -> Void)? = nil) {
         sessionQueue.async { [weak self] in
             self?.startRunningLocked()
+            if let completion { DispatchQueue.main.async { completion() } }
         }
     }
 
     /// Must run on sessionQueue.
     private func startRunningLocked() {
+        guard ProcessInfo.processInfo.thermalState != .critical else {
+            if captureSession.isRunning { captureSession.stopRunning() }
+            setError(L.tr("critical"))
+            DispatchQueue.main.async { self.isRunning = false }
+            return
+        }
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
         guard videoDeviceInput != nil else {
             setError(L.tr("cam_err_input"))
@@ -436,6 +531,11 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         DispatchQueue.main.async { self.isRunning = running }
     }
 
+    func stopForHeat() {
+        setError(L.tr("critical"))
+        stop()
+    }
+
     func stop() {
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
@@ -447,55 +547,184 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     }
 
     /// Re-run the whole setup with the current settings (used by the "Retry" button).
-    func retry() {
+    func retry(streaming: Bool = false) {
         DispatchQueue.main.async {
             self.cameraError = nil
         }
         ensureAuthorized(includeAudio: false) { ok in
             guard ok else { return }
             let s = SettingsManager.shared
-            self.configureSession(width: s.getWidth(), height: s.getHeight(), fps: s.fps, audioEnabled: false)
+            self.configureSession(width: s.getWidth(), height: s.getHeight(), fps: s.fps, audioEnabled: streaming && s.audioEnabled, streaming: streaming)
             self.start()
         }
     }
 
-    func toggleCamera() {
-        sessionQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.position = (self.position == .back) ? .front : .back
-            let newPosition = self.position
-            DispatchQueue.main.async { self.activeCameraPosition = newPosition }
-            let settings = SettingsManager.shared
-            self.configureSession(
-                width: settings.getWidth(),
-                height: settings.getHeight(),
-                fps: settings.fps,
-                audioEnabled: settings.audioEnabled
-            )
+    func selectLens(_ device: AVCaptureDevice, streaming: Bool) {
+        guard !changingLens, device.uniqueID != activeLensID else { return }
+        let s = SettingsManager.shared
+        if hdr && !supportsHDR(device, fps: s.fps) { return }
+        guard !streaming || supportsStream(device) else { return }
+        changingLens = true
+        lensWarning = ""
+        if streaming {
+            sessionQueue.async { self.switchLive(to: device) }
+            return
+        }
+        let id = device.uniqueID
+        sessionQueue.async {
+            self.selectedID = id
+            self.position = device.position
+        }
+        configureSession(width: s.getWidth(), height: s.getHeight(), fps: s.fps,
+                         audioEnabled: streaming && s.audioEnabled, streaming: streaming)
+    }
+
+    // Replace only the video input. Audio, the encoder and the RTSP session
+    // must survive the switch, including an unsuccessful one.
+    private func switchLive(to device: AVCaptureDevice) {
+        guard let old = videoDeviceInput, pendingLens == nil,
+              let next = try? AVCaptureDeviceInput(device: device) else {
+            finishSwitch(failed: true)
+            return
+        }
+        pendingLens = next
+        previousLens = old
+        guard replaceVideoInput(with: next) else { restoreLens(); return }
+        guard let connection = videoOutput.connection(with: .video) else { restoreLens(); return }
+        let width = SettingsManager.shared.getWidth()
+        let height = SettingsManager.shared.getHeight()
+        videoDataQueue.async {
+            self.firstFrame = { [weak self] actual, sample in
+                guard let self, actual === connection,
+                      let image = CMSampleBufferGetImageBuffer(sample),
+                      CVPixelBufferGetWidth(image) == width,
+                      CVPixelBufferGetHeight(image) == height else { return }
+                self.firstFrame = nil
+                self.onLensFrame?()
+                self.sessionQueue.async {
+                    guard self.pendingLens === next else { return }
+                    self.selectedID = device.uniqueID
+                    self.position = device.position
+                    self.publishLens(device, newLens: true)
+                    self.finishSwitch(failed: false)
+                }
+            }
+        }
+        sessionQueue.asyncAfter(deadline: .now() + 1.5) {
+            if self.pendingLens === next { self.restoreLens() }
+        }
+    }
+
+    private func replaceVideoInput(with input: AVCaptureDeviceInput) -> Bool {
+        let s = SettingsManager.shared
+        captureSession.beginConfiguration()
+        let old = videoDeviceInput
+        if let old { captureSession.removeInput(old) }
+        videoDeviceInput = nil
+        guard captureSession.canAddInput(input) else {
+            if let old, captureSession.canAddInput(old) {
+                captureSession.addInput(old)
+                videoDeviceInput = old
+            }
+            captureSession.commitConfiguration()
+            return false
+        }
+        captureSession.addInput(input)
+        videoDeviceInput = input
+        let valid = configureFPS(device: input.device, width: s.getWidth(), height: s.getHeight(), fps: s.fps)
+        // Apply rotation and stabilization in the same transaction as the input.
+        if valid { configureConnection(input.device, streaming: true) }
+        captureSession.commitConfiguration()
+        guard valid, videoOutput.connection(with: .video) != nil else { return false }
+        if !captureSession.isRunning && !captureSession.isInterrupted { startRunningLocked() }
+        return captureSession.isRunning
+    }
+
+    private func restoreLens() {
+        guard let old = previousLens else { return }
+        videoDataQueue.async { self.firstFrame = nil }
+        let restored = replaceVideoInput(with: old)
+        if restored {
+            publishLens(old.device, newLens: false)
+            onLensFrame?()
+        } else {
+            setError(L.tr("cam_err_input"))
+        }
+        finishSwitch(failed: true)
+    }
+
+    private func finishSwitch(failed: Bool) {
+        pendingLens = nil
+        previousLens = nil
+        DispatchQueue.main.async {
+            self.changingLens = false
+            if failed { self.lensWarning = L.tr("lens_failed") }
         }
     }
 
     // MARK: - Manual Controls
 
     func setZoom(_ factor: CGFloat) {
-        guard let input = videoDeviceInput else { return }
+        guard !changingLens, let input = videoDeviceInput else { return }
         let device = input.device
 
         do {
             try device.lockForConfiguration()
             let minZoom = device.minAvailableVideoZoomFactor
-            let maxZoom = min(device.maxAvailableVideoZoomFactor, 10.0) // cap zoom at 10x
-            let clampZoom = max(minZoom, min(factor, maxZoom))
+            let maxZoom = device.maxAvailableVideoZoomFactor
+            let clampZoom = max(minZoom, min(factor / cameraCaps.zoomScale, maxZoom))
             device.videoZoomFactor = clampZoom
             device.unlockForConfiguration()
 
-            DispatchQueue.main.async { self.zoomFactor = clampZoom }
+            DispatchQueue.main.async { self.zoomFactor = clampZoom * self.cameraCaps.zoomScale }
         } catch {
             log("Failed to set zoom: \(error.localizedDescription)")
         }
     }
 
+    private static func shutters(_ device: AVCaptureDevice) -> [Int] {
+        guard device.isExposureModeSupported(.custom) else { return [] }
+        let f = device.activeFormat
+        let maxSeconds = min(f.maxExposureDuration.seconds, device.activeVideoMaxFrameDuration.seconds)
+        return [24, 25, 30, 50, 60, 100, 120, 125, 200, 250, 500, 1000, 2000].filter {
+            let seconds = 1 / Double($0)
+            return seconds >= f.minExposureDuration.seconds && seconds <= maxSeconds
+        }
+    }
+
+    // A fixed shutter also fixes ISO on AVFoundation. Preserve brightness at
+    // the transition, bounded by the sensor's sensitivity range.
+    func setExposure(shutter denominator: Int, lowLight: Bool = false) {
+        sessionQueue.async {
+            guard let d = self.videoDeviceInput?.device else { return }
+            do {
+                try d.lockForConfiguration()
+                defer { d.unlockForConfiguration() }
+                let f = d.activeFormat
+                if denominator == 0 {
+                    guard d.isExposureModeSupported(.continuousAutoExposure) else { return }
+                    d.exposureMode = .continuousAutoExposure
+                    if d.isLowLightBoostSupported { d.automaticallyEnablesLowLightBoostWhenAvailable = lowLight }
+                    let bias = lowLight ? min(d.maxExposureTargetBias, 0.5) : 0
+                    d.setExposureTargetBias(bias, completionHandler: nil)
+                    DispatchQueue.main.async { self.exposureBias = bias }
+                } else {
+                    guard Self.shutters(d).contains(denominator) else { return }
+                    if d.isLowLightBoostSupported { d.automaticallyEnablesLowLightBoostWhenAvailable = false }
+                    let duration = CMTime(value: 1, timescale: CMTimeScale(denominator))
+                    let iso = d.iso * Float(d.exposureDuration.seconds / duration.seconds)
+                    d.setExposureModeCustom(duration: duration, iso: min(f.maxISO, max(f.minISO, iso)), completionHandler: nil)
+                }
+                DispatchQueue.main.async {
+                    self.shutter = denominator
+                    self.lowLight = lowLight
+                }
+            } catch { self.setError(error.localizedDescription) }
+        }
+    }
+
     func setExposureBias(_ bias: Float) {
+        guard shutter == 0, !lowLight else { return }
         guard let input = videoDeviceInput else { return }
         let device = input.device
 
@@ -529,6 +758,10 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
     }
 
+    var currentLensPosition: Float {
+        lenses.first { $0.uniqueID == activeLensID }?.lensPosition ?? lensPosition
+    }
+
     func setLensPosition(_ position: Float) {
         guard let input = videoDeviceInput else { return }
         let device = input.device
@@ -555,6 +788,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
         do {
             try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
             if device.torchMode == .on {
                 device.torchMode = .off
                 DispatchQueue.main.async { self.isTorchOn = false }
@@ -562,7 +796,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 try device.setTorchModeOn(level: AVCaptureDevice.maxAvailableTorchLevel)
                 DispatchQueue.main.async { self.isTorchOn = true }
             }
-            device.unlockForConfiguration()
         } catch {
             log("Failed to toggle torch: \(error.localizedDescription)")
         }
@@ -570,33 +803,27 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     // MARK: - White Balance
 
-    func setWhiteBalance(mode: AVCaptureDevice.WhiteBalanceMode) {
-        guard let input = videoDeviceInput else { return }
-        let device = input.device
-        guard device.isWhiteBalanceModeSupported(mode) else { return }
-
+    func applyWhiteBalancePreset(_ preset: String) {
+        guard let device = videoDeviceInput?.device else { return }
+        let temperatures: [String: Float] = ["INCANDESCENT": 3000, "FLUORESCENT": 4200,
+                                            "DAYLIGHT": 5500, "CLOUDY": 6500]
         do {
             try device.lockForConfiguration()
-            device.whiteBalanceMode = mode
-            device.unlockForConfiguration()
-            DispatchQueue.main.async { self.whiteBalanceMode = mode }
-        } catch {
-            log("Failed to set white balance: \(error.localizedDescription)")
-        }
-    }
-
-    func applyWhiteBalancePreset(_ preset: String) {
-        // iOS doesn't have named WB presets like Android; use auto for all
-        setWhiteBalance(mode: .continuousAutoWhiteBalance)
-        DispatchQueue.main.async { self.currentWBMode = preset }
-    }
-
-    // MARK: - Filters
-
-    func applyFilter(_ filter: String) {
-        // AVCaptureDevice has no built-in effect modes like Android's CONTROL_EFFECT_MODE.
-        // Only the selection is tracked for now.
-        DispatchQueue.main.async { self.currentFilter = filter }
+            defer { device.unlockForConfiguration() }
+            if preset == "AUTO" && device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                device.whiteBalanceMode = .continuousAutoWhiteBalance
+            } else if let kelvin = temperatures[preset], device.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
+                let value = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: kelvin, tint: 0)
+                var gains = device.deviceWhiteBalanceGains(for: value)
+                let limit = device.maxWhiteBalanceGain
+                gains.redGain = min(limit, max(1, gains.redGain))
+                gains.greenGain = min(limit, max(1, gains.greenGain))
+                gains.blueGain = min(limit, max(1, gains.blueGain))
+                device.setWhiteBalanceModeLocked(with: gains)
+            } else { return }
+            currentWBMode = preset
+            whiteBalanceMode = device.whiteBalanceMode
+        } catch { log("White balance: \(error.localizedDescription)") }
     }
 
     // MARK: - Stabilization
@@ -604,24 +831,23 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     func setOIS(_ enabled: Bool) {
         guard let connection = videoOutput.connection(with: .video) else { return }
 
-        if connection.isVideoStabilizationSupported {
-            let mode: AVCaptureVideoStabilizationMode = enabled ? .auto : .off
+        if connection.isVideoStabilizationSupported && cameraCaps.stabilization {
+            let mode: AVCaptureVideoStabilizationMode = enabled ? .standard : .off
             connection.preferredVideoStabilizationMode = mode
         }
 
         DispatchQueue.main.async { self.isOISEnabled = enabled }
     }
 
-    func setEIS(_ enabled: Bool) {
-        // On iOS, OIS and EIS are controlled together via the connection's stabilization mode
-        setOIS(enabled)
-        DispatchQueue.main.async { self.isEISEnabled = enabled }
-    }
-
     // MARK: - AVCaptureDataOutput SampleBuffer Delegates
+
+    func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if output == videoOutput { onVideoDrop?() }
+    }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         if output == videoOutput {
+            firstFrame?(connection, sampleBuffer)
             onVideoSampleBuffer?(sampleBuffer)
         } else if output == audioOutput {
             onAudioSampleBuffer?(sampleBuffer)
@@ -667,7 +893,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             case .videoDeviceInUseByAnotherClient: reasonText = "camera in use by another app"
             case .videoDeviceNotAvailableWithMultipleForegroundApps: reasonText = "camera unavailable in Split View / Slide Over"
             case .videoDeviceNotAvailableDueToSystemPressure: reasonText = "device too hot (system pressure)"
-            @unknown default: reasonText = "reason \(value)"
+            default: reasonText = "reason \(value)"
             }
         }
         log("Session interrupted: \(reasonText)")
@@ -689,7 +915,13 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         let error = notification.userInfo?[AVCaptureSessionErrorKey] as? AVError
         let text = error?.localizedDescription ?? "unknown error"
         log("Session runtime error: \(text) (code \(error?.code.rawValue ?? 0))")
-        setError(L.tr("cam_err_runtime") + ": \(text)")
+        sessionQueue.async {
+            if self.pendingLens != nil {
+                self.restoreLens()
+            } else {
+                self.setError(L.tr("cam_err_runtime") + ": " + text + " (\(error?.code.rawValue ?? 0))")
+            }
+        }
         // Media services reset (or a transient failure): try to bring the session back once
         sessionQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             guard let self = self else { return }

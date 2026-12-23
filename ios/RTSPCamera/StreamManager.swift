@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import Network
 import Combine
 import QuartzCore
@@ -6,6 +7,16 @@ import CoreMedia
 import AVFoundation
 
 class SharedStreamState {
+    let clock: CMClock
+    let includeCaptureTime: Bool
+    let cname = UUID().uuidString
+
+    init(session: AVCaptureSession, includeCaptureTime: Bool) {
+        if #available(iOS 15.4, *) { clock = session.synchronizationClock ?? CMClockGetHostTimeClock() }
+        else { clock = session.masterClock ?? CMClockGetHostTimeClock() }
+        self.includeCaptureTime = includeCaptureTime
+    }
+
     private var streamStartPtsUs: Int64 = -1
     private let lock = NSLock()
     
@@ -18,23 +29,32 @@ class SharedStreamState {
         return streamStartPtsUs
     }
     
-    func reset() {
-        lock.lock()
-        defer { lock.unlock() }
-        streamStartPtsUs = -1
-    }
 }
 
 class StreamManager: NSObject, ObservableObject {
     static let shared = StreamManager()
 
+    @Published private(set) var isStopping = false
     @Published var isServerRunning = false
     @Published var isClientConnected = false
     @Published var clientIp: String?
     @Published var transportMode = "UDP"
+    @Published private(set) var memoryPressure = false
+    private var lastMemoryWarning: TimeInterval = -.infinity
+    @Published var networkError = ""
+    @Published private(set) var thermalState = ProcessInfo.processInfo.thermalState
+    @Published private(set) var lowBattery = false
+    @Published private(set) var lowPower = false
+    @Published private(set) var slowCapture = false
+    @Published private(set) var sendDelayMs = 0.0
+    @Published private(set) var actualMbps = 0.0
+    private var slowTicks = 0
+    private var silentTicks = 0
+    private var attemptedRecovery = false
+    private var previousBytes: Int64 = 0
+    private var previousSample = 0.0
     @Published var streamUrl = ""
     @Published var currentFps = 0.0
-    @Published var perfStatus = ""
     @Published var clientDisconnected = false
 
     @Published var totalSentFrames: Int64 = 0
@@ -47,35 +67,42 @@ class StreamManager: NSObject, ObservableObject {
     @Published var perfNet = "--"
     @Published var perfBat = "--"
     
-    // Internal counters
-    private(set) var sentFramesCount: Int64 = 0
-
     let cameraManager = CameraManager()
     private var rtspServer: SimpleRTSPServer?
 
     private let videoEncoder = H264Encoder()
     private let audioEncoder = AudioEncoder()
 
-    let videoFrameProvider = VideoFrameProvider()
-    let audioFrameProvider = AudioFrameProvider()
+    let videoFrameProvider = FrameProvider(capacity: 10, byteLimit: 8 * 1024 * 1024)
+    let audioFrameProvider = FrameProvider(capacity: 12, byteLimit: 64 * 1024)
     let perfMonitor = PerformanceMonitor()
     
     private var videoSender: RTPSender?
     private var audioSender: RTPSender?
-    private let sharedStreamState = SharedStreamState()
-    
-    private var cancellables = Set<AnyCancellable>()
+    @Published private(set) var hasReceiverReport = false
     
     override init() {
         super.init()
         setupCallbacks()
+        NotificationCenter.default.addObserver(self, selector: #selector(releaseQueuedFrames),
+            name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
     }
     
+    @objc private func releaseQueuedFrames() {
+        videoFrameProvider.setRecoveryWindow(frames: 0)
+        audioFrameProvider.setRecoveryWindow(frames: 0)
+        videoFrameProvider.discardPending()
+        audioFrameProvider.discardPending()
+        lastMemoryWarning = CACurrentMediaTime()
+        memoryPressure = true
+    }
+
     private func setupCallbacks() {
-        // Handle video frame output from AVCaptureSession — always encode when server is running
-        // to ensure SPS/PPS are available for SDP before any client connects
+        cameraManager.onLensFrame = { [weak self] in self?.videoEncoder.requestKeyframe() }
+        cameraManager.onVideoDrop = { [weak self] in self?.videoFrameProvider.recordCaptureDrop() }
+        // Prime SDP once. A listener with no viewers does not need continuous encoding.
         cameraManager.onVideoSampleBuffer = { [weak self] sampleBuffer in
-            guard let self = self, self.isServerRunning else { return }
+            guard let self, self.videoFrameProvider.hasConsumer || self.videoEncoder.needsParameterSets else { return }
 
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
@@ -84,78 +111,83 @@ class StreamManager: NSObject, ObservableObject {
             self.videoEncoder.encode(pixelBuffer: pixelBuffer, timestampUs: timestampUs)
         }
 
-        // Handle audio frame output from AVCaptureSession
+        // Audio is only needed once the client has negotiated its track.
         cameraManager.onAudioSampleBuffer = { [weak self] sampleBuffer in
-            guard let self = self, self.isServerRunning else { return }
+            guard let self, self.audioFrameProvider.hasConsumer else { return }
             self.audioEncoder.encode(sampleBuffer: sampleBuffer)
         }
 
-        // Handle encoded video frames — route through frame provider for pooling and queue management
-        var encFrameCount = 0
+        // Queue immutable encoder output without copying the frame.
         videoEncoder.setCallback { [weak self] data, isKeyFrame, timestampUs in
-            guard let self = self else { return }
-            encFrameCount += 1
-            if encFrameCount <= 3 || encFrameCount % 90 == 0 {
-                print("[RTSPCamera] Encoder callback: frame #\(encFrameCount), size=\(data.count)B, keyframe=\(isKeyFrame), serverRunning=\(self.isServerRunning)")
-            }
-
-            // Store SPS/PPS/VPS for SDP generation
-            if isKeyFrame {
-                let startCode = Data([0x00, 0x00, 0x00, 0x01])
-                if self.videoEncoder.currentCodec.lowercased() == "h265",
-                   let vps = self.videoEncoder.vps,
-                   let sps = self.videoEncoder.sps,
-                   let pps = self.videoEncoder.pps {
-                    self.videoFrameProvider.setParameterSets(data: startCode + vps + startCode + sps + startCode + pps)
-                } else if let sps = self.videoEncoder.sps,
-                          let pps = self.videoEncoder.pps {
-                    self.videoFrameProvider.setParameterSets(data: startCode + sps + startCode + pps)
-                }
-            }
-            
-            // Obtain a frame from the pool, copy data, and enqueue
-            if let frame = self.videoFrameProvider.obtainEmptyFrame() {
-                let copyLength = min(data.count, frame.capacity)
-                data.copyBytes(to: frame.buffer, count: copyLength)
-                frame.length = copyLength
-                frame.timestampUs = timestampUs
-                frame.isKeyFrame = isKeyFrame
-                self.videoFrameProvider.addFrame(frame)
-            }
+            self?.videoFrameProvider.add(data, timestampUs: timestampUs, isKeyFrame: isKeyFrame)
         }
-
-        // Handle encoded audio frames — route through frame provider for pooling
         audioEncoder.setCallback { [weak self] data, timestampUs in
-            guard let self = self else { return }
-            
-            if let frame = self.audioFrameProvider.obtainEmptyFrame() {
-                let copyLength = min(data.count, frame.capacity)
-                data.copyBytes(to: frame.buffer, count: copyLength)
-                frame.length = copyLength
-                frame.timestampUs = timestampUs
-                self.audioFrameProvider.addFrame(frame)
-            }
+            self?.audioFrameProvider.add(data, timestampUs: timestampUs)
         }
-        
+
         // Set up keyframe requester for overflow recovery
         videoFrameProvider.keyframeRequester = { [weak self] in
             self?.videoEncoder.requestKeyframe()
         }
     }
     
+    func applyCaptureSettings() {
+        let s = SettingsManager.shared
+        s.fps = cameraManager.cameraCaps.validatedFPS(s.fps, for: s.resolution)
+        let reset = s.applyRecommendation(hdr: cameraManager.hdr)
+        cameraManager.configureSession(width: s.getWidth(), height: s.getHeight(),
+                                       fps: s.fps, audioEnabled: isServerRunning && s.audioEnabled, streaming: isServerRunning)
+        applyEncoderSettings(resetNetwork: reset)
+    }
+
+    func applyEncoderSettings(resetNetwork: Bool) {
+        guard isServerRunning else { return }
+        let s = SettingsManager.shared
+        if resetNetwork {
+            networkTarget = s.bitrate * 1_000_000
+            abrZeroLossDuration = 0
+            abrLastLossCheckTime = CACurrentMediaTime()
+        }
+        videoFrameProvider.setExpectedFPS(s.fps)
+        guard videoEncoder.configure(width: Int32(s.getWidth()), height: Int32(s.getHeight()),
+                               codec: s.videoCodec, fps: s.fps, bitrateMbps: s.bitrate, gop: s.gop, hdr: cameraManager.hdr) else {
+            networkError = L.tr("encode_config_error")
+            stopServer()
+            return
+        }
+        updateTarget()
+        videoEncoder.requestKeyframe()
+    }
+
     func startServer() {
-        guard !isServerRunning else { return }
+        guard !isServerRunning, !isStopping else { return }
+        guard ProcessInfo.processInfo.thermalState != .critical else {
+            networkError = ""
+            cameraManager.stopForHeat()
+            return
+        }
 
         let settings = SettingsManager.shared
         // The encoder and the camera must agree on the size: never encode a resolution the
         // current camera cannot deliver (e.g. a saved 12MP / 4:3 choice).
         let caps = cameraManager.cameraCaps
+        // The placeholder capabilities have no verified frame rates. A slow
+        // camera startup must not persist the placeholder 1080p over saved 4K.
+        guard !caps.frameRates(for: caps.defaultResolution.resolutionKey).isEmpty else { return }
         if !caps.supports(settings.resolution) {
             let fallback = caps.defaultResolution.resolutionKey
             cameraManager.log("Saved resolution \(settings.resolution) not supported, streaming at \(fallback)")
             settings.resolution = fallback
         }
-        let ip = Utils.getIPAddress()
+        guard !caps.frameRates(for: settings.resolution).isEmpty else { return }
+        settings.fps = caps.validatedFPS(settings.fps, for: settings.resolution)
+        settings.applyRecommendation(hdr: cameraManager.hdr)
+        networkError = ""
+        let ip = settings.bindIP.isEmpty ? Utils.getIPAddress() : settings.bindIP
+        guard settings.bindIP.isEmpty || Utils.addresses().contains(where: { $0.ip == ip }) else {
+            networkError = L.tr("no_interface") + ip
+            return
+        }
         streamUrl = "rtsp://\(ip):\(settings.rtspPort)\(settings.rtspPath)"
         print("[RTSPCamera] startServer called, URL: \(streamUrl)")
 
@@ -166,12 +198,38 @@ class StreamManager: NSObject, ObservableObject {
             audioEnabled: settings.audioEnabled
         )
 
+        guard let server = rtspServer else { return }
+        server.bindIP = settings.bindIP
+        server.captureTime = SyncService.shared.enabled
+        server.cameraID = SyncService.shared.cameraID
+        server.onFailure = { [weak self, weak server] message in
+            DispatchQueue.main.async {
+                guard let self, let server, self.rtspServer === server else { return }
+                self.networkError = message
+                self.stopServer()
+            }
+        }
+        server.onLocalAddress = { [weak self, weak server] local in
+            DispatchQueue.main.async {
+                guard let self, let server, self.rtspServer === server else { return }
+                let host = local.contains(":") ? "[\(local)]" : local
+                self.streamUrl = "rtsp://\(host):\(settings.rtspPort)\(settings.rtspPath)"
+            }
+        }
+        server.onTransportEvent = { [weak self] message in self?.cameraManager.log(message) }
+        server.onVideoLoss = { [weak self, weak server] lost in
+            DispatchQueue.main.async {
+                guard let self, let server, self.rtspServer === server else { return }
+                self.handlePacketLoss(fractionLost: lost)
+            }
+        }
         rtspServer?.getSps = { [weak self] in self?.videoEncoder.sps }
         rtspServer?.getPps = { [weak self] in self?.videoEncoder.pps }
         rtspServer?.getVps = { [weak self] in self?.videoEncoder.vps }
 
-        rtspServer?.onClientChange = { [weak self] ip in
+        rtspServer?.onClientChange = { [weak self, weak server] ip in
             DispatchQueue.main.async {
+                guard let server, self?.rtspServer === server else { return }
                 let wasConnected = self?.isClientConnected ?? false
                 self?.clientIp = ip
                 self?.isClientConnected = (ip != nil)
@@ -187,31 +245,29 @@ class StreamManager: NSObject, ObservableObject {
             }
         }
 
-        rtspServer?.onSessionPlay = { [weak self] clientHost, videoPort, audioPort, isTcp, connection, videoCh, audioCh in
-            self?.startStreaming(
-                clientHost: clientHost,
-                videoPort: videoPort,
-                audioPort: audioPort,
-                isTcp: isTcp,
-                connection: connection,
-                videoCh: videoCh,
-                audioCh: audioCh
-            )
+        server.onSessionPlay = { [weak self, weak server] host, video, audio, tcp, connection, vch, ach in
+            DispatchQueue.main.async {
+                guard let self, let server, self.rtspServer === server else { return }
+                self.startStreaming(clientHost: host, videoPort: video, audioPort: audio,
+                                    isTcp: tcp, connection: connection, videoCh: vch, audioCh: ach)
+            }
         }
-
-        rtspServer?.onSessionStop = { [weak self] in
-            self?.stopStreaming()
+        server.onSessionStop = { [weak self, weak server] in
+            DispatchQueue.main.async {
+                guard let self, let server, self.rtspServer === server else { return }
+                self.stopStreaming()
+            }
         }
 
         isServerRunning = true
+        networkTarget = settings.bitrate * 1_000_000
         startThermalMonitor()
+        guard isServerRunning else { return }
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        startFpsMonitor()
 
-        // Configure audio session for background playback
-        configureAudioSession()
-
-        // Pre-allocate the video frame pool up-front so the VideoToolbox callback
-        // thread never blocks on first-frame allocation (matches Android's H264FrameProvider).
-        videoFrameProvider.prepare()
+        // Only activate the microphone when audio is enabled.
+        if settings.audioEnabled { configureAudioSession() }
 
         // Start camera and configure encoder immediately so SPS/PPS are available
         // before any client connects (matches Android's approach)
@@ -219,27 +275,12 @@ class StreamManager: NSObject, ObservableObject {
             width: settings.getWidth(),
             height: settings.getHeight(),
             fps: settings.fps,
-            audioEnabled: settings.audioEnabled
+            audioEnabled: settings.audioEnabled, streaming: true
         )
         cameraManager.start()
 
-        // Configure encoder right away — frames will be encoded and SPS/PPS extracted
-        // even before a client connects. RTP sending is gated on videoSender != nil.
-        videoEncoder.configure(
-            width: Int32(settings.getWidth()),
-            height: Int32(settings.getHeight()),
-            codec: settings.videoCodec,
-            fps: settings.fps,
-            bitrateMbps: settings.bitrate,
-            gop: settings.gop
-        )
+        applyEncoderSettings(resetNetwork: true)
 
-        if settings.audioEnabled {
-            audioEncoder.configure(
-                sampleRate: 44100.0,
-                channels: 1
-            )
-        }
 
         // Start RTSP server after encoder is configured
         rtspServer?.start()
@@ -249,7 +290,8 @@ class StreamManager: NSObject, ObservableObject {
         let session = AVAudioSession.sharedInstance()
         do {
             // Configure for background audio playback
-            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
+            try? session.setPreferredSampleRate(44100)
             try session.setActive(true)
         } catch {
             print("Failed to configure audio session: \(error)")
@@ -271,24 +313,15 @@ class StreamManager: NSObject, ObservableObject {
         clientIp = nil
         rtspServer?.stop()
         rtspServer = nil
+        isStopping = true
         isServerRunning = false
         stopThermalMonitor()
+        stopFpsMonitor()
+        UIDevice.current.isBatteryMonitoringEnabled = false
         clientDisconnected = false
         streamUrl = ""
 
-        // Stop senders — signals semaphores so blocked reader threads can unblock
-        videoSender?.stop()
-        videoSender = nil
-        audioSender?.stop()
-        audioSender = nil
-
-        // Cancel frame readers
-        videoReaderCancellation?.cancelled = true
-        videoFrameReadTask?.cancel()
-        videoFrameReadTask = nil
-        audioReaderCancellation?.cancelled = true
-        audioFrameReadTask?.cancel()
-        audioFrameReadTask = nil
+        stopStreaming()
 
         // --- Heavy cleanup off main thread ---
         // VTCompressionSessionInvalidate, camera reconfiguration and encoder teardown
@@ -298,12 +331,6 @@ class StreamManager: NSObject, ObservableObject {
             guard let self = self else { return }
 
             self.videoEncoder.stop()
-            self.audioEncoder.stop()
-
-            self.videoFrameProvider.clear()
-            self.audioFrameProvider.clear()
-
-            self.stopFpsMonitor()
 
             let settings = SettingsManager.shared
             self.cameraManager.configureSession(
@@ -312,32 +339,20 @@ class StreamManager: NSObject, ObservableObject {
                 fps: settings.fps,
                 audioEnabled: false
             )
-            self.cameraManager.start()
-
-            print("[RTSPCamera] stopServer background cleanup complete")
+            self.cameraManager.start {
+                self.isStopping = false
+            }
         }
     }
     
-    private var videoFrameReadTask: DispatchWorkItem?
-    private var audioFrameReadTask: DispatchWorkItem?
-    /// Reference-type cancellation flag shared between the StreamManager and the
-    /// frame-reader closures. Setting `cancelled = true` from stopStreaming() lets
-    /// the reader loops break out within one getFrameBlocking() timeout window.
-    /// We use a class (reference type) so the closure captures the same instance,
-    /// avoiding "captures 'task' before it is declared" errors when a DispatchWorkItem
-    /// closure would otherwise need to reference its own `task` constant.
-    private final class ReaderCancellation {
-        var cancelled: Bool = false
-    }
-    private var videoReaderCancellation: ReaderCancellation?
-    private var audioReaderCancellation: ReaderCancellation?
-
     // ABR (Adaptive Bitrate) state
+    private var networkTarget = 0
     private var abrTargetBitrate: Int = 0
     private var abrLastLossCheckTime: TimeInterval = 0
     private var abrZeroLossDuration: TimeInterval = 0
     // Share of the user bitrate allowed at the current temperature (1.0 = no limit)
-    private var thermalFactor: Double = 1.0
+    private var thermalPolicy = ThermalPolicy()
+    var pausePreview: Bool { isServerRunning && thermalState == .serious }
     private var thermalObserver: NSObjectProtocol?
 
     private func startStreaming(
@@ -353,29 +368,21 @@ class StreamManager: NSObject, ObservableObject {
 
         print("[RTSPCamera] startStreaming called: host=\(clientHost), videoPort=\(videoPort), audioPort=\(audioPort), isTcp=\(isTcp), videoCh=\(videoCh), audioCh=\(audioCh)")
 
-        DispatchQueue.main.async {
-            self.transportMode = isTcp ? "TCP" : "UDP"
-        }
+        transportMode = isTcp ? "TCP" : "UDP"
 
-        // Reset the relative timestamp start offset
-        sharedStreamState.reset()
-
-        // Clear stale frames from the queue to avoid initial latency
-        videoFrameProvider.clearFilledQueue()
-        audioFrameProvider.clear()
-
-        // Encoder is already configured and running from startServer().
-        // Force a keyframe so the client gets a clean starting point (SPS/PPS + IDR)
-        // regardless of where we are in the GOP.
-        videoEncoder.requestKeyframe()
-
-        // Reset frame provider keyframe request state
-        videoFrameProvider.resetDroppedFrameStats()
+        // Each PLAY owns a fresh clock shared by its video and audio senders.
+        silentTicks = 0
+        attemptedRecovery = false
+        SyncClock.shared.setLive(true)
+        let sharedStreamState = SharedStreamState(session: cameraManager.captureSession,
+                                                  includeCaptureTime: rtspServer?.captureTime == true)
+        previousSample = 0
+        previousBytes = 0
 
         // Reset ABR & sent counters
-        sentFramesCount = 0
+        totalSentFrames = 0
+        hasReceiverReport = false
         currentLossPercent = 0.0
-        abrTargetBitrateMbps = Double(settings.bitrate)
 
         // Only create RTP senders for the connected client.
         videoSender = RTPSender(
@@ -392,21 +399,21 @@ class StreamManager: NSObject, ObservableObject {
             getPps: { [weak self] in self?.videoEncoder.pps },
             getVps: { [weak self] in self?.videoEncoder.vps }
         )
-        videoSender?.start()
-        
-        // Set up ABR (Adaptive Bitrate) feedback
-        // Start at the bitrate the current temperature allows (the user bitrate when cool)
-        abrTargetBitrate = abrCeiling()
-        if abrTargetBitrate < settings.bitrate * 1_000_000 {
-            videoEncoder.updateDynamicBitrate(bps: abrTargetBitrate)
+        videoSender?.onDelivery = { [weak server = rtspServer, weak connection] in
+            if let connection { server?.recordActivity(connection) }
         }
-        abrLastLossCheckTime = CACurrentMediaTime()
-        abrZeroLossDuration = 0
-        setupABR()
 
-        // Start reading video frames from the frame provider and sending via RTP
-        // For TCP, we add a 100ms delay to prevent socket flooding before the client processes the PLAY response.
-        if settings.audioEnabled {
+        videoSender?.onPacketLoss = { [weak self, weak sender = videoSender] lost in
+            DispatchQueue.main.async {
+                guard let self, let sender, self.videoSender === sender else { return }
+                self.handlePacketLoss(fractionLost: lost)
+            }
+        }
+
+        videoSender?.start()
+
+        if settings.audioEnabled && audioCh >= 0 {
+            audioEncoder.configure(sampleRate: 44100, channels: 1)
             audioSender = RTPSender(
                 clientHost: clientHost,
                 clientPort: audioPort,
@@ -421,86 +428,24 @@ class StreamManager: NSObject, ObservableObject {
             audioSender?.start()
         }
 
-        let delayMs = isTcp ? 100 : 0
-        print("[RTSPCamera] startStreaming: scheduling frame readers with \(delayMs)ms delay")
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
-            guard let self = self else {
-                print("[RTSPCamera] startStreaming: self is nil when frame reader dispatch fired")
-                return
-            }
-            print("[RTSPCamera] startStreaming: starting video frame reader now")
-            self.startVideoFrameReader()
-            if settings.audioEnabled {
-                self.startAudioFrameReader()
+        // The SDP priming frame may be seconds old. Start rate control with a
+        // fresh timeline so idle time cannot turn into a burst on PLAY.
+        videoEncoder.stop()
+        let recover = isTcp && sharedStreamState.includeCaptureTime && !memoryPressure
+        videoFrameProvider.setRecoveryWindow(frames: recover ? settings.fps * 2 : 0)
+        audioFrameProvider.setRecoveryWindow(frames: recover ? 87 : 0)
+        videoFrameProvider.setConsumer { [weak sender = videoSender] frame in
+            sender?.sendVideoFrame(data: frame.data, timestampUs: frame.timestampUs, isKeyFrame: frame.isKeyFrame)
+        }
+        applyEncoderSettings(resetNetwork: true)
+        guard isServerRunning else { return }
+        if let audioSender {
+            audioFrameProvider.setConsumer { [weak audioSender] frame in
+                audioSender?.sendAudioFrame(data: frame.data, timestampUs: frame.timestampUs)
             }
         }
-
-        // Update FPS diagnostics
-        startFpsMonitor()
-        print("[RTSPCamera] startStreaming: setup complete, waiting for frames")
-    }
-    
-    private func startVideoFrameReader() {
-        var localFrameCount = 0
-        var lastLogTime = CACurrentMediaTime()
-        let cancellation = ReaderCancellation()
-        videoReaderCancellation = cancellation
-        let task = DispatchWorkItem { [weak self] in
-            guard let self = self else {
-                print("[RTSPCamera] VideoFrameReader: self is nil, exiting")
-                return
-            }
-            print("[RTSPCamera] VideoFrameReader: loop starting, videoSender=\(self.videoSender != nil ? "valid" : "nil")")
-            while self.videoSender != nil {
-                // Cooperative cancellation: stopStreaming() sets the shared flag so the
-                // loop breaks out within one getFrameBlocking() timeout window instead of
-                // spinning on a stale videoSender reference across queues.
-                if cancellation.cancelled { break }
-                if let frame = self.videoFrameProvider.getFrameBlocking(timeoutMs: 1000) {
-                    let data = Data(bytes: frame.buffer, count: frame.length)
-                    let timestampUs = frame.timestampUs
-                    // The encoder callback already classified this frame; reuse that flag
-                    // instead of re-scanning the NAL byte stream here (saves an O(n) pass
-                    // over every frame, ~45KB for a P-frame, on the reader thread).
-                    let isKeyFrame = frame.isKeyFrame
-                    self.videoSender?.sendVideoFrame(data: data, timestampUs: timestampUs, isKeyFrame: isKeyFrame)
-                    self.sentFramesCount += 1
-                    localFrameCount += 1
-                    self.videoFrameProvider.recycleFrame(frame)
-
-                    // Log first frame and then every 2 seconds
-                    let now = CACurrentMediaTime()
-                    if localFrameCount == 1 || now - lastLogTime >= 2.0 {
-                        print("[RTSPCamera] VideoFrameReader: sent \(localFrameCount) frames total, latest size=\(data.count)B keyframe=\(isKeyFrame)")
-                        lastLogTime = now
-                    }
-                }
-            }
-            print("[RTSPCamera] VideoFrameReader: loop exited (videoSender became nil)")
-        }
-        videoFrameReadTask = task
-        DispatchQueue.global(qos: .userInitiated).async(execute: task)
     }
 
-    private func startAudioFrameReader() {
-        let cancellation = ReaderCancellation()
-        audioReaderCancellation = cancellation
-        let task = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            while self.audioSender != nil {
-                if cancellation.cancelled { break }
-                if let frame = self.audioFrameProvider.getFrameBlocking(timeoutMs: 1000) {
-                    let data = Data(bytes: frame.buffer, count: frame.length)
-                    let timestampUs = frame.timestampUs
-                    self.audioSender?.sendAudioFrame(data: data, timestampUs: timestampUs)
-                    self.audioFrameProvider.recycleFrame(frame)
-                }
-            }
-        }
-        audioFrameReadTask = task
-        DispatchQueue.global(qos: .userInitiated).async(execute: task)
-    }
-    
     // MARK: - Thermal protection
     // Lower the bitrate before iOS throttles the phone (dropped frames, stutter) or stops the
     // camera for overheating. ABR never climbs above this ceiling.
@@ -508,7 +453,7 @@ class StreamManager: NSObject, ObservableObject {
     /// Highest bitrate (bps) ABR may use: the user bitrate, lowered while the phone is hot.
     private func abrCeiling() -> Int {
         let user = SettingsManager.shared.bitrate * 1_000_000
-        return max(user / 5, Int(Double(user) * thermalFactor))
+        return max(user / 5, Int(Double(user) * thermalPolicy.factor))
     }
 
     private func startThermalMonitor() {
@@ -526,76 +471,56 @@ class StreamManager: NSObject, ObservableObject {
             NotificationCenter.default.removeObserver(observer)
             thermalObserver = nil
         }
-        thermalFactor = 1.0
+        thermalPolicy = ThermalPolicy()
     }
 
     private func applyThermalState(_ state: ProcessInfo.ThermalState) {
-        let factor: Double
-        switch state {
-        case .fair: factor = 0.75
-        case .serious: factor = 0.5
-        case .critical: factor = 0.3
-        default: factor = 1.0 // .nominal and future states
+        guard isServerRunning else { return }
+        if thermalState != state { thermalState = state }
+        let previous = thermalPolicy.factor
+        thermalPolicy.update(state, stressed: cameraManager.highPressure || slowCapture, now: CACurrentMediaTime())
+        if thermalPolicy.factor == 0 {
+            cameraManager.stopForHeat()
+            stopServer()
+        } else if previous != thermalPolicy.factor {
+            updateTarget()
         }
-        guard factor != thermalFactor else { return }
-        let hotter = factor < thermalFactor
-        thermalFactor = factor
-        let ceiling = abrCeiling()
-        print("[RTSPCamera] Thermal state \(state.rawValue): bitrate ceiling \(ceiling / 1_000_000) Mbps")
-        guard abrTargetBitrate > 0 else { return } // no client streaming yet
-        if hotter && abrTargetBitrate > ceiling {
-            abrTargetBitrate = ceiling
-            videoEncoder.updateDynamicBitrate(bps: ceiling)
-        } else if !hotter && currentLossPercent < 1.0 {
-            // Cooled down and the network is clean: go straight back up
-            abrTargetBitrate = ceiling
-            videoEncoder.updateDynamicBitrate(bps: ceiling)
-        }
-        abrTargetBitrateMbps = Double(abrTargetBitrate) / 1_000_000.0
     }
 
-    private func setupABR() {
-        // Wire up RTCP feedback for ABR
-        videoSender?.onPacketLoss = { [weak self] fractionLost in
-            self?.handlePacketLoss(fractionLost: fractionLost)
-        }
+    private func updateTarget() {
+        abrTargetBitrate = min(networkTarget, abrCeiling())
+        videoEncoder.updateDynamicBitrate(bps: abrTargetBitrate)
+        abrTargetBitrateMbps = Double(abrTargetBitrate) / 1_000_000
     }
-    
+
     private func handlePacketLoss(fractionLost: UInt8) {
+        guard videoSender != nil else { return }
         let now = CACurrentMediaTime()
         let elapsed = now - abrLastLossCheckTime
         abrLastLossCheckTime = now
-        
-        let loss = Double(fractionLost) / 256.0 * 100.0
-        DispatchQueue.main.async {
-            self.currentLossPercent = loss
-        }
-        
-        if fractionLost > 12 { // ~5% loss threshold
-            // Reduce bitrate to 75% of current
-            let newBitrate = max(abrTargetBitrate * 75 / 100, abrTargetBitrate / 5)
-            abrTargetBitrate = newBitrate
-            videoEncoder.updateDynamicBitrate(bps: newBitrate)
+        hasReceiverReport = true
+        currentLossPercent = Double(fractionLost) / 256 * 100
+        let settings = SettingsManager.shared
+        guard settings.adaptiveBitrate else { return }
+        let user = settings.bitrate * 1_000_000
+        if currentLossPercent > 5 {
+            networkTarget = max(user / 5, abrTargetBitrate * 3 / 4)
             abrZeroLossDuration = 0
-        } else {
-            // No significant loss
-            abrZeroLossDuration += elapsed
-            if abrZeroLossDuration >= 30.0 && abrTargetBitrate < abrCeiling() {
-                // Increase bitrate by 10% after 30 seconds of zero loss
-                let maxBitrate = abrCeiling()
-                let newBitrate = min(abrTargetBitrate * 110 / 100 + 1, maxBitrate)
-                abrTargetBitrate = newBitrate
-                videoEncoder.updateDynamicBitrate(bps: newBitrate)
+            updateTarget()
+        } else if fractionLost == 0 {
+            abrZeroLossDuration += min(elapsed, 5)
+            if abrZeroLossDuration >= 15 && networkTarget < user {
+                networkTarget = min(user, networkTarget * 11 / 10)
                 abrZeroLossDuration = 0
+                updateTarget()
             }
-        }
-        
-        DispatchQueue.main.async {
-            self.abrTargetBitrateMbps = Double(self.abrTargetBitrate) / 1000000.0
+        } else {
+            abrZeroLossDuration = 0
         }
     }
 
     private func stopStreaming() {
+        SyncClock.shared.setLive(false)
         // Only stop senders — keep encoder running so SPS/PPS remain available
         // for the next client connection. Encoder is stopped in stopServer().
         videoSender?.stop()
@@ -604,75 +529,102 @@ class StreamManager: NSObject, ObservableObject {
         audioSender?.stop()
         audioSender = nil
 
-        // Stop frame readers
-        videoReaderCancellation?.cancelled = true
-        videoReaderCancellation = nil
-        videoFrameReadTask?.cancel()
-        videoFrameReadTask = nil
-        audioReaderCancellation?.cancelled = true
-        audioReaderCancellation = nil
-        audioFrameReadTask?.cancel()
-        audioFrameReadTask = nil
+        videoFrameProvider.setConsumer(nil)
+        audioFrameProvider.setConsumer(nil)
+        audioEncoder.stop()
 
-        stopFpsMonitor()
+        actualMbps = 0
+        currentLossPercent = 0
+        hasReceiverReport = false
+        if isServerRunning {
+            networkTarget = SettingsManager.shared.bitrate * 1_000_000
+            updateTarget()
+        }
     }
     
     // MARK: - Telemetry Timer
 
-    /// Single unified timer at 5 Hz (every 200 ms). Previously we used a CADisplayLink
-    /// (60-120 Hz on ProMotion devices) which updated multiple @Published properties on
-    /// every display frame, causing SwiftUI to re-evaluate the full view tree at 120 Hz.
-    /// That saturated the main-thread run loop → touch events (including the Stop button)
-    /// were starved → UI appeared completely frozen during streaming.
-    ///
-    /// 5 Hz is sufficient for a readable HUD and leaves ~190 ms of headroom per cycle
-    /// for SwiftUI diffing, gesture handling, and CADisplayLink-driven animations.
     private var telemetryTimer: Timer?
 
     private func startFpsMonitor() {
-        DispatchQueue.main.async {
-            self.telemetryTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-                self?.tickTelemetry()
-            }
+        telemetryTimer?.invalidate()
+        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.tickTelemetry()
         }
     }
 
     private func stopFpsMonitor() {
-        DispatchQueue.main.async {
-            self.telemetryTimer?.invalidate()
-            self.telemetryTimer = nil
-            self.currentFps = 0.0
-        }
+        telemetryTimer?.invalidate()
+        telemetryTimer = nil
+        currentFps = 0
+        slowTicks = 0
+        slowCapture = false
     }
 
-    /// Fire every 200 ms. Update fast-changing counters every tick; sample slow system
-    /// counters at 1 Hz (every 5 ticks) to avoid expensive `host_processor_info` calls.
-    private var telemetryTick: Int = 0
+    // A media services reset can leave a running capture session feeding an
+    // invalid compression session. Retry once per outage, never on TCP backpressure.
+    private func recoverSilentVideo() {
+        guard videoSender != nil, currentFps == 0 else {
+            silentTicks = 0
+            attemptedRecovery = false
+            return
+        }
+        guard !attemptedRecovery, thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue,
+              !cameraManager.highPressure, !memoryPressure, !cameraManager.changingLens,
+              UIApplication.shared.applicationState == .active,
+              !cameraManager.captureSession.isInterrupted else {
+            silentTicks = 0
+            return
+        }
+        silentTicks += 1
+        guard silentTicks >= 4 else { return }
+        attemptedRecovery = true
+        cameraManager.log("No encoded video. Restarting encoder for active RTSP client")
+        if !cameraManager.captureSession.isRunning { cameraManager.retry(streaming: true) }
+        videoEncoder.stop()
+        videoFrameProvider.discardPending()
+        applyEncoderSettings(resetNetwork: false)
+    }
 
     private func tickTelemetry() {
-        telemetryTick += 1
-
-        // Fast: encoder FPS + frame counters (every tick)
-        currentFps = videoEncoder.currentFps
-        totalSentFrames = sentFramesCount
+        currentFps = videoSender == nil ? 0 : videoEncoder.currentFps
+        let stats = videoSender?.deliveryStats
+        totalSentFrames = stats?.frames ?? 0
+        sendDelayMs = stats?.latencyMs ?? 0
         totalDroppedFrames = Int64(videoFrameProvider.totalDroppedFrames)
-        abrTargetBitrateMbps = Double(abrTargetBitrate) / 1000000.0
-
-        // Slow: system telemetry (every 5 ticks = 1 Hz)
-        if telemetryTick % 5 == 0 {
-            perfCpu = perfMonitor.getAppCpuUsage()
-            perfMem = perfMonitor.getMemoryUsage()
-            perfNet = perfMonitor.getNetworkSpeed()
-            perfBat = perfMonitor.getBatteryLevel()
+        let now = CACurrentMediaTime()
+        if memoryPressure && now - lastMemoryWarning > 15 { memoryPressure = false }
+        if let bytes = stats?.bytes {
+            if previousSample > 0 && now > previousSample {
+                actualMbps = Double(bytes - previousBytes) * 8 / (now - previousSample) / 1_000_000
+            }
+            previousBytes = bytes
+            previousSample = now
         }
-
+        cameraManager.refreshPressure()
+        let level = UIDevice.current.batteryLevel
+        lowBattery = level >= 0 && level <= 0.2
+        lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        slowTicks = videoSender != nil && currentFps < Double(SettingsManager.shared.fps) * 0.9 ? slowTicks + 1 : 0
+        slowCapture = slowTicks >= 4
+        applyThermalState(ProcessInfo.processInfo.thermalState)
+        guard isServerRunning else { return }
         let settings = SettingsManager.shared
-        let codecStr = settings.videoCodec.uppercased()
-        let resStr = settings.resolution
-        var abrStr = String(format: "ABR: %.1f/%d Mbps | Loss: %.1f%%", abrTargetBitrateMbps, settings.bitrate, currentLossPercent)
-        if thermalFactor < 1.0 { abrStr += " | " + L.tr("thermal_limited") }
-        let framesStr = "Frames: Sent \(totalSentFrames) / Drop \(totalDroppedFrames)"
-        let systemStr = "\(perfCpu) | \(perfMem) | \(perfNet) | \(perfBat)"
-        perfStatus = "\(codecStr) \(resStr) | \(framesStr) | \(abrStr) | \(systemStr)"
+        if !settings.bindIP.isEmpty && !Utils.addresses().contains(where: { $0.ip == settings.bindIP }) {
+            networkError = L.tr("no_interface") + settings.bindIP
+            stopServer()
+            return
+        }
+        if !isClientConnected && settings.bindIP.isEmpty {
+            let url = "rtsp://\(Utils.getIPAddress()):\(settings.rtspPort)\(settings.rtspPath)"
+            if streamUrl != url { streamUrl = url }
+        }
+        recoverSilentVideo()
+        guard settings.perfMonitorEnabled else { return }
+        perfCpu = perfMonitor.getAppCpuUsage()
+        perfMem = perfMonitor.getMemoryUsage()
+        perfNet = perfMonitor.getNetworkSpeed()
+        perfBat = perfMonitor.getBatteryLevel()
+
     }
 }

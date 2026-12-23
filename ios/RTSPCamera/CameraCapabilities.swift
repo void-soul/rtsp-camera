@@ -16,11 +16,18 @@ struct ResolutionEntry {
 /// - supportedWbModes: AWB modes the device actually supports
 /// - supportedEffects: effect/filter modes (iOS has no Camera2-style effects; we map WB presets)
 class CameraCapabilities {
+    private var rates: [String: [Int]] = [:]
     private(set) var resolvedResolutions: [ResolutionEntry] = []
     private(set) var supportedWbModes: Set<AVCaptureDevice.WhiteBalanceMode> = []
     private(set) var supportedWbPresets: Set<String> = []
 
     /// Device zoom range (e.g. 0.5x on devices with ultra-wide lens, 1.0x otherwise).
+    private(set) var minEV: Float = 0
+    private(set) var maxEV: Float = 0
+    private(set) var manualFocus = false
+    private(set) var stabilization = false
+    private(set) var torch = false
+    private(set) var zoomScale: CGFloat = 1
     let minZoom: CGFloat
     let maxZoom: CGFloat
 
@@ -47,7 +54,7 @@ class CameraCapabilities {
         ResolutionEntry(width: 1280, height: 720, label: "720p 16:9", aspectRatio: "16:9"),
     ]
 
-    init(device: AVCaptureDevice?) {
+    init(device: AVCaptureDevice?, formats: CameraCapabilities? = nil) {
         guard let device = device else {
             self.minZoom = 1.0
             self.maxZoom = 1.0
@@ -56,12 +63,28 @@ class CameraCapabilities {
             supportedWbModes = [.continuousAutoWhiteBalance]
             return
         }
-        let minZ = device.minAvailableVideoZoomFactor
+        minEV = max(-3, device.minExposureTargetBias)
+        maxEV = min(3, device.maxExposureTargetBias)
+        manualFocus = device.isLockingFocusWithCustomLensPositionSupported
+        stabilization = device.activeFormat.isVideoStabilizationModeSupported(.standard)
+        torch = device.hasTorch
+        if #available(iOS 18, *) { zoomScale = device.displayVideoZoomFactorMultiplier }
+        else if device.isVirtualDevice, device.constituentDevices.contains(where: { $0.deviceType == .builtInUltraWideCamera }),
+                let wide = device.virtualDeviceSwitchOverVideoZoomFactors.first, wide.doubleValue > 0 {
+            zoomScale = 1 / CGFloat(wide.doubleValue)
+        }
+        let minZ = device.minAvailableVideoZoomFactor * zoomScale
         self.minZoom = minZ
-        self.maxZoom = max(minZ, min(device.maxAvailableVideoZoomFactor, 10.0))
-        resolveResolutions(device: device)
+        self.maxZoom = max(minZ, min(device.maxAvailableVideoZoomFactor * zoomScale, 10.0))
+        // Reuse only the format list for this same configuration transaction.
+        // Zoom and stabilization above must reflect the newly active format.
+        if let formats {
+            rates = formats.rates
+            resolvedResolutions = formats.resolvedResolutions
+        } else {
+            resolveResolutions(device: device)
+        }
         resolveWhiteBalance(device: device)
-        if resolvedResolutions.isEmpty { resolvedResolutions = Self.fallbackResolutions }
     }
 
     /// Whether `key` ("WxH") is one of the resolutions this device can stream.
@@ -73,31 +96,41 @@ class CameraCapabilities {
     var defaultResolution: ResolutionEntry {
         resolvedResolutions.first { $0.width == 1920 && $0.height == 1080 }
             ?? resolvedResolutions.first { $0.width * $0.height <= 1920 * 1080 }
-            ?? resolvedResolutions.last!
+            ?? resolvedResolutions.last ?? Self.fallbackResolutions[0]
     }
 
     // MARK: - Resolution Detection
 
-    private func resolveResolutions(device: AVCaptureDevice) {
-        // Only video formats that can run at a usable frame rate count. We compare pixel
-        // counts with a tolerance because formats often report slightly different widths
-        // for the same nominal resolution (e.g. 1920 vs 1922).
-        var availablePixelCounts = Set<Int>()
-        for format in device.formats {
-            let maxFps = format.videoSupportedFrameRateRanges.map { $0.maxFrameRate }.max() ?? 0
-            guard maxFps >= 24 else { continue }
-            let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-            availablePixelCounts.insert(Int(dims.width) * Int(dims.height))
-        }
+    func frameRates(for key: String) -> [Int] {
+        rates[key] ?? []
+    }
 
-        for (w, h, label, ar) in Self.candidateResolutions {
-            let targetPixels = w * h
-            guard targetPixels <= Self.maxEncodablePixels else { continue }
-            // The device must actually have a matching format (±5%), not merely a bigger one
-            let tolerance = targetPixels / 20
-            if availablePixelCounts.contains(where: { abs($0 - targetPixels) <= tolerance }) {
-                resolvedResolutions.append(ResolutionEntry(width: w, height: h, label: label, aspectRatio: ar))
+    func validatedFPS(_ requested: Int, for key: String) -> Int {
+        Self.selectFPS(requested, from: frameRates(for: key))
+    }
+
+    static func selectFPS(_ requested: Int, from options: [Int]) -> Int {
+        options.first { $0 <= requested } ?? options.last ?? 30
+    }
+
+    static func matches(_ format: AVCaptureDevice.Format, width: Int, height: Int, fps: Int) -> Bool {
+        let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+        return size.width == width && size.height == height &&
+            format.videoSupportedFrameRateRanges.contains {
+                $0.minFrameRate <= Double(fps) && Double(fps) <= $0.maxFrameRate
             }
+    }
+
+    private func resolveResolutions(device: AVCaptureDevice) {
+        let formats = device.formats
+        for (w, h, label, ar) in Self.candidateResolutions where w * h <= Self.maxEncodablePixels {
+            let options = [120, 60, 30, 24].filter { fps in
+                formats.contains { Self.matches($0, width: w, height: h, fps: fps) }
+            }
+            guard !options.isEmpty else { continue }
+            let entry = ResolutionEntry(width: w, height: h, label: label, aspectRatio: ar)
+            rates[entry.resolutionKey] = options
+            resolvedResolutions.append(entry)
         }
     }
 
@@ -111,16 +144,8 @@ class CameraCapabilities {
             supportedWbModes.insert(.locked)
         }
 
-        // Map AVCaptureDevice modes to our preset strings (matching Android).
-        // iOS doesn't have named WB presets like Android's CONTROL_AWB_MODE_DAYLIGHT,
-        // but we expose the presets as UI categories. All get mapped to .continuousAutoWhiteBalance
-        // in CameraManager.applyWhiteBalancePreset(). We still filter unsupported modes
-        // so the UI is consistent with Android.
         supportedWbPresets = ["AUTO"]
-
-        // On iOS, locked mode means we can set custom gains — treat as
-        // "manual" WB capability.
-        if device.isWhiteBalanceModeSupported(.locked) {
+        if device.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
             supportedWbPresets.formUnion(["INCANDESCENT", "FLUORESCENT", "DAYLIGHT", "CLOUDY"])
         }
     }

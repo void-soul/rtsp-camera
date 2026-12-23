@@ -1,289 +1,170 @@
 import Foundation
-import QuartzCore
-import os
 
-// MARK: - NativeFrame (Pre-allocated reusable buffer)
-class NativeFrame {
-    let buffer: UnsafeMutablePointer<UInt8>
-    let capacity: Int
-    var length: Int = 0
-    var timestampUs: Int64 = 0
-    /// Whether this frame is a keyframe (IDR). Populated by the encoder callback so
-    /// the sender loop does not need to re-scan NALUs to recover this information.
-    var isKeyFrame: Bool = false
-
-    init(capacity: Int) {
-        self.capacity = capacity
-        self.buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
+/// The encoder already owns an immutable Data buffer. Keep that storage until
+/// packetization, without copying through a fixed-size intermediate buffer.
+final class FrameProvider {
+    struct Frame {
+        let data: Data
+        let timestampUs: Int64
+        let isKeyFrame: Bool
     }
 
-    deinit {
-        buffer.deallocate()
-    }
-}
-
-// MARK: - VideoFrameProvider (Pre-allocated pool + bounded queue for video)
-class VideoFrameProvider {
-    private let poolSize: Int
-    private let queueCapacity: Int
-    private var framePool = [NativeFrame]()
-    private var filledQueue = [NativeFrame]()
     private let lock = NSLock()
-    private let semaphore: DispatchSemaphore
+    private let reader = DispatchQueue(label: "com.gld.rtsp_camera.frames", qos: .userInitiated)
+    private let maxCapacity: Int
+    private var capacity: Int
+    private var burstCapacity = 0
+    private var highWater = 0
 
-    private(set) var totalDroppedFrames: Int = 0
+    // A synchronized TCP recording must tolerate brief transport stalls.
+    // No prebuffer: retain compressed frames only while the reader is blocked.
+    func setRecoveryWindow(frames: Int) {
+        lock.lock()
+        burstCapacity = min(240, max(0, frames))
+        lock.unlock()
+    }
+
+    func takePeakDepth() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let peak = highWater
+        highWater = frames.count
+        return peak
+    }
+
+    private let byteLimit: Int
+    private var frames: [Frame] = []
+    private var bytes = 0
+    private var draining = false
+    private var consumer: ((Frame) -> Void)?
+    private var dropped = 0
+    private var expectedFPS = 0
+    private var previousPTS: Int64?
+    private var captureDrops = 0
+    private var timestampDrops = 0
+
+    func setExpectedFPS(_ fps: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        if expectedFPS != fps {
+            // Match the 30 fps jitter budget at 60 fps without adding a
+            // prebuffer. The reader still drains every frame immediately.
+            capacity = min(maxCapacity, max(5, fps / 6))
+            expectedFPS = fps
+            previousPTS = nil
+        }
+    }
+    private var waitingForKeyframe = false
     var keyframeRequester: (() -> Void)?
-    private var lastKeyframeRequestTime: TimeInterval = 0
 
-    private var isPrepared = false
-
-    /// SPS/PPS/VPS cached for SDP generation
-    private(set) var sps: Data?
-    private(set) var pps: Data?
-    private(set) var vps: Data?
-
-    init(queueCapacity: Int = 5) {
-        self.queueCapacity = queueCapacity
-        self.poolSize = queueCapacity + 25 // 5 + 25 = 30
-        self.semaphore = DispatchSemaphore(value: 0)
+    init(capacity: Int, byteLimit: Int) {
+        self.maxCapacity = capacity
+        self.capacity = capacity
+        self.byteLimit = byteLimit
     }
 
-    /// Allocate buffer pool lazily when streaming starts.
-    /// Public entry point: acquires the lock then delegates to `prepareLocked()`.
-    func prepare() {
+    var hasConsumer: Bool {
         lock.lock()
         defer { lock.unlock() }
-        prepareLocked()
+        return consumer != nil
     }
 
-    /// Internal allocation routine that MUST be called while already holding `lock`.
-    /// Split out so `obtainEmptyFrame()` can lazily prepare without re-entering the
-    /// non-reentrant lock (which previously deadlocked the encoder callback thread).
-    private func prepareLocked() {
-        guard !isPrepared else { return }
-        for _ in 0..<poolSize {
-            framePool.append(NativeFrame(capacity: 2 * 1024 * 1024)) // 2MB per frame
-        }
-        isPrepared = true
+    func recordCaptureDrop() {
+        lock.lock()
+        if consumer != nil { captureDrops += 1 }
+        lock.unlock()
     }
 
-    private var obtainLogCount = 0
-    /// Get an empty frame from the pool, or steal/recycle the oldest from the filledQueue if the pool is empty
-    func obtainEmptyFrame() -> NativeFrame? {
+    var totalDroppedFrames: Int {
         lock.lock()
         defer { lock.unlock() }
-        if !isPrepared { prepareLocked() }
-
-        if let frame = framePool.popLast() {
-            return frame
-        }
-
-        // Resource recovery: if pool is empty, steal the oldest frame from filledQueue
-        if !filledQueue.isEmpty {
-            totalDroppedFrames += 1
-            let oldest = filledQueue.removeFirst()
-            oldest.length = 0
-            _ = semaphore.wait(timeout: .now()) // Decrement semaphore to stay in sync with filledQueue
-            return oldest
-        }
-
-        obtainLogCount += 1
-        if obtainLogCount <= 3 || obtainLogCount % 300 == 0 {
-            print("[RTSPCamera] VideoFrameProvider: obtainEmptyFrame returned nil (pool=\(framePool.count), queue=\(filledQueue.count), total misses=\(obtainLogCount))")
-        }
-        return nil
+        // Camera callbacks and encoder output run on different queues. Treat
+        // both as estimates of the same upstream loss, then add queue losses.
+        return dropped + max(captureDrops, timestampDrops)
     }
 
-    private func recycleFrameLocked(_ frame: NativeFrame) {
-        frame.length = 0
-        framePool.append(frame)
-    }
-
-    private var addFrameCount = 0
-    /// Add a filled frame to the bounded queue
-    func addFrame(_ frame: NativeFrame) {
+    func discardPending() {
         lock.lock()
-        addFrameCount += 1
-        if addFrameCount <= 3 || addFrameCount % 90 == 0 {
-            print("[RTSPCamera] VideoFrameProvider: addFrame #\(addFrameCount), len=\(frame.length), queue=\(filledQueue.count)/\(queueCapacity)")
-        }
-        if filledQueue.count >= queueCapacity {
-            // Drop oldest
-            if let oldest = filledQueue.first {
-                totalDroppedFrames += 1
-                recycleFrameLocked(oldest)
-                filledQueue.removeFirst()
-            }
-            // Request keyframe recovery (rate-limited to 1/sec)
-            let now = CACurrentMediaTime()
-            if now - lastKeyframeRequestTime > 1.0 {
-                lastKeyframeRequestTime = now
-                keyframeRequester?()
-            }
-        }
-        filledQueue.append(frame)
+        dropped += frames.count
+        frames.removeAll()
+        bytes = 0
+        waitingForKeyframe = keyframeRequester != nil
         lock.unlock()
-        semaphore.signal()
+        keyframeRequester?()
     }
 
-    /// Get a filled frame, blocks until available or timeout
-    func getFrameBlocking(timeoutMs: Int) -> NativeFrame? {
-        let result = semaphore.wait(timeout: .now() + .milliseconds(timeoutMs))
-        guard result == .success else { return nil }
+    func setConsumer(_ consume: ((Frame) -> Void)?) {
         lock.lock()
         defer { lock.unlock() }
-        return filledQueue.isEmpty ? nil : filledQueue.removeFirst()
+        frames.removeAll(keepingCapacity: true)
+        bytes = 0
+        dropped = 0
+        previousPTS = nil
+        captureDrops = 0
+        timestampDrops = 0
+        waitingForKeyframe = keyframeRequester != nil
+        consumer = consume
     }
 
-    /// Return a frame to the pool
-    func recycleFrame(_ frame: NativeFrame) {
+    func add(_ data: Data, timestampUs: Int64, isKeyFrame: Bool = false) {
         lock.lock()
-        recycleFrameLocked(frame)
-        lock.unlock()
-    }
-
-    /// Drop all queued frames
-    func clearFilledQueue() {
-        lock.lock()
-        for frame in filledQueue {
-            frame.length = 0
-            framePool.append(frame)
+        guard consumer != nil else { lock.unlock(); return }
+        // A capture graph interruption can skip time without a didDrop callback.
+        if expectedFPS > 0, let previousPTS, timestampUs > previousPTS {
+            let periods = Double(timestampUs - previousPTS) * Double(expectedFPS) / 1_000_000
+            timestampDrops += max(0, Int(periods.rounded()) - 1)
         }
-        filledQueue.removeAll()
-        lastKeyframeRequestTime = 0
-        lock.unlock()
-    }
-
-    func clear() {
-        clearFilledQueue()
-    }
-
-    func resetDroppedFrameStats() {
-        lock.lock()
-        totalDroppedFrames = 0
-        lastKeyframeRequestTime = 0
-        lock.unlock()
-    }
-
-    // MARK: - SPS/PPS/VPS management
-
-    func setParameterSets(data: Data) {
-        var i = 0
-        let bytes = [UInt8](data)
-        let length = bytes.count
-        while i < length - 2 {
-            var startCodeSize = 0
-            if i < length - 3 && bytes[i] == 0 && bytes[i+1] == 0 && bytes[i+2] == 0 && bytes[i+3] == 1 {
-                startCodeSize = 4
-            } else if bytes[i] == 0 && bytes[i+1] == 0 && bytes[i+2] == 1 {
-                startCodeSize = 3
-            }
-            if startCodeSize > 0 {
-                let start = i + startCodeSize
-                var end = length
-                for j in start..<(length - 2) {
-                    if bytes[j] == 0 && bytes[j+1] == 0 {
-                        if (j < length - 3 && bytes[j+2] == 0 && bytes[j+3] == 1) || bytes[j+2] == 1 {
-                            end = j
-                            break
-                        }
-                    }
+        previousPTS = timestampUs
+        let limit = max(capacity, burstCapacity)
+        if frames.count >= limit || bytes + data.count > byteLimit {
+            // After losing a reference frame, never send dependent frames until an IDR.
+            if let request = keyframeRequester {
+                dropped += frames.count
+                frames.removeAll(keepingCapacity: true)
+                bytes = 0
+                waitingForKeyframe = true
+                if !isKeyFrame || data.count > byteLimit {
+                    dropped += 1
+                    lock.unlock()
+                    request()
+                    return
                 }
-                let nalData = Data(bytes[start..<end])
-                let rawByte = bytes[start]
-                let h264Type = Int(rawByte & 0x1F)
-                let h265Type = Int((rawByte >> 1) & 0x3F)
-                switch h264Type {
-                case 7: sps = nalData
-                case 8: pps = nalData
-                default: break
-                }
-                switch h265Type {
-                case 32: vps = nalData
-                case 33: sps = nalData
-                case 34: pps = nalData
-                default: break
-                }
-                i = end
             } else {
-                i += 1
+                while !frames.isEmpty && (frames.count >= limit || bytes + data.count > byteLimit) {
+                    bytes -= frames.removeFirst().data.count
+                    dropped += 1
+                }
             }
         }
-    }
-}
-
-// MARK: - AudioFrameProvider (Pre-allocated pool + bounded queue for audio)
-class AudioFrameProvider {
-    private let poolSize = 150
-    private let queueCapacity = 100
-    private var framePool = [NativeFrame]()
-    private var filledQueue = [NativeFrame]()
-    private let lock = NSLock()
-    private let semaphore: DispatchSemaphore
-
-    init() {
-        self.semaphore = DispatchSemaphore(value: 0)
-        // Pre-allocate small audio buffers
-        for _ in 0..<poolSize {
-            framePool.append(NativeFrame(capacity: 4096))
+        guard data.count <= byteLimit, !waitingForKeyframe || isKeyFrame else {
+            // Dependent frames discarded during IDR recovery are also missing
+            // from the receiver, even though their timestamps were continuous.
+            dropped += 1
+            lock.unlock()
+            return
         }
+        waitingForKeyframe = false
+        frames.append(Frame(data: data, timestampUs: timestampUs, isKeyFrame: isKeyFrame))
+        highWater = max(highWater, frames.count)
+        bytes += data.count
+        let schedule = !draining
+        draining = true
+        lock.unlock()
+        if schedule { reader.async { self.drain() } }
     }
 
-    func obtainEmptyFrame() -> NativeFrame? {
-        lock.lock()
-        defer { lock.unlock() }
-        if let frame = framePool.popLast() {
-            return frame
-        }
-        // Resource recovery: if pool is empty, steal the oldest frame from filledQueue
-        if !filledQueue.isEmpty {
-            let oldest = filledQueue.removeFirst()
-            oldest.length = 0
-            _ = semaphore.wait(timeout: .now()) // Decrement semaphore to stay in sync with filledQueue
-            return oldest
-        }
-        return nil
-    }
-
-    private func recycleFrameLocked(_ frame: NativeFrame) {
-        frame.length = 0
-        framePool.append(frame)
-    }
-
-    func addFrame(_ frame: NativeFrame) {
-        lock.lock()
-        if filledQueue.count >= queueCapacity {
-            if let oldest = filledQueue.first {
-                recycleFrameLocked(oldest)
-                filledQueue.removeFirst()
+    private func drain() {
+        while true {
+            lock.lock()
+            guard let consume = consumer, !frames.isEmpty else {
+                draining = false
+                lock.unlock()
+                return
             }
+            let frame = frames.removeFirst()
+            bytes -= frame.data.count
+            lock.unlock()
+            autoreleasepool { consume(frame) }
         }
-        filledQueue.append(frame)
-        lock.unlock()
-        semaphore.signal()
-    }
-
-    func getFrameBlocking(timeoutMs: Int) -> NativeFrame? {
-        let result = semaphore.wait(timeout: .now() + .milliseconds(timeoutMs))
-        guard result == .success else { return nil }
-        lock.lock()
-        defer { lock.unlock() }
-        return filledQueue.isEmpty ? nil : filledQueue.removeFirst()
-    }
-
-    func recycleFrame(_ frame: NativeFrame) {
-        lock.lock()
-        recycleFrameLocked(frame)
-        lock.unlock()
-    }
-
-    func clear() {
-        lock.lock()
-        for frame in filledQueue {
-            frame.length = 0
-            framePool.append(frame)
-        }
-        filledQueue.removeAll()
-        lock.unlock()
     }
 }

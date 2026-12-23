@@ -1,0 +1,8 @@
+#!/bin/bash
+# Run on a Mac with Xcode. No camera, phone or signing identity needed.
+set -euo pipefail
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+xcrun swiftc ../RTSPCamera/{FrameProvider,H264Encoder,AudioEncoder,ThermalPolicy,StreamProfile,SyncClock}.swift main.swift -o "$work/check"
+"$work/check"

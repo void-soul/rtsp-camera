@@ -6,7 +6,10 @@ import os
 
 class H264Encoder {
     private var session: VTCompressionSession?
+    // Callbacks take only lock. Never hold it while VideoToolbox drains callbacks.
+    private let lifecycle = NSLock()
     let lock = NSLock()
+    private var frameDuration = CMTime(value: 1, timescale: 30)
     
     fileprivate var callback: ((Data, Bool, Int64) -> Void)?
     
@@ -14,6 +17,12 @@ class H264Encoder {
     fileprivate var _pps: Data?
     fileprivate var _vps: Data?
     
+    var needsParameterSets: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return session != nil && (_sps == nil || _pps == nil || (_currentCodec == "h265" && _vps == nil))
+    }
+
     var sps: Data? {
         lock.lock()
         defer { lock.unlock() }
@@ -32,6 +41,7 @@ class H264Encoder {
         return _vps
     }
     
+    private var tenBit = false
     private var currentWidth: Int32 = 0
     private var currentHeight: Int32 = 0
     fileprivate var _currentCodec: String = ""
@@ -50,7 +60,7 @@ class H264Encoder {
     var currentFps: Double {
         lock.lock()
         defer { lock.unlock() }
-        return _currentFps
+        return CACurrentMediaTime() - lastFpsTimestamp > 2 ? 0 : _currentFps
     }
 
     // Keyframe request flag (set when client connects to ensure first frame is a keyframe)
@@ -63,31 +73,45 @@ class H264Encoder {
     }
     
     func updateDynamicBitrate(bps: Int) {
+        lifecycle.lock()
+        defer { lifecycle.unlock() }
         lock.lock()
         let activeSession = session
         lock.unlock()
         guard let session = activeSession else { return }
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
+        setBitrate(session, bps: bps)
     }
     
+    private func setBitrate(_ session: VTCompressionSession, bps: Int) {
+        // Keep the one-second burst limit in sync when raising or lowering the target.
+        let limits: [NSNumber] = [NSNumber(value: bps / 4), 1]
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
+    }
+
     func setCallback(_ callback: @escaping (Data, Bool, Int64) -> Void) {
         lock.lock()
         defer { lock.unlock() }
         self.callback = callback
     }
     
-    func configure(width: Int32, height: Int32, codec: String, fps: Int, bitrateMbps: Int, gop: Int) {
+    @discardableResult
+    func configure(width: Int32, height: Int32, codec: String, fps: Int, bitrateMbps: Int, gop: Int, hdr: Bool = false) -> Bool {
+        lifecycle.lock()
+        defer { lifecycle.unlock() }
         lock.lock()
         defer { lock.unlock() }
         
-        if session != nil && currentWidth == width && currentHeight == height && _currentCodec == codec {
+        if session != nil && currentWidth == width && currentHeight == height && _currentCodec == codec && tenBit == hdr {
             // Already configured for same dimensions/codec. We can adjust bitrate/FPS/GOP dynamically.
             adjustDynamicParameters(fps: fps, bitrateMbps: bitrateMbps, gop: gop)
-            return
+            return true
         }
         
         stopLocked()
         
+        guard !hdr || codec.lowercased() == "h265" else { return false }
+        tenBit = hdr
         currentWidth = width
         currentHeight = height
         _currentCodec = codec
@@ -123,64 +147,79 @@ class H264Encoder {
         
         guard status == noErr, let session = session else {
             print("VTCompressionSessionCreate failed: \(status)")
-            return
+            return false
         }
         
         // Configure Session Properties
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse) // Low latency (No B-frames)
-        // Require encoder output for every input frame without latency-generating lookahead.
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
+        // Prefer the hardware encoder’s energy-efficient path for sustained capture.
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanTrue)
 
-        let profile = (codecType == kCMVideoCodecType_HEVC) ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_Main_AutoLevel
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: profile)
+        let profile = (codecType == kCMVideoCodecType_HEVC) ? (hdr ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel) : kVTProfileLevel_H264_Main_AutoLevel
+        status = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: profile)
 
-        // Cap the peak data rate to smooth out I-frame bursts that otherwise flood the
-        // TCP send path and trigger PotPlayer buffering. Format: [bytes, duration_seconds]
-        // meaning "no more than `bytes` bytes over any `duration_seconds` window".
-        // We allow ~2.0x the average bitrate over a 1-second window so instantaneous
-        // keyframe spikes are clipped while still leaving headroom for motion.
-        let bitrateBps = bitrateMbps * 1000 * 1000
-        let peakBytes = Int(Double(bitrateBps) * 2.0 / 8.0) // bytes per second window
-        let dataRateLimits: [NSNumber] = [peakBytes as NSNumber, 1.0 as NSNumber]
-        let drStatus = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits as CFArray)
-        if drStatus != noErr {
-            print("[RTSPCamera] Failed to set DataRateLimits: \(drStatus)")
+        if hdr {
+            // RTSP carries the HLG base layer. Avoid private dynamic metadata
+            // (HEVC NAL 62) that common RTP receivers cannot depacketize.
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_HDRMetadataInsertionMode, value: kVTHDRMetadataInsertionMode_None)
+            guard status == noErr,
+                  VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_2020) == noErr,
+                  VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_2100_HLG) == noErr,
+                  VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_2020) == noErr else {
+                stopLocked()
+                return false
+            }
         }
-
         adjustDynamicParameters(fps: fps, bitrateMbps: bitrateMbps, gop: gop)
-        
+
         status = VTCompressionSessionPrepareToEncodeFrames(session)
         if status != noErr {
             print("VTCompressionSessionPrepareToEncodeFrames failed: \(status)")
+            stopLocked()
+            return false
         }
+        return true
     }
     
     private func adjustDynamicParameters(fps: Int, bitrateMbps: Int, gop: Int) {
+        frameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
         guard let session = session else { return }
         
         let bitrateBps = bitrateMbps * 1000 * 1000
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrateBps as CFNumber)
+        setBitrate(session, bps: bitrateBps)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as CFNumber)
+        // GOP is expressed in frames. A simultaneous wall-clock cap can
+        // trigger one frame early when actual capture runs just below 60 Hz.
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: gop as CFNumber)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: (Double(gop) / Double(fps)) as CFNumber)
     }
     
     func encode(pixelBuffer: CVPixelBuffer, timestampUs: Int64) {
+        lifecycle.lock()
+        defer { lifecycle.unlock() }
         lock.lock()
         guard let session = session else {
             lock.unlock()
             return
         }
         
+        let pixelType = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        let isTenBit = pixelType == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+            pixelType == kCVPixelFormatType_Lossless_420YpCbCr10PackedBiPlanarVideoRange
+        guard isTenBit == tenBit,
+              CVPixelBufferGetWidth(pixelBuffer) == currentWidth,
+              CVPixelBufferGetHeight(pixelBuffer) == currentHeight else {
+            lock.unlock()
+            return
+        }
         let presentationTimeStamp = CMTime(value: timestampUs, timescale: 1000000)
-        let duration = CMTime(value: 1, timescale: 30) // dummy
+        let duration = frameDuration
         
         // If a keyframe was requested (e.g. client just connected), force the next frame to be a keyframe
         var frameProperties: CFDictionary? = nil
         if _forceKeyframe {
             _forceKeyframe = false
-            let props: [CFString: Any] = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue]
+            let props: [CFString: Any] = [kVTEncodeFrameOptionKey_ForceKeyFrame: true]
             frameProperties = props as CFDictionary
         }
         lock.unlock()
@@ -201,6 +240,8 @@ class H264Encoder {
     }
     
     func stop() {
+        lifecycle.lock()
+        defer { lifecycle.unlock() }
         lock.lock()
         defer { lock.unlock() }
         stopLocked()
@@ -208,9 +249,11 @@ class H264Encoder {
     
     private func stopLocked() {
         if let session = session {
+            self.session = nil
+            lock.unlock()
             VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(session)
-            self.session = nil
+            lock.lock()
         }
         _sps = nil
         _pps = nil
@@ -382,6 +425,7 @@ private let compressionCallback: VTCompressionOutputCallback = { (
         memcpy(&naluLength, rawData.advanced(by: offset), 4)
         naluLength = CFSwapInt32BigToHost(naluLength)
         
+        guard naluLength > 0, Int(naluLength) <= totalLength - offset - 4 else { return }
         let startCode = Data([0x00, 0x00, 0x00, 0x01])
         streamData.append(startCode)
         
@@ -405,13 +449,7 @@ private let compressionCallback: VTCompressionOutputCallback = { (
         encoder.lastFpsTimestamp = now
     }
     let cb = encoder.callback
-    let totalFrames = encoder.frameCount
     encoder.lock.unlock()
-
-    // Log every 30 frames (~1/sec at 30fps) to confirm encoder is producing output
-    if totalFrames % 30 == 0 {
-        print("[RTSPCamera] Encoder: produced frame #\(totalFrames), size=\(streamData.count) bytes, keyframe=\(isKeyFrame)")
-    }
 
     cb?(streamData, isKeyFrame, timeUs)
 }

@@ -112,7 +112,7 @@ class PerformanceMonitor {
 
     func getAppCpuUsage() -> String {
         let now = CACurrentMediaTime()
-        let cpuTime = getProcessCpuTimeNs()
+        guard let cpuTime = getProcessCpuTimeNs() else { return "N/A" }
 
         if lastCpuTimestamp == 0 {
             lastCpuTime = cpuTime
@@ -121,7 +121,7 @@ class PerformanceMonitor {
         }
 
         let timeDiff = now - lastCpuTimestamp
-        let cpuDiff = cpuTime &- lastCpuTime
+        let cpuDiff = cpuTime - lastCpuTime
 
         lastCpuTime = cpuTime
         lastCpuTimestamp = now
@@ -134,35 +134,14 @@ class PerformanceMonitor {
         return String(format: "%.1f%%", clamped)
     }
 
-    private func getProcessCpuTimeNs() -> UInt64 {
-        var threadList: thread_act_array_t?
-        var threadCount: mach_msg_type_number_t = 0
-        let result = task_threads(mach_task_self_, &threadList, &threadCount)
-        guard result == KERN_SUCCESS, let threads = threadList else { return 0 }
-        defer {
-            let size = vm_size_t(threadCount) * vm_size_t(MemoryLayout<thread_act_t>.size)
-            let addrVal = UInt(bitPattern: threads)
-            vm_deallocate(mach_task_self_, vm_address_t(addrVal), size)
-        }
-
-        var totalTimeNs: UInt64 = 0
-        for i in 0..<Int(threadCount) {
-            var info = thread_basic_info()
-            var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info>.size / MemoryLayout<integer_t>.size)
-            let countCapacity = Int(count)
-            let kr = withUnsafeMutablePointer(to: &info) { infoPtr in
-                withUnsafeMutablePointer(to: &count) { countPtr in
-                    infoPtr.withMemoryRebound(to: integer_t.self, capacity: countCapacity) { reboundPtr in
-                        thread_info(threads[i], thread_flavor_t(THREAD_BASIC_INFO), reboundPtr, countPtr)
-                    }
-                }
-            }
-            if kr == KERN_SUCCESS {
-                totalTimeNs += UInt64(info.user_time.seconds) * 1_000_000_000 + UInt64(info.user_time.microseconds) * 1000
-                totalTimeNs += UInt64(info.system_time.seconds) * 1_000_000_000 + UInt64(info.system_time.microseconds) * 1000
-            }
-        }
-        return totalTimeNs
+    // Process totals include threads that exited between samples and avoid
+    // acquiring a Mach send right for every live thread on each timer tick.
+    private func getProcessCpuTimeNs() -> UInt64? {
+        var usage = rusage()
+        guard getrusage(RUSAGE_SELF, &usage) == 0 else { return nil }
+        let seconds = UInt64(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec)
+        let micros = UInt64(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec)
+        return seconds * 1_000_000_000 + micros * 1_000
     }
 
     // MARK: - Battery

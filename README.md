@@ -3,15 +3,15 @@
 A cross-platform native RTSP camera streaming app that turns your phone into a high-performance RTSP server. Supports up to **4K/60FPS** with hardware-accelerated **H.264/H.265** encoding and real-time camera controls.
 
 - **Android** — Kotlin, `com.gld.rtsp_camera`
-- **iOS** — Swift, `RTSPCamera` (v1.0.1)
+- **iOS** — Swift, `RTSPCamera`
 
 ## Highlights
 
 - **Fully native** — No cross-platform frameworks. Kotlin on Android, Swift on iOS. Zero GC pressure, minimal CPU overhead.
 - **Zero-copy pipeline** — `Camera → Surface → Hardware Encoder` on Android; `AVCaptureSession → CVPixelBuffer → VideoToolbox` on iOS. Pixel data stays in dedicated hardware buffers.
 - **H.264 & H.265** — Both codecs supported on both platforms with hardware acceleration.
-- **TCP & UDP** — Automatic mode selection via RTSP `Transport` negotiation. TCP interleaved with per-packet micro-pacing for smooth delivery.
-- **Adaptive Bitrate** — RTCP-based congestion detection drops bitrate to 75% on >5% packet loss, recovers by 10% after 30s of zero loss.
+- **TCP & UDP** — Automatic mode selection via RTSP `Transport` negotiation. On iOS each frame is submitted as a single write containing individually framed RTP packets.
+- **Adaptive Bitrate** — RTCP receiver reports drive congestion control. See the iOS controls below for thresholds and thermal limits.
 - **Real-time performance HUD** — FPS, ABR, CPU, memory, network throughput, battery, frame counters, and packet loss all visible during streaming.
 
 ## Core Features
@@ -22,16 +22,16 @@ A cross-platform native RTSP camera streaming app that turns your phone into a h
 |---------|---------|-----|
 | Resolution | 4K / 1080p / 720p | 4K / 1080p / 720p |
 | Frame rate | Up to device max (120) | Up to device max |
-| Manual zoom | 1x–10x slider | 1x–10x slider |
+| Manual zoom | 1x–10x slider | Lens-dependent range |
 | Exposure bias | −3 to +3 EV | −3 to +3 EV |
 | Manual focus | Focus distance slider + AF toggle | Lens position slider + AF toggle |
 | Torch / Flash | Toggle during streaming | Toggle during streaming |
-| Camera flip | Front/rear switch | Front/rear switch |
-| White balance | AUTO, Incandescent, Fluorescent, Daylight, Cloudy | Auto (via AVCaptureDevice) |
-| Color filters | MONO, NEGATIVE, SOLARIZE, SEPIA, POSTERIZE | Planned (tracked, not applied) |
+| Camera flip | Front/rear switch | Physical lens selection or automatic rear switching |
+| White balance | AUTO, Incandescent, Fluorescent, Daylight, Cloudy | Auto and supported color temperature presets |
+| Color filters | MONO, NEGATIVE, SOLARIZE, SEPIA, POSTERIZE | N/A |
 | Edge enhancement | Hardware sharpness control | N/A |
 | Distortion correction | Camera2 hardware mode | N/A |
-| Stabilization | OIS + EIS (independent toggles) | Auto OIS/EIS (combined) |
+| Stabilization | OIS + EIS (independent toggles) | Standard stabilization or off |
 
 ### Streaming Configuration
 
@@ -57,25 +57,27 @@ Camera API  →  Hardware Encoder  →  Frame Provider  →  RTP Sender  →  UD
    ↑                ↑                    ↑                  ↑
    |          SettingsManager       Frame Pool        RTCP Sender (SR/RR)
    |                                     |
-Settings UI                        Low-latency Queue (capacity 5)
+Settings UI                        Low-latency Queue
 ```
 
 ### Layer Responsibilities
 
 **Android** — `Camera2 → Surface → MediaCodec → H264FrameProvider → RTPSender → Client`
 
-**iOS** — `AVCaptureSession → CVPixelBuffer → VTCompressionSession → VideoFrameProvider → RTPSender → Client`
+**iOS** — `AVCaptureSession → CVPixelBuffer → VTCompressionSession → FrameProvider → RTPSender → Client`
 
 ### Key Design Patterns
 
-- **Frame pool** — Pre-allocated buffer pools avoid GC/ARC pressure during streaming (10 × 2MB video buffers, reusable NALU arrays)
-- **Low-latency queue** — Frame provider uses capacity-5 blocking queue (~167 ms at 30 FPS); overflow triggers keyframe request
+- **Android frame pool** — Pre-allocated buffer pools avoid GC/ARC pressure during streaming (10 × 2MB video buffers, reusable NALU arrays)
+- **Low-latency queue** — Video queues hold five frames at 30 FPS. Overflow requests a keyframe.
 - **Adaptive bitrate** — RTCP Receiver Reports lower the bitrate on packet loss and restore it once the network is clean
 - **Dynamic parameters** — Bitrate, FPS, GOP adjustable during active stream without restart
 - **Frame-level backpressure** — `DispatchSemaphore(value: 4)` on iOS; `BlockingQueue` + synchronous socket writes on Android
-- **TCP micro-pacing** — Per-packet 80 µs spacing to prevent burst delivery over NWConnection (iOS)
+- **iOS memory bounds** — Immutable encoded frames share storage. The video queue holds up to five frames at 24–30 FPS or ten at 60–120 FPS, always capped at 8 MiB, the audio queue up to 12 packets or 64 KiB. Each sender permits four frames in flight until network completion.
 
 ## Getting Started
+
+For multi-iPhone streaming, see [LAN clock sync, HTTP control and RTP timestamps](ios/SYNC.md).
 
 ### Android
 
@@ -91,7 +93,7 @@ Build output: `android/app/build/outputs/apk/`
 
 ### iOS
 
-**Requirements:** Xcode 15+, iOS 13+ device
+**Requirements:** Xcode 26, iOS 15+ device
 
 ```bash
 xcodebuild -project ios/RTSPCamera.xcodeproj \
@@ -104,7 +106,27 @@ xcodebuild -project ios/RTSPCamera.xcodeproj \
 
 1. Connect your phone and player (VLC, PotPlayer, ffplay) to the same local network
 2. Tap the start button — the RTSP URL appears in the top bar
-3. Open the URL in your player: `rtsp://<phone-ip>:8554/live`
+3. Open the displayed URL in your player. The iOS default is `rtsp://<phone-ip>:9527/live`.
+
+### iOS controls and diagnostics
+
+| Control | Behavior |
+|---|---|
+| Network | Auto listens on all interfaces. Choose a specific local IPv4 address before starting to restrict the listener. Tap an address to copy its URL. If the selected address disappears, choose another one and restart. |
+| Lens | The default is the rear wide camera. Select Auto to let iOS switch physical cameras based on zoom, focus and light. While streaming, incompatible lenses are disabled. |
+| Auto / 推荐 | Optional bottom-bar switch. Sets HEVC, ABR, stabilization off, GOP of 30 frames (24 at 24 fps), and a target based on validated size and FPS. Examples include 1080p60 at 10 Mbps, 4K30 at 15 Mbps and 4K60 at 25 Mbps. HLG increases the target by 20%, rounded up. Editing a managed setting or turning Auto off keeps the current values in manual mode. Stop H.264 streaming before enabling. |
+| RES, FPS, GOP | Choose a resolution before connecting a player. FPS is filtered by exact lens format. FPS and GOP can change during playback. |
+| IMAGE → HDR | Before streaming, choose H.265 and a lens, resolution and FPS that expose 10-bit HLG. This session-only option uses HEVC Main 10, BT.2020 and HLG. Disable HDR before changing the codec or resolution. Use an HLG-aware player. This is not a Dolby Vision stream. |
+| IMAGE → Low light | Requests continuous auto exposure at +0.5 EV and native low-light boost where supported. The optional 30 FPS action gives the sensor more exposure time. At maximum ISO and shutter duration, EV alone cannot brighten the scene. |
+| IMAGE → Shutter | Physical cameras expose shutter presets bounded by the active format and frame period. Changing the shutter compensates ISO once, within sensor limits, then locks it. AUTO restores continuous exposure at zero bias. |
+| IMAGE → Anti-flicker | Select the local lighting frequency. 50 Hz uses 1/100 s, 60 Hz uses 1/120 s. LED dimmers using other frequencies may still flicker. |
+| Power | Toggle the eye icon to stop local preview without affecting the stream. Preview-only mode disables video data delivery to the encoder. The app requests power-efficient VideoToolbox encoding and lossless packed HDR buffers when the camera supports them. GOP is a frame-count limit. Encoders can insert earlier keyframes. |
+| RATE | ABR reduces the current target by 25% when a receiver reports more than 5% loss, with a floor of 20% of the user setting. After 15 seconds of clean reports it increases the network target by 10%. TARGET ignores network loss for bitrate control. |
+| Thermal protection | Both iOS modes keep the full user ceiling at nominal and fair. Serious heat pauses local preview. Sustained camera pressure beyond system temperature alone or slow encoding below 90% of requested FPS while serious caps the target at 75% after 10 seconds and 50% after 45 seconds. Every 30 stable seconds restores 25 percentage points. Cooling to fair or nominal restores the full ceiling. Critical heat stops streaming and capture. Retry after cooling. The encoder targets an average bitrate. It cannot guarantee constant output. |
+| HUD | RTP is the video RTP rate. TX measures capture to local send completion, excluding receiver buffering and display. LOSS is unavailable until an RTCP report arrives. DROP estimates upstream losses using the larger of camera and encoded timestamp gap counts, then adds queue drops. |
+| Warnings | The app indicates thermal limits, camera pressure, sustained low FPS, memory warnings, low power mode and battery at or below 20%. Low FPS alone does not prove CPU throttling. |
+| Controls | Use the button above the red start/stop button to collapse and restore controls. Tapping the image leaves the controls unchanged. |
+
 
 ## Build Configuration
 
@@ -113,7 +135,7 @@ xcodebuild -project ios/RTSPCamera.xcodeproj \
 | Language | Kotlin 2.0.21 | Swift 5 |
 | Build system | Gradle 8.13 (Groovy DSL) | Xcode project |
 | AGP | 8.13.2 | — |
-| Min SDK / Target | API 24 / 35 | iOS 13 |
+| Min SDK / Target | API 24 / 35 | iOS 15 |
 | Compile SDK | 36 | — |
 | JVM target | 17 | — |
 | ABI filters | armeabi-v7a, arm64-v8a | arm64 |
@@ -138,7 +160,7 @@ Test files:
 
 ### iOS
 
-No unit tests configured yet.
+On macOS, run `ios/Tests/run.sh` from the repository root. It exercises slow readers, keyframe recovery, repeated H.264 and HEVC teardown, and AAC conversion from 8, 16, 44.1 and 48 kHz. Physical camera capabilities, thermal limits and network handover require device testing.
 
 ## CI/CD
 
@@ -157,11 +179,11 @@ GitHub Actions (`.github/workflows/build.yml`):
 | Encoder | MediaCodec (Surface input) | VideoToolbox (CVPixelBuffer input) |
 | Encoder input | Zero-copy Surface | CVPixelBuffer from AVCaptureVideoDataOutput |
 | UDP socket | `java.net.DatagramSocket` | `Network.framework NWConnection` |
-| TCP pacing | Batch buffer per frame | Per-packet 80 µs micro-pacing |
+| TCP pacing | Batch buffer per frame | One write per frame |
 | Backpressure | Implicit (synchronous write) | Explicit (semaphore-based frame throttling) |
 | Background streaming | Foreground service + WakeLock | Audio background mode |
-| Color filters | Hardware `CONTROL_EFFECT_MODE` | Not available (tracked in UI) |
-| Stabilization | OIS + EIS independent toggles | Combined `.auto` mode |
+| Color filters | Hardware `CONTROL_EFFECT_MODE` | N/A |
+| Stabilization | OIS + EIS independent toggles | Combined `.standard` mode or off |
 | UI framework | XML layouts + programmatic | SwiftUI |
 
 ## License

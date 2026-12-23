@@ -1,28 +1,15 @@
 import Foundation
 import Network
-import QuartzCore
+import CoreMedia
 
 // MARK: - RTCPSender (Sends RTCP Sender Reports)
 class RTCPSender {
     private var connection: NWConnection?
-    private let ssrc: UInt32
-    private let clockRate: UInt32
     private let queue = DispatchQueue(label: "com.gld.rtsp_camera.rtcpSenderQueue")
-    private var isRunning = false
-    
-    private var packetCount: UInt32 = 0
-    private var octetCount: UInt32 = 0
-    private var lastRtpTimestamp: UInt32 = 0
-    
-    private let ntpEpochOffset: UInt64 = 2208988800
-    private let srInterval: TimeInterval = 5.0
-    
     // ABR callback for packet loss feedback
     var onPacketLoss: ((UInt8) -> Void)?
     
-    init(clientHost: String, clientPort: UInt16, localPort: UInt16?, ssrc: UInt32, clockRate: UInt32) {
-        self.ssrc = ssrc
-        self.clockRate = clockRate
+    init(clientHost: String, clientPort: UInt16, localPort: UInt16?, source: NWEndpoint.Host?) {
         
         let host = NWEndpoint.Host(clientHost)
         let port = NWEndpoint.Port(integerLiteral: clientPort)
@@ -31,14 +18,13 @@ class RTCPSender {
         if let local = localPort {
             let isClientIpv6 = clientHost.contains(":")
             let localHost: NWEndpoint.Host = isClientIpv6 ? .ipv6(.any) : .ipv4(.any)
-            parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: localHost, port: NWEndpoint.Port(integerLiteral: local))
+            parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: source ?? localHost, port: NWEndpoint.Port(integerLiteral: local))
         }
         self.connection = NWConnection(host: host, port: port, using: parameters)
     }
     
     func start() {
         guard let connection = connection else { return }
-        isRunning = true
         
         let clientHostDesc = String(describing: connection.endpoint)
         connection.stateUpdateHandler = { state in
@@ -56,90 +42,27 @@ class RTCPSender {
         
         connection.start(queue: queue)
         
-        scheduleNextSenderReport()
-    }
-    
-    func stop() {
-        isRunning = false
-        connection?.cancel()
-        connection = nil
-    }
-    
-    func reportPacket(length: Int) {
-        queue.async {
-            self.packetCount += 1
-            self.octetCount += UInt32(length)
-        }
-    }
-    
-    func updateRtpTimestamp(_ ts: UInt32) {
-        queue.async {
-            self.lastRtpTimestamp = ts
-        }
-    }
-    
-    private func scheduleNextSenderReport() {
-        guard isRunning else { return }
-        
-        queue.asyncAfter(deadline: .now() + srInterval) { [weak self] in
-            guard let self = self, self.isRunning else { return }
-            self.sendSenderReport()
-            self.scheduleNextSenderReport()
-        }
-    }
-    
-    private func sendSenderReport() {
-        let now = Date().timeIntervalSince1970
-        let ntpSeconds = UInt64(now) + ntpEpochOffset
-        let ntpFraction = UInt64((now - floor(now)) * Double(UInt64.max)) // 64-bit fraction
-        let ntpFraction32 = UInt32(ntpFraction >> 32)
-        
-        var srBuffer = Data(repeating: 0, count: 28)
-        
-        // Header: V=2, P=0, RC=0 -> 0x80; PT=200 (SR) -> 0xC8; length=6 (28 bytes total / 4 = 7 words - 1 = 6)
-        srBuffer[0] = 0x80
-        srBuffer[1] = 0xC8
-        srBuffer[2] = 0x00
-        srBuffer[3] = 0x06
-        
-        // SSRC
-        srBuffer[4...7] = Data(withUnsafeBytes(of: ssrc.bigEndian) { Data($0) })
-        
-        // NTP timestamp (64-bit)
-        srBuffer[8...11] = Data(withUnsafeBytes(of: UInt32(ntpSeconds).bigEndian) { Data($0) })
-        srBuffer[12...15] = Data(withUnsafeBytes(of: ntpFraction32.bigEndian) { Data($0) })
-        
-        // RTP timestamp
-        srBuffer[16...19] = Data(withUnsafeBytes(of: lastRtpTimestamp.bigEndian) { Data($0) })
-        
-        // Packet count
-        srBuffer[20...23] = Data(withUnsafeBytes(of: packetCount.bigEndian) { Data($0) })
-        
-        // Octet count
-        srBuffer[24...27] = Data(withUnsafeBytes(of: octetCount.bigEndian) { Data($0) })
-        
-        connection?.send(content: srBuffer, completion: .contentProcessed({ _ in }))
-        
-        // Try to receive RTCP RR for ABR feedback
         receiveRTCP()
     }
     
+    func stop() {
+        connection?.cancel()
+    }
+
+    func send(_ packet: Data) {
+        connection?.send(content: packet, completion: .contentProcessed { _ in })
+    }
+
     private func receiveRTCP() {
         guard let connection = connection else { return }
         
         connection.receive(minimumIncompleteLength: 1, maximumLength: 1500) { [weak self] data, _, _, error in
             guard let self = self, let data = data, error == nil else { return }
             
-            // Parse RTCP RR (Receiver Report)
-            if data.count >= 28 {
-                let pt = data[1]
-                if pt == 201 { // PT=201 is RR
-                    // Extract fraction lost from byte 12
-                    if data.count >= 13 {
-                        let fractionLost = data[12]
-                        self.onPacketLoss?(fractionLost)
-                    }
-                }
+            defer { self.receiveRTCP() }
+            // Receiver report, first block.
+            if data.count >= 32 && data[0] & 0x1f > 0 && data[1] == 201 {
+                self.onPacketLoss?(data[12])
             }
         }
     }
@@ -148,6 +71,7 @@ class RTCPSender {
 
 // MARK: - RTPSender (Handles both Video H.264/H.265 and Audio AAC RTP transmission)
 class RTPSender {
+    var onDelivery: (() -> Void)?
     var onPacketLoss: ((UInt8) -> Void)?
     private let clientHost: String
     private let clientPort: UInt16
@@ -158,7 +82,7 @@ class RTPSender {
     
     private var tcpConnection: NWConnection?
     private var rtpUdpConnection: NWConnection?
-    private var rtcpUdpConnection: NWConnection?
+
     
     private let queue = DispatchQueue(label: "com.gld.rtsp_camera.rtpSenderQueue", qos: .userInteractive)
 
@@ -182,28 +106,30 @@ class RTPSender {
     private let sharedState: SharedStreamState
     
     private var rtcpSender: RTCPSender?
+    private var reports = SenderReports()
+    private var captureStamp: UInt64?
+    private var extensionBytes = 0
     private var sentCodecConfig = false
-    private var isBatching = false
+    private var interleaved = Data()
+    private var frameBytes = 0
+    private var packetCount = 0
+    private var udpWrites = DispatchGroup()
+    private var lastLatencyMs: Double = 0
+    private var delivered: Int64 = 0
+    private var deliveredBytes: Int64 = 0
+    var deliveryStats: (frames: Int64, bytes: Int64, latencyMs: Double) {
+        stopLock.lock()
+        defer { stopLock.unlock() }
+        return (delivered, deliveredBytes, lastLatencyMs)
+    }
     private let maxPacketSize = 1400
     private var debugFrameCount = 0
     private var debugByteCount = 0
 
 
 
-    /// Per-frame backpressure semaphore.  Acquired once per frame (before the
-    /// sender's serial queue dispatch), released after the entire frame batch has
-    /// been handed off to the shared TCP write queue.
-    ///
-    /// This is **frame-granular**, not packet-granular: a single I-frame may produce
-    /// 20-55 RTP packets but only occupies ONE slot.  The previous per-packet
-    /// approach throttled a 77KB I-frame through 55 sequential slot cycles,
-    /// crushing throughput from ~12000 kbps down to ~2200 kbps.
-    ///
-    /// Value=4 allows 4 frames to be in-flight simultaneously (pipelining),
-    /// which keeps the wire busy while still bounding total buffering to
-    /// ~4 frames × ~33ms = ~133ms at 30fps — far below the multi-second
-    /// buffer that caused PotPlayer stuttering with zero backpressure.
-    private let tcpFrameSlot = DispatchSemaphore(value: 4)
+    // A slot remains occupied until Network.framework consumes the frame.
+    private let frameSlot = DispatchSemaphore(value: 4)
 
     // Config params
     private let isH265: Bool
@@ -257,14 +183,17 @@ class RTPSender {
                 // Initialize UDP sockets
                 let host = NWEndpoint.Host(self.clientHost)
                 let rtpPort = NWEndpoint.Port(integerLiteral: self.clientPort)
-                let rtcpPort = NWEndpoint.Port(integerLiteral: self.clientPort + 1)
+                let source: NWEndpoint.Host?
+                if case let .hostPort(address, _) = self.tcpConnection?.currentPath?.localEndpoint {
+                    source = address
+                } else { source = nil }
                 
                 let rtpParams = NWParameters.udp
                 rtpParams.allowLocalEndpointReuse = true
                 if let local = self.localPort {
                     let isClientIpv6 = self.clientHost.contains(":")
                     let localHost: NWEndpoint.Host = isClientIpv6 ? .ipv6(.any) : .ipv4(.any)
-                    rtpParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: localHost, port: NWEndpoint.Port(integerLiteral: local))
+                    rtpParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: source ?? localHost, port: NWEndpoint.Port(integerLiteral: local))
                 }
                 
                 let rtpConn = NWConnection(host: host, port: rtpPort, using: rtpParams)
@@ -286,19 +215,10 @@ class RTPSender {
                 
                 rtpConn.start(queue: self.queue)
                 
-                let rtcpParams = NWParameters.udp
-                rtcpParams.allowLocalEndpointReuse = true
-                if let local = self.localPort {
-                    let rtcpLocalPort = local + 1
-                    let isClientIpv6 = self.clientHost.contains(":")
-                    let localHost: NWEndpoint.Host = isClientIpv6 ? .ipv6(.any) : .ipv4(.any)
-                    rtcpParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: localHost, port: NWEndpoint.Port(integerLiteral: rtcpLocalPort))
-                }
-                self.rtcpUdpConnection = NWConnection(host: host, port: rtcpPort, using: rtcpParams)
-                
                 let rtcpLocal = self.localPort != nil ? self.localPort! + 1 : nil
-                let rtcp = RTCPSender(clientHost: self.clientHost, clientPort: self.clientPort + 1, localPort: rtcpLocal, ssrc: self.ssrc, clockRate: self.clockRate)
+                let rtcp = RTCPSender(clientHost: self.clientHost, clientPort: self.clientPort + 1, localPort: rtcpLocal, source: source)
                 rtcp.onPacketLoss = { [weak self] fractionLost in
+                    self?.onDelivery?()
                     self?.onPacketLoss?(fractionLost)
                 }
                 self.rtcpSender = rtcp
@@ -317,18 +237,14 @@ class RTPSender {
         // Unblock any threads waiting on the frame-granular backpressure semaphore
         // (up to the slot depth). Each unblocked thread will see isStopped==true,
         // signal back, and return — so the semaphore balance stays correct.
-        for _ in 0..<4 { tcpFrameSlot.signal() }
+        for _ in 0..<4 { frameSlot.signal() }
 
-        queue.async { [weak self] in
-            guard let self = self else { return }
+        queue.async {
             self.rtcpSender?.stop()
             self.rtcpSender = nil
 
             self.rtpUdpConnection?.cancel()
             self.rtpUdpConnection = nil
-            self.rtcpUdpConnection?.cancel()
-            self.rtcpUdpConnection = nil
-
             self.tcpConnection = nil
         }
     }
@@ -337,12 +253,6 @@ class RTPSender {
         stopLock.lock()
         defer { stopLock.unlock() }
         return isStopped
-    }
-    
-    func resetSPSPPS() {
-        queue.async {
-            self.sentCodecConfig = false
-        }
     }
     
     // MARK: - Sending Frames
@@ -355,22 +265,24 @@ class RTPSender {
         // Blocks the FrameReader thread, which cascades to the bounded FrameProvider
         // when all slots are occupied — the same backpressure chain Android gets from
         // its blocking OutputStream.write().
-        tcpFrameSlot.wait()
-        if isStoppedFlag() { tcpFrameSlot.signal(); return }
+        frameSlot.wait()
+        if isStoppedFlag() { frameSlot.signal(); return }
 
         queue.async { [weak self] in
             guard let self = self else { return }
-            if self.isStoppedFlag() { self.tcpFrameSlot.signal(); return }
-
-            self.isBatching = true
-            // Note: isBatching is only used as a hint in sendPacket() for inter-packet
-            // micro-pacing; we no longer collect packets into a batch buffer.
+            if self.isStoppedFlag() { self.frameSlot.signal(); return }
 
             // Maintain timestamp (relative to the first frame of this session)
             let startPts = self.sharedState.getOrSetStartPts(timestampUs)
             let relativePtsUs = timestampUs - startPts
             self.timestamp = UInt32((relativePtsUs * Int64(self.clockRate) / 1000000) & 0xFFFFFFFF)
 
+            if self.sharedState.includeCaptureTime {
+                self.captureStamp = nil
+                let pts = CMTime(value: timestampUs, timescale: 1_000_000)
+                let host = CMSyncConvertTime(pts, from: self.sharedState.clock, to: CMClockGetHostTimeClock()).seconds
+                if host.isFinite { self.captureStamp = SyncClock.shared.stamp(host) }
+            }
             self.debugFrameCount += 1
             self.debugByteCount += data.count
             if self.debugFrameCount <= 2 || self.debugFrameCount % 150 == 0 {
@@ -386,7 +298,6 @@ class RTPSender {
             // Search NALUs inside Annex-B
             var i = 0
             let length = data.count
-            var packetCount = 0
             while i < length - 3 {
                 var startCodeSize = 0
                 if data[i] == 0 && data[i + 1] == 0 {
@@ -406,10 +317,8 @@ class RTPSender {
                         let isLastNALU = (end == length)
                         if nalSize <= self.maxPacketSize {
                             self.sendSingleNALUPacket(data: data, offset: start, size: nalSize, marker: isLastNALU)
-                            packetCount += 1
                         } else {
                             self.sendFUAPackets(data: data, offset: start, size: nalSize, marker: isLastNALU)
-                            packetCount += (nalSize + self.maxPacketSize - 1) / self.maxPacketSize
                         }
                     }
                     i = end
@@ -418,24 +327,8 @@ class RTPSender {
                 }
             }
 
-            self.isBatching = false
-            // Each packet was already sent individually via sendPacket() → sendRawTcp()
-            // with 80 μs inter-packet pacing; no batch flush needed.
+            self.finishFrame(timestampUs: timestampUs)
 
-            self.rtcpSender?.updateRtpTimestamp(self.timestamp)
-
-            // Release the frame slot now that the entire frame batch (all NALUs/RTP
-            // packets) has been dispatched to the shared TCP write queue.  We signal
-            // here — not in contentProcessed — so the next frame can start packetizing
-            // while this frame's TCP writes are still draining through NWConnection.
-            // This gives us bounded buffering (~4 frames in-flight) without serialising
-            // on per-packet round-trips or accumulating 14s latency.
-            self.tcpFrameSlot.signal()
-
-            // Pacing sleep: for large I-frames on UDP, spread packet transmission slightly to avoid burst packet loss
-            if !self.isTcp && packetCount > 10 {
-                usleep(500)
-            }
         }
     }
     
@@ -443,17 +336,17 @@ class RTPSender {
         // Drop work early if this sender has been stopped (client disconnect / teardown).
         if isStoppedFlag() { return }
 
-        tcpFrameSlot.wait()
-        if isStoppedFlag() { tcpFrameSlot.signal(); return }
+        frameSlot.wait()
+        if isStoppedFlag() { frameSlot.signal(); return }
 
         queue.async { [weak self] in
             guard let self = self else { return }
-            if self.isStoppedFlag() { self.tcpFrameSlot.signal(); return }
+            if self.isStoppedFlag() { self.frameSlot.signal(); return }
 
             // Maintain timestamp
             let startPts = self.sharedState.getOrSetStartPts(timestampUs)
             let relativePtsUs = timestampUs - startPts
-            self.timestamp = UInt32((relativePtsUs * Int64(self.clockRate) / 1000000) & 0xFFFFFFFF)
+            self.timestamp = UInt32(truncatingIfNeeded: Int64((Double(relativePtsUs) * Double(self.clockRate) / 1_000_000).rounded()))
             
             self.debugFrameCount += 1
             self.debugByteCount += data.count
@@ -481,9 +374,8 @@ class RTPSender {
             rtpBuffer.replaceSubrange(rtpHeaderSize + auHeaderSize..<rtpBuffer.count, with: data)
             
             self.sendPacket(data: rtpBuffer)
-            self.rtcpSender?.updateRtpTimestamp(self.timestamp)
 
-            self.tcpFrameSlot.signal()
+            self.finishFrame(timestampUs: timestampUs)
         }
     }
     
@@ -653,68 +545,104 @@ class RTPSender {
         packet[0] = 0x80
         packet[1] = (marker ? 0x80 : 0x00) | (payloadType & 0x7F)
         
-        packet[2...3] = Data(withUnsafeBytes(of: sequenceNumber.bigEndian) { Data($0) })
-        sequenceNumber = sequenceNumber &+ 1
-        
-        packet[4...7] = Data(withUnsafeBytes(of: timestamp.bigEndian) { Data($0) })
-        
-        packet[8...11] = Data(withUnsafeBytes(of: ssrc.bigEndian) { Data($0) })
+        packet.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            bytes.storeBytes(of: sequenceNumber.bigEndian, toByteOffset: 2, as: UInt16.self)
+            bytes.storeBytes(of: timestamp.bigEndian, toByteOffset: 4, as: UInt32.self)
+            bytes.storeBytes(of: ssrc.bigEndian, toByteOffset: 8, as: UInt32.self)
+        }
+        sequenceNumber &+= 1
     }
-    
+
     private func sendPacket(data: Data) {
-        if isTcp {
-            // Build and immediately send each RTP packet as an individual TCP
-            // interleaved frame (no per-frame batching).  This matches Android's
-            // OutputStream.write()-per-packet behaviour where each write() is a
-            // synchronous syscall that the kernel paces onto the wire.
-            // Without this, batching an entire I-frame (55 pkts / ~77 KB) into one
-            // NWConnection.send() creates a burst that PotPlayer absorbs into its
-            // render queue (queue=5–6), causing stuttering.
-            var tcpFrame = Data(capacity: 4 + data.count)
-            tcpFrame.append(0x24)                               // Magic '$'
-            tcpFrame.append(UInt8(tcpChannel))                  // Interleaved channel
-            tcpFrame.append(UInt8((data.count >> 8) & 0xFF))    // Length hi
-            tcpFrame.append(UInt8(data.count & 0xFF))           // Length lo
-            tcpFrame.append(data)
-            sendRawTcp(tcpFrame)
-            // No inter-packet pacing: NWConnection internally buffers and paces
-            // outgoing data; explicit usleep only backs up the rtpSenderQueue and
-            // delays stop() cleanup.
+        if let stamp = captureStamp {
+            captureStamp = nil
+            var extended = data
+            extended[0] |= 0x10
+            extended.insert(contentsOf: NetworkTime.extensionHeader(stamp), at: 12)
+            extensionBytes += 16
+            enqueuePacket(extended)
         } else {
-            // Write UDP
-            rtpUdpConnection?.send(content: data, completion: .contentProcessed({ _ in }))
+            enqueuePacket(data)
         }
-        rtcpSender?.reportPacket(length: data.count)
     }
 
-    private static var tcpSendCount = 0
-    private func sendRawTcp(_ data: Data) {
-        // Bail out if we've been stopped — avoids writing to a torn-down connection.
-        if isStoppedFlag() { return }
+    private func enqueuePacket(_ data: Data) {
+        packetCount += 1
+        frameBytes += data.count
+        if isTcp {
+            // Preserve every interleaved packet header but use one write per frame.
+            interleaved.append(0x24)
+            interleaved.append(UInt8(tcpChannel))
+            interleaved.append(UInt8(data.count >> 8))
+            interleaved.append(UInt8(truncatingIfNeeded: data.count))
+            interleaved.append(data)
+        } else {
+            guard let connection = rtpUdpConnection else { return }
+            let group = udpWrites
+            group.enter()
+            connection.send(content: data, completion: .contentProcessed { _ in group.leave() })
+            // Spread large keyframe bursts instead of sleeping after the last packet.
+            if packetCount.isMultiple(of: 32) { usleep(150) }
+        }
+    }
 
-        RTPSender.tcpSendCount += 1
-        let count = RTPSender.tcpSendCount
-        if count <= 3 {
-            print("[RTSPCamera] RTPSender TCP send #\(count): \(data.count) bytes, connection=\(tcpConnection != nil ? "valid" : "nil")")
+    private func finishFrame(timestampUs: Int64) {
+        let bytes = frameBytes
+        let packets = packetCount
+        frameBytes = 0
+        packetCount = 0
+        let payload = bytes - packets * 12 - extensionBytes
+        extensionBytes = 0
+        if packets > 0, let report = reports.record(count: packets, payload: payload, ssrc: ssrc,
+            timestamp: timestamp, rate: clockRate, pts: Double(timestampUs)/1e6,
+            clock: sharedState.clock, cname: sharedState.cname) {
+            if isTcp {
+                interleaved.append(contentsOf: [0x24, UInt8(tcpChannel + 1)])
+                interleaved.append(NetworkTime.bytes(UInt16(report.count)))
+                interleaved.append(report)
+            } else {
+                rtcpSender?.send(report)
+            }
         }
-        // Fire-and-forget on the shared serial queue.  The per-frame backpressure
-        // semaphore (tcpFrameSlot, value=4) already bounds how many frames' worth of
-        // data can be in-flight between the sender queue and NWConnection.  Within a
-        // single frame all RTP packets are dispatched without per-packet throttling,
-        // which restores full throughput (~12000 kbps) while keeping total buffering
-        // to ~4 frames × ~33ms ≈ 133ms at 30fps.
+        guard isTcp else {
+            udpWrites.notify(queue: queue) { [weak self] in
+                self?.recordDelivery(bytes, timestampUs: timestampUs)
+                self?.frameSlot.signal()
+            }
+            udpWrites = DispatchGroup()
+            return
+        }
+        let data = interleaved
+        interleaved = Data()
+        guard !data.isEmpty, let connection = tcpConnection else {
+            frameSlot.signal()
+            return
+        }
         RTPSender.sharedTcpWriteQueue.async { [weak self] in
-            guard let self = self, !self.isStoppedFlag() else { return }
-            self.tcpConnection?.send(content: data, completion: .contentProcessed({ [weak self] error in
-                if let error = error {
-                    print("[RTSPCamera] \(self?.codec ?? "") TCP send error: \(error)")
-                    // Connection failed mid-stream — stop this sender so we don't keep
-                    // pushing frames into a dead socket.
-                    self?.stop()
-                } else if count <= 3 {
-                    print("[RTSPCamera] \(self?.codec ?? "") TCP send #\(count) succeeded")
+            guard let self, !self.isStoppedFlag() else { return }
+            connection.send(content: data, completion: .contentProcessed { [weak self] error in
+                guard let self else { return }
+                self.frameSlot.signal()
+                if error == nil {
+                    self.recordDelivery(bytes, timestampUs: timestampUs)
+                } else if !self.isStoppedFlag() {
+                    self.stop()
                 }
-            }))
+            })
         }
+    }
+
+    private func recordDelivery(_ bytes: Int, timestampUs: Int64) {
+        // AVCapture PTS and the host clock can drift apart during a long PLAY.
+        let mediaNow = CMClockGetTime(sharedState.clock).seconds
+        stopLock.lock()
+        delivered += 1
+        deliveredBytes += Int64(bytes)
+        if mediaNow.isFinite {
+            lastLatencyMs = max(0, (mediaNow - Double(timestampUs) / 1_000_000) * 1000)
+        }
+        let notify = isTcp && delivered % 30 == 1
+        stopLock.unlock()
+        if notify { onDelivery?() }
     }
 }

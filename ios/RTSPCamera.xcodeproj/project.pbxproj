@@ -15,8 +15,13 @@
 		2B11111C28E95F6C000B26E1 /* SimpleRTSPServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11111B28E95F6C000B26E1 /* SimpleRTSPServer.swift */; };
 		2B11111E28E95F6C000B26E1 /* RTPSender.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11111D28E95F6C000B26E1 /* RTPSender.swift */; };
 		2B11112028E95F6C000B26E1 /* SettingsManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11111F28E95F6C000B26E1 /* SettingsManager.swift */; };
+		DE90112028E95F6C000B26E1 /* StreamProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE90111F28E95F6C000B26E1 /* StreamProfile.swift */; };
 		2B11112228E95F6C000B26E1 /* Utils.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11112128E95F6C000B26E1 /* Utils.swift */; };
 		2B11112428E95F6C000B26E1 /* StreamManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11112328E95F6C000B26E1 /* StreamManager.swift */; };
+		8C99112428E95F6C000B26E1 /* ThermalPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C99112328E95F6C000B26E1 /* ThermalPolicy.swift */; };
+		FC90012428E95F6C000B26E1 /* SyncClock.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC90012328E95F6C000B26E1 /* SyncClock.swift */; };
+		FC90022428E95F6C000B26E1 /* SyncService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC90022328E95F6C000B26E1 /* SyncService.swift */; };
+		FC90032428E95F6C000B26E1 /* SyncSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC90032328E95F6C000B26E1 /* SyncSettings.swift */; };
 		2B11112728E95F6C000B26E1 /* PerformanceMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11112628E95F6C000B26E1 /* PerformanceMonitor.swift */; };
 		2B11112928E95F6C000B26E1 /* FrameProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11112828E95F6C000B26E1 /* FrameProvider.swift */; };
 		2B11112B28E95F6C000B26E1 /* Localization.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11112A28E95F6C000B26E1 /* Localization.swift */; };
@@ -34,8 +39,13 @@
 		2B11111B28E95F6C000B26E1 /* SimpleRTSPServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SimpleRTSPServer.swift; sourceTree = "<group>"; };
 		2B11111D28E95F6C000B26E1 /* RTPSender.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RTPSender.swift; sourceTree = "<group>"; };
 		2B11111F28E95F6C000B26E1 /* SettingsManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsManager.swift; sourceTree = "<group>"; };
+		DE90111F28E95F6C000B26E1 /* StreamProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamProfile.swift; sourceTree = "<group>"; };
 		2B11112128E95F6C000B26E1 /* Utils.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Utils.swift; sourceTree = "<group>"; };
 		2B11112328E95F6C000B26E1 /* StreamManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamManager.swift; sourceTree = "<group>"; };
+		8C99112328E95F6C000B26E1 /* ThermalPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThermalPolicy.swift; sourceTree = "<group>"; };
+		FC90012328E95F6C000B26E1 /* SyncClock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncClock.swift; sourceTree = "<group>"; };
+		FC90022328E95F6C000B26E1 /* SyncService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncService.swift; sourceTree = "<group>"; };
+		FC90032328E95F6C000B26E1 /* SyncSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncSettings.swift; sourceTree = "<group>"; };
 		2B11112528E95F6C000B26E1 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		2B11112628E95F6C000B26E1 /* PerformanceMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerformanceMonitor.swift; sourceTree = "<group>"; };
 		2B11112828E95F6C000B26E1 /* FrameProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrameProvider.swift; sourceTree = "<group>"; };
@@ -83,8 +93,13 @@
 				2B11111B28E95F6C000B26E1 /* SimpleRTSPServer.swift */,
 				2B11111D28E95F6C000B26E1 /* RTPSender.swift */,
 				2B11111F28E95F6C000B26E1 /* SettingsManager.swift */,
+				DE90111F28E95F6C000B26E1 /* StreamProfile.swift */,
 				2B11112128E95F6C000B26E1 /* Utils.swift */,
 				2B11112328E95F6C000B26E1 /* StreamManager.swift */,
+				8C99112328E95F6C000B26E1 /* ThermalPolicy.swift */,
+				FC90012328E95F6C000B26E1 /* SyncClock.swift */,
+				FC90022328E95F6C000B26E1 /* SyncService.swift */,
+				FC90032328E95F6C000B26E1 /* SyncSettings.swift */,
 				2B11112628E95F6C000B26E1 /* PerformanceMonitor.swift */,
 				2B11112828E95F6C000B26E1 /* FrameProvider.swift */,
 				2B11112A28E95F6C000B26E1 /* Localization.swift */,
@@ -172,8 +187,13 @@
 				2B11111C28E95F6C000B26E1 /* SimpleRTSPServer.swift in Sources */,
 				2B11111E28E95F6C000B26E1 /* RTPSender.swift in Sources */,
 				2B11112028E95F6C000B26E1 /* SettingsManager.swift in Sources */,
+				DE90112028E95F6C000B26E1 /* StreamProfile.swift in Sources */,
 				2B11112228E95F6C000B26E1 /* Utils.swift in Sources */,
 				2B11112428E95F6C000B26E1 /* StreamManager.swift in Sources */,
+				8C99112428E95F6C000B26E1 /* ThermalPolicy.swift in Sources */,
+				FC90012428E95F6C000B26E1 /* SyncClock.swift in Sources */,
+				FC90022428E95F6C000B26E1 /* SyncService.swift in Sources */,
+				FC90032428E95F6C000B26E1 /* SyncSettings.swift in Sources */,
 				2B11112728E95F6C000B26E1 /* PerformanceMonitor.swift in Sources */,
 				2B11112928E95F6C000B26E1 /* FrameProvider.swift in Sources */,
 				2B11112B28E95F6C000B26E1 /* Localization.swift in Sources */,
