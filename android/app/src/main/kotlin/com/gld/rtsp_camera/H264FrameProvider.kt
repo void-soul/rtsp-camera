@@ -3,6 +3,8 @@ package com.gld.rtsp_camera
 import android.util.Log
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Holder for a frame buffer to allow zero-allocation passing.
@@ -10,6 +12,9 @@ import java.util.concurrent.TimeUnit
 class NativeFrame(buffer: ByteArray, var length: Int = 0, var presentationTimeUs: Long = 0) {
     var buffer: ByteArray = buffer
         private set
+
+    /** Decodable on its own (IDR). */
+    var isKeyFrame = false
 
     /**
      * Grows the buffer to hold [size] bytes (with headroom, so later frames rarely grow it
@@ -30,51 +35,56 @@ class NativeFrame(buffer: ByteArray, var length: Int = 0, var presentationTimeUs
 
 class H264FrameProvider {
     private val tag = "H264FrameProvider"
-    private val POOL_SIZE = 10
     private val framePool = LinkedBlockingQueue<NativeFrame>()
 
-    @Volatile
-    private var queueCapacity = 5
+    private val lock = ReentrantLock()
+    private val notEmpty = lock.newCondition()
+    private val filled = ArrayDeque<NativeFrame>()
+    private var filledBytes = 0L
+    @Volatile private var queueCapacity = 5
+    @Volatile private var burstCapacity = 0
+    private var consumerActive = true
+    private var waitingForKeyframe = false
+    /** False until the first frame of a session is queued: the wait for it is not a loss. */
+    private var started = false
 
+    /** Frames handed over since the last [resetStats]; lets a watchdog see a silent encoder. */
     @Volatile
-    private var filledQueue = LinkedBlockingQueue<NativeFrame>(queueCapacity)
-
-    @Synchronized
-    fun setQueueCapacity(capacity: Int) {
-        if (capacity == this.queueCapacity) return
-        this.queueCapacity = capacity
-        
-        val oldQueue = filledQueue
-        filledQueue = LinkedBlockingQueue<NativeFrame>(capacity)
-        
-        var frame = oldQueue.poll()
-        while (frame != null) {
-            recycleFrame(frame)
-            frame = oldQueue.poll()
-        }
-        Log.d(tag, "Queue capacity updated to: $capacity")
-        
-        // Ensure pool has enough frames to avoid exhaustion
-        val neededPoolSize = capacity + 10
-        val currentPoolSize = framePool.size + filledQueue.size
-        if (isPrepared && currentPoolSize < neededPoolSize) {
-            val toAllocate = neededPoolSize - currentPoolSize
-            Log.d(tag, "Expanding frame pool by $toAllocate frames to match new queue capacity")
-            for (i in 0 until toAllocate) {
-                framePool.offer(NativeFrame(ByteArray(2 * 1024 * 1024)))
-            }
-        }
-    }
+    var totalEncodedFrames = 0L
+        private set
 
     @Volatile
     var totalDroppedFrames = 0L
         private set
 
-    fun getFilledQueueSize(): Int = filledQueue.size
+    @Synchronized
+    fun setQueueCapacity(capacity: Int) {
+        if (capacity == queueCapacity) return
+        queueCapacity = capacity
+        discardPending()
+        Log.d(tag, "Queue capacity updated to: $capacity")
+
+        // Ensure pool has enough frames to avoid exhaustion
+        val missing = capacity + SPARE_FRAMES - framePool.size
+        if (isPrepared) for (i in 0 until missing) framePool.offer(NativeFrame(ByteArray(POOL_FRAME_BYTES)))
+    }
+
+    /**
+     * A synchronized TCP recording must survive short network stalls: allow up to [frames] queued
+     * frames (0 = off). Nothing is held back; frames only pile up while the sender is blocked.
+     */
+    fun setRecoveryWindow(frames: Int) {
+        burstCapacity = frames.coerceIn(0, 240)
+    }
+
+    fun getFilledQueueSize(): Int = lock.withLock { filled.size }
     fun getQueueCapacity(): Int = queueCapacity
 
     fun resetStats() {
-        totalDroppedFrames = 0L
+        lock.withLock {
+            totalDroppedFrames = 0L
+            totalEncodedFrames = 0L
+        }
     }
 
     private var sps: ByteArray? = null
@@ -82,24 +92,25 @@ class H264FrameProvider {
     private var vps: ByteArray? = null
     private var isPrepared = false
 
-    // Called when queue overflows to request a keyframe for recovery
+    // Called when frames were lost, to request a keyframe for recovery
+    @Volatile
     var keyframeRequester: (() -> Unit)? = null
 
     // Cooldown to prevent infinite I-frame request loop during startup
     private var lastKeyframeRequestTime = 0L
 
     /**
-     * Lazy allocation of the buffer pool. 
+     * Lazy allocation of the buffer pool.
      * This avoids allocating 20-40MB on app startup when not yet streaming.
      */
     @Synchronized
     fun prepare() {
         if (isPrepared) return
-        val size = queueCapacity + 10
+        val size = queueCapacity + SPARE_FRAMES
         Log.d(tag, "Allocating frame pool: $size frames")
         try {
             for (i in 0 until size) {
-                framePool.offer(NativeFrame(ByteArray(2 * 1024 * 1024))) 
+                framePool.offer(NativeFrame(ByteArray(POOL_FRAME_BYTES)))
             }
             isPrepared = true
         } catch (e: OutOfMemoryError) {
@@ -108,66 +119,129 @@ class H264FrameProvider {
     }
 
     /**
-     * Get an empty frame from the pool to fill.
+     * Get an empty frame from the pool to fill. During a recovery burst extra frames start empty
+     * and grow to the size they need, so the queue's byte limit also bounds their memory.
      */
     fun obtainEmptyFrame(): NativeFrame? {
         if (!isPrepared) prepare()
-        return framePool.poll()
+        return framePool.poll() ?: if (burstCapacity > 0) NativeFrame(ByteArray(0)) else null
     }
 
     /**
-     * Add a filled frame to the queue.
+     * Start or stop queueing for a client. Without one, encoded frames are recycled at once. Each
+     * session starts with an empty queue and its first keyframe.
+     */
+    fun setConsumerActive(active: Boolean) {
+        lock.withLock {
+            drainLocked()
+            consumerActive = active
+            waitingForKeyframe = keyframeRequester != null
+            started = false
+            totalDroppedFrames = 0L
+            lastKeyframeRequestTime = 0L
+        }
+    }
+
+    /**
+     * Add a filled frame to the queue. When it overflows, everything up to the next keyframe is
+     * dropped: frames that depend on a lost one would only show up as smeared video.
      */
     fun addFrame(frame: NativeFrame) {
-        if (!filledQueue.offer(frame)) {
-            // Queue full, drop oldest and recycle it
-            val oldest = filledQueue.poll()
-            if (oldest != null) {
-                totalDroppedFrames++
-                recycleFrame(oldest)
+        var request: (() -> Unit)? = null
+        lock.withLock {
+            totalEncodedFrames++
+            if (!consumerActive) {
+                recycleFrame(frame)
+                return
             }
-            filledQueue.offer(frame)
-            // Request keyframe so player can recover from the gap, but only once per second
-            val now = System.currentTimeMillis()
-            if (now - lastKeyframeRequestTime > 1000) {
-                lastKeyframeRequestTime = now
-                keyframeRequester?.invoke()
+            val limit = maxOf(queueCapacity, burstCapacity)
+            val full = filled.size >= limit || (filled.isNotEmpty() && filledBytes + frame.length > BYTE_LIMIT)
+            val requester = keyframeRequester
+            if (full && requester != null) {
+                totalDroppedFrames += drainLocked()
+                waitingForKeyframe = true
+            } else if (full) {
+                filled.removeFirstOrNull()?.let {
+                    filledBytes -= it.length
+                    totalDroppedFrames++
+                    recycleFrame(it)
+                }
+            }
+            if (waitingForKeyframe && !frame.isKeyFrame) {
+                if (started) totalDroppedFrames++
+                recycleFrame(frame)
+                // Ask again every second in case the encoder ignored the request
+                val now = System.currentTimeMillis()
+                if (now - lastKeyframeRequestTime > 1000) {
+                    lastKeyframeRequestTime = now
+                    request = requester
+                }
+            } else {
+                waitingForKeyframe = false
+                started = true
+                filled.addLast(frame)
+                filledBytes += frame.length
+                notEmpty.signal()
             }
         }
+        request?.invoke()
     }
 
     /**
      * Get a filled frame to send. Blocks if empty.
      */
     fun getFrameBlocking(timeoutMs: Long): NativeFrame? {
-        return filledQueue.poll(timeoutMs, TimeUnit.MILLISECONDS)
+        lock.withLock {
+            var left = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+            while (filled.isEmpty()) {
+                if (left <= 0) return null
+                left = notEmpty.awaitNanos(left)
+            }
+            val frame = filled.removeFirst()
+            filledBytes -= frame.length
+            return frame
+        }
     }
 
     /**
-     * Return a frame to the pool for reuse.
+     * Return a frame to the pool for reuse. Extra frames from a recovery burst are left to the GC.
      */
     fun recycleFrame(frame: NativeFrame) {
         frame.length = 0
-        framePool.offer(frame)
+        frame.isKeyFrame = false
+        if (framePool.size < queueCapacity + SPARE_FRAMES) framePool.offer(frame)
     }
 
-    /**
-     * Drop all queued frames (e.g. on new PLAY to avoid sending stale data).
-     */
-    fun clearFilledQueue() {
-        var frame = filledQueue.poll()
-        while (frame != null) {
-            recycleFrame(frame)
-            frame = filledQueue.poll()
+    /** Free queued frames (memory warning, encoder restart) and continue at the next keyframe. */
+    fun discardPending() {
+        val request = lock.withLock {
+            totalDroppedFrames += drainLocked()
+            waitingForKeyframe = keyframeRequester != null
+            keyframeRequester
         }
-        lastKeyframeRequestTime = 0L  // Reset cooldown on new session
-        Log.d(tag, "Filled queue cleared")
+        request?.invoke()
     }
 
-    @Synchronized
+    private fun drainLocked(): Int {
+        val count = filled.size
+        while (filled.isNotEmpty()) recycleFrame(filled.removeFirst())
+        filledBytes = 0
+        return count
+    }
+
     fun clear() {
-        clearFilledQueue()
+        lock.withLock {
+            drainLocked()
+            lastKeyframeRequestTime = 0L
+        }
         Log.d(tag, "Provider cleared")
+    }
+
+    companion object {
+        private const val SPARE_FRAMES = 10
+        private const val POOL_FRAME_BYTES = 2 * 1024 * 1024
+        /** Same bound as iOS. A single frame may exceed it. */
+        private const val BYTE_LIMIT = 8L * 1024 * 1024
     }
 
     fun setSPSPPS(data: ByteArray, length: Int) {

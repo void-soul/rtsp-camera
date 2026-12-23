@@ -42,9 +42,12 @@ Data pipeline: `Camera2 → Surface → MediaCodec (H264Encoder) → H264FramePr
 ### Key Design Patterns
 
 - **Frame pool**: Pre-allocated buffer pools (10 × 2MB video, 50 × 4KB audio) avoid GC pressure during streaming
-- **Low-latency queue**: H264FrameProvider uses capacity-5 queue (~167ms at 30fps); overflow triggers keyframe request
-- **Adaptive bitrate**: RTCP Receiver Reports drive ABR (step down on >5% loss, step back up after ~15 s clean); the user bitrate is the ceiling
-- **Thermal protection**: the phone's thermal status (Android 10+ `PowerManager`, iOS `ProcessInfo.thermalState`) lowers the ABR ceiling to 75/50/30% of the user bitrate while hot
+- **Low-latency queue**: H264FrameProvider uses a capacity-5 queue (~167ms at 30fps) and an 8 MiB limit; overflow drops everything up to the next keyframe and requests one. Sessions start at a keyframe. Synchronized TCP sessions may buffer up to 2 s (`setRecoveryWindow`)
+- **Adaptive bitrate** (`BitrateController`): RTCP Receiver Reports over UDP or TCP drive ABR (step down on >5% loss, +10% after 15 s clean); the user bitrate is the ceiling, and the thermal limit is kept separate from the network limit
+- **Thermal protection** (`ThermalPolicy`, same rules on iOS): severe heat plus missed frames lowers the ceiling to 75/50%; critical heat stops the stream
+- **Multi-camera sync** (`SyncClock`, `SyncService`, `SyncDialog`): NTP client to a LAN PC, HTTP control on port 9124, capture time in an RTP header extension; protocol in `ios/SYNC.md`, keep both platforms compatible
+- **One clock**: video and audio PTS, capture times and sync all use `System.nanoTime()`; do not use `elapsedRealtime` for media timestamps
+- **Health check**: `StreamManager.tick()` runs each second while streaming (heat, encoder watchdog, warnings)
 - **Encoder tuning** (`EncoderTuning`): codec level computed from resolution/fps/bitrate, CBR with VBR fallback, realtime priority, no B-frames, SPS/PPS on every keyframe; configure() retries without these keys for encoders that reject them
 - **Growable frame buffers**: `NativeFrame.ensureCapacity` grows a pool buffer (up to 16 MB) instead of dropping large 4K keyframes
 - **Dynamic parameters**: Bitrate, FPS, GOP adjustable during active stream without restart
@@ -69,7 +72,10 @@ Data pipeline: `Camera2 → Surface → MediaCodec (H264Encoder) → H264FramePr
   - `SettingsManagerTest.kt` - Migration logic
   - `H264FrameProviderTest.kt` - Pool/SPS handling
   - `AudioFrameProviderTest.kt` - Audio pool
-- **iOS**: No unit tests configured yet
+  - `SyncClockTest.kt` - NTP, clock fit, RTCP reports
+  - `StreamPolicyTest.kt` - Auto profile, ABR, heat
+  - `SimpleRTSPServerTest.kt` - Real server over loopback
+- **iOS**: `ios/Tests/run.sh` on macOS (CI job `test-ios`)
 
 ## CI/CD
 

@@ -16,7 +16,8 @@ class AudioRTPSender(
     private val tcpOutputStream: OutputStream? = null,
     private val tcpChannel: Int = 2,
     private val rtcpSocket: DatagramSocket? = null,
-    private val streamStartPtsUs: java.util.concurrent.atomic.AtomicLong? = null
+    private val streamStartPtsUs: java.util.concurrent.atomic.AtomicLong? = null,
+    cname: String = "rtsp-camera"
 ) {
     private val tag = "AudioRTPSender"
     private val running = AtomicBoolean(false)
@@ -28,8 +29,9 @@ class AudioRTPSender(
     private var timestamp = (System.currentTimeMillis() and 0xFFFFFFFFL)
     private var ssrc = java.util.Random().nextInt().toLong() and 0xFFFFFFFFL
 
-    // RTCP sender for stream quality monitoring
+    // UDP only: sends our reports and drains the client's
     private var rtcpSender: RTCPSender? = null
+    private val reports = SenderReports(ssrc, 44100, cname)
 
     private val rtpBuffer = ByteArray(2000)
     private var rtpPacket: DatagramPacket? = null
@@ -57,7 +59,7 @@ class AudioRTPSender(
                 socket?.trafficClass = 0x10
             } catch (e: Exception) { Log.w(tag, "Socket tuning failed: ${e.message}") }
             Log.d(tag, "Audio RTP sender started to ${clientAddress.hostAddress}:$clientPort (local port: ${socket?.localPort})")
-            rtcpSender = RTCPSender(clientAddress, clientPort + 1, ssrc, 44100, rtcpSocket)
+            rtcpSender = RTCPSender(clientAddress, clientPort + 1, rtcpSocket)
             rtcpSender?.start()
             if (stopped.get()) { stop(); return }
         } else {
@@ -132,7 +134,7 @@ class AudioRTPSender(
         val totalLen = rtpHeaderSize + auHeaderSize + frame.length
         try {
             if (isTcp) {
-                sendInterleaved(rtpBuffer, totalLen)
+                sendInterleaved(rtpBuffer, totalLen, tcpChannel)
             } else {
                 if (rtpPacket == null) {
                     rtpPacket = DatagramPacket(rtpBuffer, totalLen, clientAddress, clientPort)
@@ -141,15 +143,18 @@ class AudioRTPSender(
                 }
                 socket?.send(rtpPacket)
             }
-            rtcpSender?.reportPacket(totalLen)
+            reports.record(1, totalLen - rtpHeaderSize, timestamp, SyncClock.captureTime(frame.presentationTimeUs),
+                SyncClock.now(), SyncClock::stamp)?.let { report ->
+                if (isTcp) sendInterleaved(report, report.size, tcpChannel + 1) else rtcpSender?.send(report)
+            }
         } catch (e: Exception) {
+            if (isTcp) throw e // connection gone, framing broken
             Log.w(tag, "Send error: ${e.message}")
         }
 
         if (frame.presentationTimeUs <= 0) {
             timestamp = (timestamp + 1024) and 0xFFFFFFFFL
         }
-        rtcpSender?.updateRTPTimestamp(timestamp)
     }
 
     private fun writeRTPHeader(packet: ByteArray, marker: Boolean) {
@@ -172,14 +177,14 @@ class AudioRTPSender(
         packet[11] = (ssrc and 0xFF).toByte()
     }
 
-    private fun sendInterleaved(data: ByteArray, length: Int) {
+    private fun sendInterleaved(data: ByteArray, length: Int, channel: Int) {
         val headerLen = 4
         val totalLen = headerLen + length
         if (tcpBatchLen + totalLen > tcpBatchBuffer.size) {
             flushTcpBatch()
         }
         tcpBatchBuffer[tcpBatchLen] = 0x24.toByte()
-        tcpBatchBuffer[tcpBatchLen + 1] = tcpChannel.toByte()
+        tcpBatchBuffer[tcpBatchLen + 1] = channel.toByte()
         tcpBatchBuffer[tcpBatchLen + 2] = (length shr 8).toByte()
         tcpBatchBuffer[tcpBatchLen + 3] = (length and 0xFF).toByte()
         System.arraycopy(data, 0, tcpBatchBuffer, tcpBatchLen + headerLen, length)

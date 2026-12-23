@@ -60,6 +60,31 @@ object EncoderTuning {
         return HEVC_LEVELS.last().first
     }
 
+    /** True if the phone can encode H.265 in hardware. */
+    fun hasHevcEncoder(): Boolean = try {
+        android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+            info.isEncoder && info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) } &&
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) info.isHardwareAccelerated
+                else !info.name.startsWith("OMX.google") && !info.name.startsWith("c2.android")
+        }
+    } catch (e: Exception) { false }
+
+    /** Seconds between keyframes for a GOP given in frames. */
+    fun keyframeSeconds(gop: Int, fps: Int): Float = gop.coerceAtLeast(1).toFloat() / fps.coerceAtLeast(1)
+
+    /**
+     * Android 7.1+ takes the interval as a fraction of a second, so a GOP shorter than one second
+     * is honoured. [precise] = false falls back to whole seconds for encoders that reject it.
+     */
+    fun applyKeyframeInterval(format: MediaFormat, gop: Int, fps: Int, precise: Boolean) {
+        val seconds = keyframeSeconds(gop, fps)
+        if (precise && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
+            format.setFloat(MediaFormat.KEY_I_FRAME_INTERVAL, seconds)
+        } else {
+            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, seconds.toInt().coerceAtLeast(1))
+        }
+    }
+
     /** True if the codec advertises [profile] at [level] or above. */
     fun supportsProfileLevel(caps: MediaCodecInfo.CodecCapabilities?, profile: Int, level: Int): Boolean =
         caps?.profileLevels?.any { it.profile == profile && it.level >= level } ?: false

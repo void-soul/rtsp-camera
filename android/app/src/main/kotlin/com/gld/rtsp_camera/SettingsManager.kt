@@ -91,6 +91,26 @@ class SettingsManager(context: Context) {
         get() = prefs.getBoolean("perf_monitor_enabled", false)
         set(value) = prefs.edit().putBoolean("perf_monitor_enabled", value).apply()
 
+    /** Lower the bitrate on packet loss. Off: always aim for the set bitrate. */
+    var adaptiveBitrate: Boolean
+        get() = prefs.getBoolean("adaptive_bitrate", true)
+        set(value) = prefs.edit().putBoolean("adaptive_bitrate", value).apply()
+
+    /** Pick codec, bitrate, GOP and queue from [StreamProfile] whenever size or frame rate change. */
+    var autoProfile: Boolean
+        get() = prefs.getBoolean("auto_profile", false)
+        set(value) = prefs.edit().putBoolean("auto_profile", value).apply()
+
+    /** Master switch for optical and electronic stabilization. */
+    var stabilization: Boolean
+        get() = prefs.getBoolean("stabilization", true)
+        set(value) = prefs.edit().putBoolean("stabilization", value).apply()
+
+    /** Local IPv4 address the RTSP server listens on; empty = all interfaces. */
+    var bindAddress: String
+        get() = prefs.getString("bind_address", "") ?: ""
+        set(value) = prefs.edit().putString("bind_address", value).apply()
+
     val useOIS: Boolean get() = prefs.getBoolean("use_ois", true)
     val useEIS: Boolean get() = prefs.getBoolean("use_eis", true)
     val useDistortionCorrection: Boolean get() = prefs.getBoolean("use_distortion", true)

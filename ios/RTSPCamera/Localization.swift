@@ -103,6 +103,7 @@ enum L {
         "h_resolution":     ["en": "Resolution",     "zh": "分辨率"],
         "h_bitrate":        ["en": "Bitrate",        "zh": "码率"],
         "h_fps":            ["en": "Frame Rate",     "zh": "帧率"],
+        "transport_auto": ["en": "Auto UDP/TCP", "zh": "自动 UDP/TCP"],
         "recommend": ["en": "Auto", "zh": "推荐"],
         "d_recommend": ["en": "Choose HEVC, adaptive bitrate and GOP based on resolution, FPS and HDR. Turns stabilization off. Editing a managed setting switches to manual. Stop H.264 streaming before enabling.", "zh": "按分辨率、帧率和 HDR 自动设置码率和 GOP，使用 HEVC、开启 ABR、关闭防抖。手动修改这些参数即退出推荐。H.264 推流时需先停止推流。"],
         "h_gop":            ["en": "Keyframe Interval", "zh": "关键帧间隔"],

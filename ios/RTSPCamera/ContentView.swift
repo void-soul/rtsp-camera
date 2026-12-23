@@ -46,6 +46,31 @@ enum Theme {
         startPoint: .top, endPoint: .bottom)
 }
 
+/// The player picks the transport: grey "Auto" until it has, then blue UDP or orange TCP.
+struct TransportBadge: View {
+    let mode: String?
+    let size: CGFloat
+
+    private var color: Color {
+        switch mode {
+        case "UDP": return Color(red: 0.04, green: 0.52, blue: 1)
+        case "TCP": return Color(red: 0.85, green: 0.4, blue: 0.04)
+        default: return Color(red: 0.28, green: 0.28, blue: 0.29)
+        }
+    }
+
+    var body: some View {
+        Text(mode ?? L.tr("transport_auto"))
+            .font(.system(size: size, weight: .bold))
+            .foregroundColor(.white)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(RoundedRectangle(cornerRadius: 6).fill(color))
+    }
+}
+
 // MARK: - Parameter Popup Menu (inline, like Android PopupMenu)
 struct ParamMenu: View {
     let title: String
@@ -292,7 +317,9 @@ struct ContentView: View {
             localExposure = cameraManager.exposureBias
         }
         .sheet(isPresented: $showSync) { SyncSettings() }
-        .overlay(alignment: .topLeading) { SyncBadge().allowsHitTesting(false).padding(.top, 52) }
+        .overlay(alignment: .topLeading) { SyncBadge().allowsHitTesting(false)
+                // Below the performance panel when that is showing.
+                .padding(.top, perfEnabled && streamManager.isServerRunning && isUiVisible ? 230 : 52) }
         .overlay {
             if showNetworkDialog {
                 networkDialogOverlay
@@ -460,9 +487,7 @@ struct ContentView: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(Theme.liveGreen)
                 }
-                Text(streamManager.transportMode)
-                    .font(.system(size: 13))
-                    .foregroundColor(.white.opacity(0.4))
+                TransportBadge(mode: streamManager.transportMode, size: 14)
             } else {
                 // Show placeholder URL when server is not running
                 let settings = SettingsManager.shared
@@ -565,9 +590,7 @@ struct ContentView: View {
                         .foregroundColor(.white)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text(streamManager.transportMode)
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.55))
+                    TransportBadge(mode: streamManager.transportMode, size: 11)
                     if let client = streamManager.clientIp {
                         Text("● \(client)")
                             .font(.system(size: 9, weight: .semibold))

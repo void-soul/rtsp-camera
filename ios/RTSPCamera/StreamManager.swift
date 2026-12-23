@@ -38,7 +38,8 @@ class StreamManager: NSObject, ObservableObject {
     @Published var isServerRunning = false
     @Published var isClientConnected = false
     @Published var clientIp: String?
-    @Published var transportMode = "UDP"
+    /// "UDP" or "TCP" as chosen by the connected player; nil until one plays.
+    @Published var transportMode: String?
     @Published private(set) var memoryPressure = false
     private var lastMemoryWarning: TimeInterval = -.infinity
     @Published var networkError = ""
@@ -232,6 +233,7 @@ class StreamManager: NSObject, ObservableObject {
                 guard let server, self?.rtspServer === server else { return }
                 let wasConnected = self?.isClientConnected ?? false
                 self?.clientIp = ip
+                if ip == nil { self?.transportMode = nil }
                 self?.isClientConnected = (ip != nil)
 
                 // Keep the red warning border visible the entire time a previously
@@ -311,6 +313,7 @@ class StreamManager: NSObject, ObservableObject {
         // never gets cleared and the RES dropdown stays disabled forever.
         isClientConnected = false
         clientIp = nil
+        transportMode = nil
         rtspServer?.stop()
         rtspServer = nil
         isStopping = true
@@ -431,9 +434,8 @@ class StreamManager: NSObject, ObservableObject {
         // The SDP priming frame may be seconds old. Start rate control with a
         // fresh timeline so idle time cannot turn into a burst on PLAY.
         videoEncoder.stop()
-        let recover = isTcp && sharedStreamState.includeCaptureTime && !memoryPressure
-        videoFrameProvider.setRecoveryWindow(frames: recover ? settings.fps * 2 : 0)
-        audioFrameProvider.setRecoveryWindow(frames: recover ? 87 : 0)
+        wantsRecoveryWindow = isTcp && sharedStreamState.includeCaptureTime
+        updateRecoveryWindow()
         videoFrameProvider.setConsumer { [weak sender = videoSender] frame in
             sender?.sendVideoFrame(data: frame.data, timestampUs: frame.timestampUs, isKeyFrame: frame.isKeyFrame)
         }
@@ -444,6 +446,14 @@ class StreamManager: NSObject, ObservableObject {
                 audioSender?.sendAudioFrame(data: frame.data, timestampUs: frame.timestampUs)
             }
         }
+    }
+
+    /// A synchronized TCP session buffers short stalls, except while memory is tight.
+    private var wantsRecoveryWindow = false
+    private func updateRecoveryWindow() {
+        let recover = wantsRecoveryWindow && !memoryPressure
+        videoFrameProvider.setRecoveryWindow(frames: recover ? SettingsManager.shared.fps * 2 : 0)
+        audioFrameProvider.setRecoveryWindow(frames: recover ? 87 : 0)
     }
 
     // MARK: - Thermal protection
@@ -593,7 +603,10 @@ class StreamManager: NSObject, ObservableObject {
         sendDelayMs = stats?.latencyMs ?? 0
         totalDroppedFrames = Int64(videoFrameProvider.totalDroppedFrames)
         let now = CACurrentMediaTime()
-        if memoryPressure && now - lastMemoryWarning > 15 { memoryPressure = false }
+        if memoryPressure && now - lastMemoryWarning > 15 {
+            memoryPressure = false
+            updateRecoveryWindow()
+        }
         if let bytes = stats?.bytes {
             if previousSample > 0 && now > previousSample {
                 actualMbps = Double(bytes - previousBytes) * 8 / (now - previousSample) / 1_000_000

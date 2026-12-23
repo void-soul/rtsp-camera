@@ -161,6 +161,11 @@ class CameraManager(
         }
     }
 
+    /** Detach the camera so the encoder surface can be replaced. */
+    fun unbind() {
+        try { cameraProvider?.unbindAll() } catch (e: Exception) { Log.w("CameraManager", "unbind failed", e) }
+    }
+
     fun toggleCamera() {
         cameraSelector = if (cameraSelector == CameraSelector.DEFAULT_BACK_CAMERA) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
         bindCameraUseCases()
@@ -193,14 +198,14 @@ class CameraManager(
             b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, currentWbMode)
             b.setCaptureRequestOption(CaptureRequest.CONTROL_EFFECT_MODE, currentEffectMode)
 
-            val oisMode = if (settingsManager.useOIS) {
+            val oisMode = if (settingsManager.stabilization && settingsManager.useOIS) {
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
             } else {
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
             }
             b.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, oisMode)
 
-            val eisMode = if (settingsManager.useEIS) {
+            val eisMode = if (settingsManager.stabilization && settingsManager.useEIS) {
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
             } else {
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF

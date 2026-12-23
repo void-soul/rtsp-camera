@@ -43,6 +43,8 @@ class AudioEncoder(private val frameProvider: AudioFrameProvider) {
 
         thread = Thread {
             val bufferInfo = MediaCodec.BufferInfo()
+            var framesRead = 0L
+            var lastPtsUs = 0L
             while (running.get()) {
                 try {
                     val enc = encoder ?: break
@@ -55,11 +57,12 @@ class AudioEncoder(private val frameProvider: AudioFrameProvider) {
                             val read = if (ar != null && ar.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                                 ar.read(inputBuffer, inputBuffer.remaining())
                             } else -1
-                            if (read > 0) {
-                                enc.queueInputBuffer(inputIndex, 0, read, android.os.SystemClock.elapsedRealtimeNanos() / 1000, 0)
-                            } else {
-                                enc.queueInputBuffer(inputIndex, 0, 0, android.os.SystemClock.elapsedRealtimeNanos() / 1000, 0)
-                            }
+                            val count = read.coerceAtLeast(0)
+                            val samples = count / 2 // 16-bit mono
+                            val ptsUs = maxOf(lastPtsUs + 1, captureTimeUs(ar, framesRead, samples, sampleRate))
+                            lastPtsUs = ptsUs
+                            framesRead += samples
+                            enc.queueInputBuffer(inputIndex, 0, count, ptsUs, 0)
                         }
                     }
 
@@ -90,6 +93,21 @@ class AudioEncoder(private val frameProvider: AudioFrameProvider) {
         }
         thread?.start()
         Log.d(tag, "Audio encoder started")
+    }
+
+    /**
+     * When the first of [samples] just-read samples was recorded, on the same clock as the video
+     * frames (System.nanoTime). elapsedRealtime also counts time asleep, which put audio and video
+     * hours apart on a phone that had slept.
+     */
+    private fun captureTimeUs(record: AudioRecord?, firstFrame: Long, samples: Int, rate: Int): Long {
+        val fallback = System.nanoTime() / 1000 - samples * 1_000_000L / rate
+        if (record == null || samples == 0) return fallback
+        val at = android.media.AudioTimestamp()
+        if (record.getTimestamp(at, android.media.AudioTimestamp.TIMEBASE_MONOTONIC) != AudioRecord.SUCCESS) return fallback
+        val measured = at.nanoTime / 1000 + (firstFrame - at.framePosition) * 1_000_000L / rate
+        // Some devices report nonsense here; the recorder never holds more than a moment of audio
+        return if (kotlin.math.abs(measured - fallback) < 500_000) measured else fallback
     }
 
     fun stop() {

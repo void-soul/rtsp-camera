@@ -43,8 +43,7 @@ class H265Encoder(
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
         format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate * 1000000)
         format.setInteger(MediaFormat.KEY_FRAME_RATE, framerate)
-        val iInterval = if (gop > 0) (gop.toFloat() / framerate).coerceAtLeast(1f).toInt() else 1
-        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iInterval)
+        EncoderTuning.applyKeyframeInterval(format, gop, framerate, precise = tuned)
         if (!tuned) return format
 
         EncoderTuning.applyLowLatency(format, caps, framerate)
@@ -56,7 +55,7 @@ class H265Encoder(
             format.setInteger(MediaFormat.KEY_PROFILE, main)
             format.setInteger(MediaFormat.KEY_LEVEL, level)
         }
-        Log.d(tag, "Encoder config: ${width}x${height}, ${bitrate}Mbps, ${framerate}fps, GOP=$gop, I-interval=$iInterval, level=$level")
+        Log.d(tag, "Encoder config: ${width}x${height}, ${bitrate}Mbps, ${framerate}fps, GOP=$gop, level=$level")
         return format
     }
 
@@ -178,6 +177,7 @@ class H265Encoder(
                             outputBuffer.get(frame.buffer, 0, bufferInfo.size)
                             frame.length = bufferInfo.size
                             frame.presentationTimeUs = bufferInfo.presentationTimeUs
+                            frame.isKeyFrame = bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
 
                             val isCodecConfig = bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
                             val frameSize = frame.length  // Save before recycleFrame resets it
@@ -220,16 +220,16 @@ class H265Encoder(
         Log.d(tag, "Drain thread exiting (sent $frameCount frames)")
     }
 
-    fun updateBitrate(newBitrateMbps: Int) {
+    fun updateBitrate(bitsPerSecond: Int) {
         if (!running.get()) return
         val enc: MediaCodec?
         synchronized(encoderLock) { enc = encoder }
         if (enc == null) return
         try {
             val params = android.os.Bundle()
-            params.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, newBitrateMbps * 1000000)
+            params.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitsPerSecond)
             enc.setParameters(params)
-            Log.d(tag, "Dynamically updated bitrate to ${newBitrateMbps} Mbps")
+            Log.d(tag, "Dynamically updated bitrate to ${bitsPerSecond / 1000} kbps")
         } catch (e: Exception) {
             Log.e(tag, "Failed to update bitrate dynamically", e)
         }

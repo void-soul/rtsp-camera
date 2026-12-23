@@ -14,20 +14,26 @@ class AudioFrameProvider {
         }
     }
 
-    fun obtainEmptyFrame(): NativeFrame? = framePool.poll()
+    /**
+     * Longest queue, in AAC packets of 23 ms. Kept short during a session so a viewer that fell
+     * behind does not hear old audio; synchronized TCP sessions allow about two seconds.
+     */
+    @Volatile
+    var limit = 100
+
+    fun obtainEmptyFrame(): NativeFrame? =
+        framePool.poll() ?: if (limit in 51..99) NativeFrame(ByteArray(4096)) else null
     
     fun addFrame(frame: NativeFrame) {
-        if (!filledQueue.offer(frame)) {
-            filledQueue.poll()?.let { recycleFrame(it) }
-            filledQueue.offer(frame)
-        }
+        while (filledQueue.size >= limit) filledQueue.poll()?.let { recycleFrame(it) }
+        if (!filledQueue.offer(frame)) recycleFrame(frame)
     }
 
     fun getFrameBlocking(timeoutMs: Long): NativeFrame? = filledQueue.poll(timeoutMs, TimeUnit.MILLISECONDS)
 
     fun recycleFrame(frame: NativeFrame) {
         frame.length = 0
-        framePool.offer(frame)
+        if (framePool.size < 50) framePool.offer(frame)
     }
 
     fun clear() {

@@ -1,0 +1,125 @@
+package com.gld.rtsp_camera
+
+import android.os.PowerManager
+import kotlin.math.max
+import kotlin.math.min
+
+/** Recommended settings for sustained streaming, in Mbps. The same table as iOS. */
+class StreamProfile(width: Int, height: Int, fps: Int, hevc: Boolean = true) {
+    val bitrate: Int
+    val gop: Int = min(fps, 30)
+    val codec: String = if (hevc) "h265" else "h264"
+    /** Send queue in frames: five slots up to 30 fps, and about the same time at higher rates. */
+    val queue: Int = (fps / 6).coerceIn(5, 10)
+
+    init {
+        val pixels = width * height
+        val rates = when {
+            pixels <= 640 * 480 -> intArrayOf(1, 2, 4)
+            pixels <= 1280 * 720 -> intArrayOf(3, 5, 10)
+            pixels <= 1280 * 960 -> intArrayOf(4, 7, 14)
+            pixels <= 1920 * 1080 -> intArrayOf(6, 10, 20)
+            pixels <= 2560 * 1440 -> intArrayOf(10, 15, 30)
+            pixels <= 2560 * 1920 -> intArrayOf(12, 20, 40)
+            else -> intArrayOf(15, 25, 50)
+        }
+        val base = if (fps <= 30) rates[0] else if (fps <= 60) rates[1] else rates[2]
+        // Phones without an HEVC encoder need about half as much again for the same quality
+        bitrate = if (hevc) base else (base * 3 + 1) / 2
+    }
+}
+
+enum class Heat { NORMAL, SERIOUS, CRITICAL }
+
+/**
+ * Bitrate share allowed at the current temperature. Heat alone changes nothing; heat plus missed
+ * frames lowers the ceiling in steps, and it is restored step by step. 0 means stop.
+ */
+class ThermalPolicy {
+    var factor = 1.0
+        private set
+    private var stressedSince: Double? = null
+    private var stableSince: Double? = null
+
+    fun update(heat: Heat, stressed: Boolean, now: Double) {
+        if (heat == Heat.CRITICAL) {
+            factor = 0.0
+            return
+        }
+        if (heat == Heat.SERIOUS && stressed) {
+            stableSince = null
+            val start = stressedSince ?: now
+            stressedSince = start
+            if (now - start >= 45) factor = 0.5
+            else if (now - start >= 10) factor = min(factor, 0.75)
+        } else {
+            stressedSince = null
+            val start = stableSince ?: now
+            stableSince = start
+            if (heat == Heat.NORMAL) factor = 1.0
+            else if (now - start >= 30) {
+                factor = min(1.0, factor + 0.25)
+                stableSince = now
+            }
+        }
+    }
+
+    companion object {
+        /** Android closes cameras at EMERGENCY, so that is where streaming has to end. */
+        fun heatFor(status: Int): Heat = when {
+            status >= PowerManager.THERMAL_STATUS_EMERGENCY -> Heat.CRITICAL
+            status >= PowerManager.THERMAL_STATUS_SEVERE -> Heat.SERIOUS
+            else -> Heat.NORMAL
+        }
+    }
+}
+
+/**
+ * Encoder target in bit/s: the user's bitrate, lowered by packet loss (ABR) and separately by
+ * heat, so cooling down never undoes a network limit and the other way round.
+ */
+class BitrateController {
+    private var user = 0
+    private var network = 0
+    private var thermal = 1.0
+    private var cleanMs = 0L
+    private var lastReportMs = 0L
+    private var adaptive = true
+
+    @get:Synchronized
+    val target: Int
+        get() = min(network, max(user / 5, (user * thermal).toInt()))
+
+    /** New user bitrate or a new session: start again from the full rate. */
+    @Synchronized
+    fun reset(userBps: Int, adaptive: Boolean, nowMs: Long) {
+        user = userBps
+        network = userBps
+        this.adaptive = adaptive
+        cleanMs = 0
+        lastReportMs = nowMs
+    }
+
+    @Synchronized
+    fun setThermal(factor: Double) { thermal = factor }
+
+    /** RTCP receiver report. [fractionLost] is in 1/256. */
+    @Synchronized
+    fun onReport(fractionLost: Int, nowMs: Long) {
+        val elapsed = nowMs - lastReportMs
+        lastReportMs = nowMs
+        if (!adaptive) return
+        if (fractionLost > 12) { // more than ~5%
+            network = max(user / 5, (target.toLong() * 3 / 4).toInt())
+            cleanMs = 0
+        } else if (fractionLost <= 2) {
+            cleanMs += min(elapsed, 5_000L)
+            if (cleanMs >= 15_000 && network < user) {
+                network = min(user.toLong(), network.toLong() * 11 / 10).toInt()
+                cleanMs = 0
+            }
+        } else {
+            cleanMs = 0
+        }
+    }
+}

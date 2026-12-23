@@ -31,12 +31,14 @@ A cross-platform native RTSP camera streaming app that turns your phone into a h
 | Color filters | MONO, NEGATIVE, SOLARIZE, SEPIA, POSTERIZE | N/A |
 | Edge enhancement | Hardware sharpness control | N/A |
 | Distortion correction | Camera2 hardware mode | N/A |
-| Stabilization | OIS + EIS (independent toggles) | Standard stabilization or off |
+| Stabilization | OIS + EIS, one switch | Standard stabilization or off |
 
 ### Streaming Configuration
 
 - **GOP control** — Adjustable keyframe interval (1–120 frames)
-- **Dynamic bitrate** — 5–60 Mbps, adjustable mid-stream without restart
+- **Dynamic bitrate** — 1–60 Mbps, adjustable mid-stream without restart
+- **Auto profile** — Optional. Picks codec, bitrate, GOP and queue for the chosen size and frame rate
+- **Multi-camera sync** — Phones follow the NTP clock of a PC and stamp frames with their capture time
 - **Codec selection** — H.264 or H.265, configurable before starting
 - **Audio** — AAC-LC 44.1 kHz (optional, disable before starting)
 - **Network** — Configurable RTSP port and path
@@ -77,7 +79,7 @@ Settings UI                        Low-latency Queue
 
 ## Getting Started
 
-For multi-iPhone streaming, see [LAN clock sync, HTTP control and RTP timestamps](ios/SYNC.md).
+For streaming from several phones (Android, iPhone or both), see [LAN clock sync, HTTP control and RTP timestamps](ios/SYNC.md). On Android open Network → Camera sync.
 
 ### Android
 
@@ -107,6 +109,18 @@ xcodebuild -project ios/RTSPCamera.xcodeproj \
 1. Connect your phone and player (VLC, PotPlayer, ffplay) to the same local network
 2. Tap the start button — the RTSP URL appears in the top bar
 3. Open the displayed URL in your player. The iOS default is `rtsp://<phone-ip>:9527/live`.
+
+### Android controls and diagnostics
+
+| Control | Behavior |
+|---|---|
+| Bitrate chip | Choose a value, **Auto (recommended)** or **Adaptive bitrate**. Auto uses the same table as iOS with H.265, or H.264 at 1.5 times the bitrate when the phone has no hardware H.265 encoder, and turns stabilization off. Changing a managed setting turns Auto off and keeps the current values. |
+| Adaptive bitrate | More than 5% loss reduces the target by 25%, down to 20% of the setting. 15 seconds of clean reports raise it by 10%. Reports are read over UDP and TCP. |
+| Network | RTSP port, path, listen address (all interfaces or one local IPv4) and camera sync. |
+| Thermal protection (Android 10+) | At severe heat with the frame rate below 90%, the target drops to 75% after 10 seconds and 50% after 45 seconds. Every 30 stable seconds restores 25 points. Streaming stops at the emergency level, where Android closes the camera. |
+| HUD | RTP is the video RTP rate. TX is capture to local socket write. Loss is shown once a receiver report arrives. |
+| Warnings | Heat, low frame rate, low memory, battery saver, and battery at or below 20% while not charging. |
+| Recovery | After an encoder is silent for 4 seconds it is restarted once per outage without disconnecting the player. |
 
 ### iOS controls and diagnostics
 
@@ -157,6 +171,9 @@ Test files:
 - `SettingsManagerTest.kt` — SharedPreferences migration logic
 - `H264FrameProviderTest.kt` — Frame pool allocation and SPS/PPS handling
 - `AudioFrameProviderTest.kt` — Audio buffer pool
+- `SyncClockTest.kt` — NTP parsing, clock fit, capture time extension, Sender Reports, HTTP control parsing
+- `StreamPolicyTest.kt` — Auto profile, adaptive bitrate, thermal policy
+- `SimpleRTSPServerTest.kt` — RTSP requests and interleaved RTCP over a loopback socket
 
 ### iOS
 
@@ -167,6 +184,7 @@ On macOS, run `ios/Tests/run.sh` from the repository root. It exercises slow rea
 GitHub Actions (`.github/workflows/build.yml`):
 - Triggers on push to `main`/`master`, pull requests, and manual dispatch
 - **Android**: Runs unit tests, then builds a signed release APK on `ubuntu-latest` (debug APK for pull requests or when signing secrets are missing)
+- **iOS tests**: Runs `ios/Tests/run.sh`. Reported separately, it does not block a release
 - **iOS**: Builds an unsigned IPA on `macos-15` with its default Xcode
 - Every run uploads the APK/IPA as workflow artifacts
 - **Release**: Pushing a version tag creates a GitHub release, and the apps get that version: `git tag v1.2.0 && git push origin v1.2.0`
@@ -183,7 +201,7 @@ GitHub Actions (`.github/workflows/build.yml`):
 | Backpressure | Implicit (synchronous write) | Explicit (semaphore-based frame throttling) |
 | Background streaming | Foreground service + WakeLock | Audio background mode |
 | Color filters | Hardware `CONTROL_EFFECT_MODE` | N/A |
-| Stabilization | OIS + EIS independent toggles | Combined `.standard` mode or off |
+| Stabilization | OIS + EIS with one switch | Combined `.standard` mode or off |
 | UI framework | XML layouts + programmatic | SwiftUI |
 
 ## License

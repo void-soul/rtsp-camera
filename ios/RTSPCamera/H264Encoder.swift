@@ -295,14 +295,9 @@ private let compressionCallback: VTCompressionOutputCallback = { (
     // Extract format description to get SPS/PPS/VPS
     let formatDescription = CMSampleBufferGetFormatDescription(sampleBuffer)
 
-    // Extract SPS/PPS/VPS when keyframe comes or if they are missing
-    let needsParams: Bool
-    if encoder.currentCodec.lowercased() == "h265" {
-        needsParams = encoder.sps == nil || encoder.pps == nil || encoder.vps == nil
-    } else {
-        needsParams = encoder.sps == nil || encoder.pps == nil
-    }
-    if isKeyFrame && needsParams, let formatDescription = formatDescription {
+    // Refresh on every keyframe: with an automatic level, a live FPS or bitrate change can
+    // produce new parameter sets, and a stale SPS in front of the IDR breaks the decoder.
+    if isKeyFrame, let formatDescription = formatDescription {
         if encoder.currentCodec.lowercased() == "h265" {
             var vpsSize = 0, spsSize = 0, ppsSize = 0
             var vpsCount = 0, spsCount = 0, ppsCount = 0
@@ -373,11 +368,22 @@ private let compressionCallback: VTCompressionOutputCallback = { (
     }
 
     // Read the NALUs from block buffer and convert AVCC to Annex-B (prepending 0x00000001)
-    guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else {
+    guard let encodedBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else {
         print("[RTSPCamera] Encoder: blockBuffer is nil, dropping frame")
         return
     }
-    
+    // The pointer below is only valid for the whole frame when the buffer is contiguous.
+    var blockBuffer = encodedBuffer
+    if !CMBlockBufferIsRangeContiguous(encodedBuffer, atOffset: 0, length: 0) {
+        var flat: CMBlockBuffer?
+        guard CMBlockBufferCreateContiguous(
+            allocator: kCFAllocatorDefault, sourceBuffer: encodedBuffer,
+            blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
+            offsetToData: 0, dataLength: 0, flags: 0, blockBufferOut: &flat
+        ) == kCMBlockBufferNoErr, let flat else { return }
+        blockBuffer = flat
+    }
+
     var totalLength = 0
     var dataPointer: UnsafeMutablePointer<CChar>?
     let statusBlock = CMBlockBufferGetDataPointer(blockBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLength, dataPointerOut: &dataPointer)

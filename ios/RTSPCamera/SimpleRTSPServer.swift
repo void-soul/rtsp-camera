@@ -334,6 +334,12 @@ private class RTSPSession {
             ), false)
             
         case "SETUP":
+            // Only the control suffix names the track: the stream path itself may contain "track1".
+            // Anything else (a player using the aggregate URL) is the video track.
+            let isAudio = url.hasSuffix("/track1") || url.hasSuffix("/track1/")
+            if isAudio && server?.audioEnabled != true {
+                return (buildResponse("404 Not Found", ""), false)
+            }
             var transportHeader = ""
             for line in lines {
                 if line.lowercased().hasPrefix("transport:") {
@@ -364,9 +370,9 @@ private class RTSPSession {
                     let channels = channelsSubstring.components(separatedBy: ";").first?.components(separatedBy: "-") ?? []
                     if let firstChannel = channels.first, let channelVal = Int(firstChannel.trimmingCharacters(in: .whitespacesAndNewlines)) {
                         guard (0...254).contains(channelVal) else { return (buildResponse("461 Unsupported Transport", ""), false) }
-                        if url.contains("track0") {
+                        if !isAudio {
                             videoTcpChannel = channelVal
-                        } else if url.contains("track1") {
+                        } else {
                             audioTcpChannel = channelVal
                         }
                     }
@@ -376,18 +382,18 @@ private class RTSPSession {
             if !isTcpRequest && (clientPort == 0 || clientPort == UInt16.max) {
                 return (buildResponse("461 Unsupported Transport", ""), false)
             }
-            if url.contains("track1") { audioSetup = true } else { videoSetup = true }
+            if isAudio { audioSetup = true } else { videoSetup = true }
             var transportResp = ""
             if useTcp {
-                let ch = url.contains("track0") ? videoTcpChannel : audioTcpChannel
+                let ch = !isAudio ? videoTcpChannel : audioTcpChannel
                 transportResp = "Transport: RTP/AVP/TCP;unicast;interleaved=\(ch)-\(ch+1)\r\nSession: \(rtspSessionId)"
             } else {
-                if url.contains("track0") {
+                if !isAudio {
                     clientVideoPort = clientPort
-                } else if url.contains("track1") {
+                } else {
                     clientAudioPort = clientPort
                 }
-                let serverPortRange = url.contains("track0") ? "50000-50001" : "50002-50003"
+                let serverPortRange = !isAudio ? "50000-50001" : "50002-50003"
                 transportResp = "Transport: RTP/AVP;unicast;client_port=\(clientPort)-\(clientPort+1);server_port=\(serverPortRange)\r\nSession: \(rtspSessionId)"
             }
             return (buildResponse("200 OK", transportResp), false)
@@ -496,7 +502,9 @@ private class RTSPSession {
     }
     
     private func buildResponse(_ status: String, _ headers: String, _ body: String = "") -> String {
-        return "RTSP/1.0 \(status)\r\nCSeq: \(cSeq)\r\n\(headers)\r\n\r\n\(body)"
+        // Without headers, leave no extra blank line: a client would read it as the next reply.
+        let extra = headers.isEmpty ? "" : headers + "\r\n"
+        return "RTSP/1.0 \(status)\r\nCSeq: \(cSeq)\r\n\(extra)\r\n\(body)"
     }
     
     fileprivate func getClientIp() -> String {

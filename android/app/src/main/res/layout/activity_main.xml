@@ -47,6 +47,23 @@
             android:layout_marginTop="10dp" />
 
         <TextView
+            android:id="@+id/tvCenterTransport"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/bg_badge"
+            android:backgroundTint="#48484A"
+            android:paddingStart="7dp"
+            android:paddingEnd="7dp"
+            android:paddingTop="2dp"
+            android:paddingBottom="2dp"
+            android:singleLine="true"
+            android:text="@string/transport_auto"
+            android:textColor="@color/text_primary"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
+        <TextView
             android:id="@+id/tvStreamDuration"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -118,10 +135,17 @@
                     android:id="@+id/tvTransport"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="UDP"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="10sp"
-                    android:fontFamily="sans-serif-medium"
+                    android:background="@drawable/bg_badge"
+                    android:backgroundTint="#48484A"
+                    android:paddingStart="7dp"
+                    android:paddingEnd="7dp"
+                    android:paddingTop="2dp"
+                    android:paddingBottom="2dp"
+                    android:singleLine="true"
+                    android:text="@string/transport_auto"
+                    android:textColor="@color/text_primary"
+                    android:textSize="11sp"
+                    android:textStyle="bold"
                     android:layout_marginStart="8dp" />
 
                 <TextView
@@ -190,11 +214,46 @@
             android:textColor="#FFD60A" android:text="MEM: 0.0 MB" />
         <TextView android:id="@+id/tvPerfAbrLoss" style="@style/HudLine"
             android:textColor="#FF9F0A" android:text="ABR: -- / Loss: --" android:visibility="gone" />
+        <TextView android:id="@+id/tvPerfRtp" style="@style/HudLine"
+            android:textColor="#30D158" android:text="RTP: -- / TX: --" android:visibility="gone" />
         <TextView android:id="@+id/tvPerfFpsQueue" style="@style/HudLine"
             android:textColor="#BF5AF2" android:text="FPS: -- / Buf: --" android:visibility="gone" />
         <TextView android:id="@+id/tvPerfFrames" style="@style/HudLine"
             android:textColor="#FF6961" android:text="Sent: -- / Drop: --" android:visibility="gone" />
     </LinearLayout>
+
+    <!-- Multi-camera sync state, below the performance panel when that is showing -->
+    <TextView
+        android:id="@+id/tvSyncBadge"
+        style="@style/HudLine"
+        android:layout_marginStart="12dp"
+        android:layout_marginTop="6dp"
+        android:background="@drawable/bg_hud"
+        android:paddingStart="10dp"
+        android:paddingEnd="10dp"
+        android:paddingTop="5dp"
+        android:paddingBottom="5dp"
+        android:visibility="gone"
+        app:layout_constraintTop_toBottomOf="@id/layoutPerfMonitor"
+        app:layout_constraintStart_toStartOf="parent" />
+
+    <!-- Heat, battery and capture warnings while streaming -->
+    <TextView
+        android:id="@+id/tvWarning"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:background="@drawable/bg_hud"
+        android:maxWidth="420dp"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp"
+        android:paddingTop="6dp"
+        android:paddingBottom="6dp"
+        android:textColor="#FF9F0A"
+        android:textSize="12sp"
+        android:visibility="gone"
+        app:layout_constraintTop_toBottomOf="@id/layoutTopControls"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent" />
 
     <!-- 右侧：开始/停止按钮 (idle: red dot, streaming: red stop square) -->
     <ImageButton
@@ -229,7 +288,7 @@
             android:layout_height="90dp"
             android:visibility="gone" />
 
-        <!-- 底部5等分按钮：变焦、曝光、对焦、白平衡、滤镜 -->
+        <!-- 底部等分按钮：变焦、曝光、对焦、白平衡、滤镜、防抖 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -370,6 +429,33 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="None"
+                    android:textColor="@color/mi_pro_yellow"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/btnStabLayout"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:gravity="center"
+                android:orientation="vertical"
+                android:background="?attr/selectableItemBackground"
+                android:clickable="true"
+                android:focusable="true">
+                <TextView
+                    android:id="@+id/tvParamStab"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/param_stab"
+                    android:textColor="#FFFFFF"
+                    android:textSize="12sp"
+                    android:fontFamily="sans-serif-medium" />
+                <TextView
+                    android:id="@+id/tvStabValue"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="ON"
                     android:textColor="@color/mi_pro_yellow"
                     android:textSize="11sp" />
             </LinearLayout>

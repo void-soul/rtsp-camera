@@ -150,6 +150,77 @@ class H264FrameProviderTest {
         assertNotNull(retrieved)
     }
 
+    // ---- keyframe recovery ----
+
+    private fun add(length: Int, key: Boolean = false) {
+        val frame = provider.obtainEmptyFrame() ?: NativeFrame(ByteArray(16))
+        frame.length = length
+        frame.isKeyFrame = key
+        provider.addFrame(frame)
+    }
+
+    private fun drain(): List<Int> {
+        val lengths = mutableListOf<Int>()
+        while (true) {
+            val frame = provider.getFrameBlocking(1) ?: return lengths
+            lengths.add(frame.length)
+            provider.recycleFrame(frame)
+        }
+    }
+
+    @Test
+    fun `a session starts with a keyframe and the wait is not counted as loss`() {
+        var requests = 0
+        provider.keyframeRequester = { requests++ }
+        provider.setConsumerActive(false)
+        add(1, key = true)
+        assertEquals("nothing is queued without a client", emptyList<Int>(), drain())
+        provider.setConsumerActive(true)
+        add(2)
+        add(3, key = true)
+        add(4)
+        assertEquals(listOf(3, 4), drain())
+        assertEquals(1, requests)
+        assertEquals(0L, provider.totalDroppedFrames)
+        assertEquals(4L, provider.totalEncodedFrames)
+    }
+
+    @Test
+    fun `overflow drops everything up to the next keyframe`() {
+        provider.keyframeRequester = {}
+        provider.setConsumerActive(true)
+        add(1, key = true)
+        for (i in 2..6) add(i) // the queue holds five, so 6 overflows it
+        add(7)
+        add(8, key = true)
+        add(9)
+        assertEquals(listOf(8, 9), drain())
+        assertEquals(7L, provider.totalDroppedFrames)
+    }
+
+    @Test
+    fun `recovery window keeps frames through a stall`() {
+        provider.keyframeRequester = {}
+        provider.setRecoveryWindow(60)
+        provider.setConsumerActive(true)
+        add(1, key = true)
+        for (i in 2..60) add(i)
+        assertEquals((1..60).toList(), drain())
+        assertEquals(0L, provider.totalDroppedFrames)
+    }
+
+    @Test
+    fun `queued bytes are bounded`() {
+        provider.keyframeRequester = {}
+        provider.setRecoveryWindow(240)
+        provider.setConsumerActive(true)
+        val mb = 1024 * 1024
+        add(5 * mb, key = true)
+        add(5 * mb, key = true) // over 8 MiB: the older frame goes
+        assertEquals(listOf(5 * mb), drain())
+        assertEquals(1L, provider.totalDroppedFrames)
+    }
+
     // ---- clear ----
 
     @Test

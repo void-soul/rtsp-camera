@@ -77,7 +77,11 @@ struct ClockFit {
         let spread = best[2].offset - best[0].offset
         guard spread < 0.01 else { return }
         let current = offset(at: now)
-        if let last = points.last, now - last.time > 120 { points.removeAll() }
+        // The host clock stops while the phone sleeps, and the PC clock can be set. Neither
+        // is oscillator drift, so do not fit a line through such a step.
+        if let last = points.last, now - last.time > 120 || abs(sample.offset - last.offset) > 0.2 {
+            points.removeAll()
+        }
         points.append(sample)
         points.removeAll { now - $0.time > 300 }
         if points.count > 32 { points.removeFirst() }

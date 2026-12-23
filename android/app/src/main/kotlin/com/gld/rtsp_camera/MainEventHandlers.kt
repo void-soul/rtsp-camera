@@ -27,6 +27,7 @@ class MainEventHandlers(
         streamManager.callback = object : StreamManager.Callback {
             override fun onClientIpChanged(ip: String?) {
                 uiController.tvClientIp.text = if (ip != null) "● $ip" else ""
+                if (ip == null) uiController.updateTransportLabel(null)
                 // Flash red border when client disconnects while streaming is active
                 if (ip == null && streamManager.isStreaming()) {
                     uiController.startAlertBorder()
@@ -43,6 +44,8 @@ class MainEventHandlers(
                     uiController.tvClientIp.text = ""
                     uiController.stopAlertBorder()
                 }
+                (activity as? MainActivity)?.updateSyncService()
+                uiController.updateTransportLabel(null)
                 uiController.updateRtspAddress()
                 uiController.updateFab(streaming)
                 uiController.updatePreviewState()
@@ -56,6 +59,8 @@ class MainEventHandlers(
             override fun onStreamError(message: String) {
                 Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
             }
+
+            override fun onWarning(message: String?) { uiController.updateWarning(message) }
         }
 
         uiController.callback = object : UiController.Callback {
@@ -84,7 +89,8 @@ class MainEventHandlers(
                     cameraManager.bindCameraUseCases()
                 }
             }
-            override fun onFpsChanged(fps: Int) { streamManager.setFramerate(fps) }
+            override fun onFpsChanged(fps: Int) { streamManager.setFramerate(fps); cameraManager.applyCamera2Options() }
+            override fun onStabilizationChanged() { cameraManager.applyCamera2Options() }
             override fun onCodecChanged(codec: String) {
                 Log.d("MainEventHandlers", "Codec changed to: $codec")
             }
@@ -93,7 +99,7 @@ class MainEventHandlers(
             override fun onFocusDialChanged(distance: Float) { cameraManager.applyCamera2Options() }
             override fun onResetAutoFocus() { cameraManager.isManualFocus = false; cameraManager.currentFocusDistance = 0.0f; uiController.tvFocusValue.text = "AF"; cameraManager.applyCamera2Options() }
             override fun isStreaming(): Boolean = streamManager.isStreaming()
-            override fun updateEncoderBitrate(mbps: Int) { streamManager.updateBitrate(mbps) }
+            override fun updateEncoderBitrate() { streamManager.updateBitrate() }
             override fun requestEncoderKeyFrame() { streamManager.requestSyncFrame() }
             override fun onQueueCapacityChanged(capacity: Int) {
                 videoProvider.setQueueCapacity(capacity)
@@ -125,6 +131,8 @@ class MainEventHandlers(
         uiController.tvQueue.setOnClickListener { uiController.showQueuePopup(it as View) }
         uiController.tvCodec.setOnClickListener { uiController.showCodecPopup(it as View) }
 
+        activity.findViewById<View>(R.id.btnStabLayout).setOnClickListener { uiController.toggleStabilization() }
+        uiController.tvSyncBadge.setOnClickListener { uiController.showSyncDialog() }
         activity.findViewById<View>(R.id.btnWbLayout).setOnClickListener { uiController.showWbPopup(it as View) }
         activity.findViewById<View>(R.id.btnFilterLayout).setOnClickListener { uiController.showFilterPopup(it as View) }
         uiController.tvLanguage.setOnClickListener { uiController.showLanguagePopup(it as View) }

@@ -4,9 +4,15 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.wifi.WifiManager
+import android.os.BatteryManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 
 class StreamManager(
     private val activity: Activity,
@@ -22,14 +28,29 @@ class StreamManager(
     private var audioEncoder: AudioEncoder? = null
     private var audioActive = false
 
-    // ABR state (touched from the RTCP thread and the UI thread)
-    @Volatile private var currentBitrate: Int = 0
-    @Volatile private var targetBitrate: Int = 0
-    @Volatile private var minBitrate: Int = 1
-    @Volatile private var lastLossTime = 0L
-    // Share of the user bitrate allowed at the current temperature (1.0 = no limit)
-    @Volatile private var thermalFactor = 1.0
-    private var thermalListener: Any? = null
+    // Encoder target: user bitrate, lowered by packet loss and heat (used from several threads)
+    private val bitrate = BitrateController()
+    private var appliedBitrate = 0
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val ticker = object : Runnable {
+        override fun run() {
+            tick()
+            if (cameraManager.isStreaming) handler.postDelayed(this, 1000)
+        }
+    }
+
+    // Health check state, main thread only
+    private var thermal = ThermalPolicy()
+    private var lastTick = 0.0
+    private var lastEncoded = 0L
+    private var slowSince: Double? = null
+    private var silentTicks = 0
+    private var attemptedRecovery = false
+
+    // The current session may buffer through network stalls (synchronized TCP recording)
+    @Volatile private var wantsRecoveryWindow = false
+    @Volatile private var memoryPressureUntil = 0.0
 
     @Volatile private var rtspserver: SimpleRTSPServer? = null
 
@@ -41,8 +62,9 @@ class StreamManager(
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     @Volatile private var activeCodec: String = "h264"
+    /** From the latest receiver report; negative until one arrives. */
     @Volatile
-    private var lastLossPercent = 0.0
+    private var lastLossPercent = -1.0
 
     val streamStartPtsUs = java.util.concurrent.atomic.AtomicLong(-1L)
 
@@ -54,6 +76,8 @@ class StreamManager(
         fun onTransportNegotiated(transport: String)
         /** A user-visible failure (encoder could not start, port in use, ...). Called on the UI thread. */
         fun onStreamError(message: String)
+        /** Ongoing conditions that hurt the stream (heat, low battery, slow capture); null when none. */
+        fun onWarning(message: String?)
     }
 
     fun isStreaming(): Boolean = cameraManager.isStreaming
@@ -64,7 +88,12 @@ class StreamManager(
     fun getQueueCapacity(): Int = videoProvider.getQueueCapacity()
     fun getPushFps(): Double = videoSender?.currentFps ?: 0.0
     fun getLossPercent(): Double = lastLossPercent
-    fun getAbrBitrate(): Pair<Int, Int> = Pair(currentBitrate, targetBitrate)
+    /** Encoder target and user bitrate in Mbps. */
+    fun getAbrBitrate(): Pair<Double, Int> = Pair(bitrate.target / 1e6, settingsManager.bitrate)
+    /** Video RTP rate actually sent, in Mbps. */
+    fun getSentMbps(): Double = (videoSender?.currentBitrateBps ?: 0L) / 1e6
+    /** Capture to socket write in ms; negative when unknown. */
+    fun getLatencyMs(): Double = videoSender?.latencyMs ?: -1.0
 
     fun getActiveCodecName(): String {
         return if (cameraManager.isStreaming) {
@@ -82,8 +111,20 @@ class StreamManager(
         videoEncoder?.requestSyncFrame() ?: h265Encoder?.requestSyncFrame()
     }
 
-    private fun updateEncoderBitrate(mbps: Int) {
-        videoEncoder?.updateBitrate(mbps) ?: h265Encoder?.updateBitrate(mbps)
+    @Synchronized
+    private fun applyBitrate() {
+        val target = bitrate.target
+        if (target <= 0 || target == appliedBitrate) return
+        appliedBitrate = target
+        Log.d(tag, "Encoder target: ${target / 1000} kbps")
+        videoEncoder?.updateBitrate(target) ?: h265Encoder?.updateBitrate(target)
+    }
+
+    /** User bitrate or a fresh encoder: start again from the full rate. */
+    private fun resetBitrate() {
+        val user = settingsManager.bitrate * 1_000_000
+        bitrate.reset(user, settingsManager.adaptiveBitrate, SystemClock.elapsedRealtime())
+        applyBitrate()
     }
 
     private fun reportError(message: String) {
@@ -93,8 +134,18 @@ class StreamManager(
 
     fun startAll() {
         if (cameraManager.isStreaming) return
+        if (currentHeat() == Heat.CRITICAL) {
+            reportError(activity.getString(R.string.overheated))
+            return
+        }
+        val bindAddress = settingsManager.bindAddress.ifEmpty { null }
+        if (bindAddress != null && Utils.addresses().none { it.second == bindAddress }) {
+            reportError(activity.getString(R.string.bind_missing, bindAddress))
+            return
+        }
         videoProvider.resetStats()
-        lastLossPercent = 0.0
+        videoProvider.setConsumerActive(false) // nothing to queue until a client plays
+        lastLossPercent = -1.0
         cameraManager.isStreaming = true
         acquireLocks()
 
@@ -105,27 +156,14 @@ class StreamManager(
 
         videoProvider.prepare()
         videoProvider.keyframeRequester = { requestEncoderSyncFrame() }
-        val codec = settingsManager.videoCodec
-        activeCodec = codec
-
         // Try H.265 first if configured, fall back to H.264
         var encoderStarted = false
-        if (codec == "h265") {
-            val enc = H265Encoder(width, height, settingsManager.bitrate, settingsManager.fps, settingsManager.gop, videoProvider)
-            encoderStarted = enc.start()
-            if (encoderStarted) {
-                h265Encoder = enc
-            } else {
-                Log.w(tag, "H.265 unavailable, falling back to H.264")
-                enc.release()
-            }
+        if (settingsManager.videoCodec == "h265") {
+            encoderStarted = startEncoder("h265", width, height)
+            if (!encoderStarted) Log.w(tag, "H.265 unavailable, falling back to H.264")
         }
-        if (!encoderStarted) {
-            val enc = H264Encoder(width, height, settingsManager.bitrate, settingsManager.fps, settingsManager.gop, videoProvider)
-            encoderStarted = enc.start()
-            if (encoderStarted) videoEncoder = enc
-            activeCodec = "h264"
-        }
+        if (!encoderStarted) encoderStarted = startEncoder("h264", width, height)
+        appliedBitrate = settingsManager.bitrate * 1_000_000
         cameraManager.encoderWidth = width
         cameraManager.encoderHeight = height
         if (!encoderStarted) {
@@ -142,7 +180,9 @@ class StreamManager(
 
         if (audioActive) { audioEncoder = AudioEncoder(audioProvider); audioEncoder?.start() }
 
-        val server = SimpleRTSPServer(settingsManager.rtspPort, settingsManager.rtspPath, videoProvider, audioProvider, audioActive, activeCodec)
+        val server = SimpleRTSPServer(settingsManager.rtspPort, settingsManager.rtspPath, videoProvider, audioProvider, audioActive, activeCodec,
+            bindAddress, if (SyncService.enabled) SyncService.cameraID else null)
+        server.onPacketLoss = { onReceiverReport(it) }
         server.setStreamingCallbacks(
             start = {},
             stop = {
@@ -172,7 +212,24 @@ class StreamManager(
         server.start()
         cameraManager.bindCameraUseCases()
         startForegroundService()
+        startTicker()
         callback?.onStreamingChanged(true)
+    }
+
+    /** Starts an encoder for [codec] at the user's bitrate; false if the phone cannot. */
+    private fun startEncoder(codec: String, width: Int, height: Int): Boolean {
+        val sm = settingsManager
+        if (codec == "h265") {
+            val enc = H265Encoder(width, height, sm.bitrate, sm.fps, sm.gop, videoProvider)
+            if (!enc.start()) { enc.release(); return false }
+            h265Encoder = enc
+        } else {
+            val enc = H264Encoder(width, height, sm.bitrate, sm.fps, sm.gop, videoProvider)
+            if (!enc.start()) { enc.release(); return false }
+            videoEncoder = enc
+        }
+        activeCodec = codec
+        return true
     }
 
     private fun startSenders(
@@ -188,22 +245,29 @@ class StreamManager(
                 listOf(vSocket, aSocket, vRtcpSocket, aRtcpSocket).forEach { try { it?.close() } catch (_: Exception) {} }
                 return
             }
-            // Drop stale frames accumulated before PLAY to avoid initial latency, and audio too,
-            // otherwise seconds of old audio set the shared start PTS and break A/V sync.
-            videoProvider.clearFilledQueue()
-            audioProvider.clear()
             videoSender?.stop()
             audioSender?.stop()
+            // Start with a keyframe and no older audio: seconds of old audio would set the shared
+            // start PTS and break A/V sync.
+            wantsRecoveryWindow = tcpOutput != null && SyncService.enabled
+            updateRecoveryWindow()
+            videoProvider.setConsumerActive(true)
+            audioProvider.clear()
             streamStartPtsUs.set(-1L)
+            lastLossPercent = -1.0
+            SyncClock.setLive(true)
+            val captureTime = SyncService.enabled
+            val cname = java.util.UUID.randomUUID().toString()
 
             val vs = if (tcpOutput != null) {
-                RTPSender(addr, 0, videoProvider, tcpOutputStream = tcpOutput, tcpChannel = videoTcpCh, videoCodec = activeCodec, streamStartPtsUs = streamStartPtsUs)
+                RTPSender(addr, 0, videoProvider, tcpOutputStream = tcpOutput, tcpChannel = videoTcpCh, videoCodec = activeCodec, streamStartPtsUs = streamStartPtsUs, cname = cname, captureTime = captureTime)
             } else {
-                RTPSender(addr, vPort, videoProvider, vSocket, rtcpSocket = vRtcpSocket, videoCodec = activeCodec, streamStartPtsUs = streamStartPtsUs)
+                RTPSender(addr, vPort, videoProvider, vSocket, rtcpSocket = vRtcpSocket, videoCodec = activeCodec, streamStartPtsUs = streamStartPtsUs, cname = cname, captureTime = captureTime)
             }
             vs.setFramerate(settingsManager.fps)
             vs.onClientActivity = { server.markClientAlive() }
-            setupAbr(vs)
+            vs.setPacketLossCallback { onReceiverReport(it) }
+            resetBitrate()
             videoSender = vs
             Thread {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
@@ -214,9 +278,10 @@ class StreamManager(
             val asender = if (!audioActive) {
                 null
             } else if (tcpOutput != null) {
-                AudioRTPSender(addr, 0, audioProvider, tcpOutputStream = tcpOutput, tcpChannel = audioTcpCh, streamStartPtsUs = streamStartPtsUs)
+                if (audioTcpCh < 0) null
+                else AudioRTPSender(addr, 0, audioProvider, tcpOutputStream = tcpOutput, tcpChannel = audioTcpCh, streamStartPtsUs = streamStartPtsUs, cname = cname)
             } else if (aPort > 0) {
-                AudioRTPSender(addr, aPort, audioProvider, aSocket, rtcpSocket = aRtcpSocket, streamStartPtsUs = streamStartPtsUs)
+                AudioRTPSender(addr, aPort, audioProvider, aSocket, rtcpSocket = aRtcpSocket, streamStartPtsUs = streamStartPtsUs, cname = cname)
             } else {
                 null
             }
@@ -239,13 +304,18 @@ class StreamManager(
         synchronized(senderLock) {
             videoSender?.stop(); videoSender = null
             audioSender?.stop(); audioSender = null
+            wantsRecoveryWindow = false
+            updateRecoveryWindow()
+            videoProvider.setConsumerActive(false)
+            SyncClock.setLive(false)
         }
     }
 
     fun stopAll() {
         val wasStreaming = cameraManager.isStreaming
         cameraManager.isStreaming = false
-        lastLossPercent = 0.0
+        handler.removeCallbacks(ticker)
+        lastLossPercent = -1.0
         cameraManager.bindCameraUseCases()
         releaseLocks()
         stopForegroundService()
@@ -257,38 +327,31 @@ class StreamManager(
         h265Encoder?.release(); h265Encoder = null
         audioEncoder?.stop(); audioEncoder = null
         audioProvider.clear()
+        callback?.onWarning(null)
         if (wasStreaming) callback?.onStreamingChanged(false)
     }
 
-    private fun setupAbr(sender: RTPSender) {
-        targetBitrate = settingsManager.bitrate
-        minBitrate = maxOf(1, targetBitrate / 5)
-        currentBitrate = bitrateCeiling()
-        if (currentBitrate < targetBitrate) updateEncoderBitrate(currentBitrate) // already hot
-        lastLossTime = 0L
-        sender.setPacketLossCallback { fractionLost ->
-            // fractionLost: 0-255, where 255 = 100% loss. Called for every RTCP Receiver Report.
-            val lossPercent = fractionLost / 2.56
-            lastLossPercent = lossPercent
-            val now = System.currentTimeMillis()
-            if (fractionLost > 12) { // > ~5% loss: reduce bitrate
-                val newBr = maxOf(minBitrate, (currentBitrate * 0.75).toInt())
-                if (newBr < currentBitrate) {
-                    Log.d(tag, "ABR: loss ${"%.1f".format(lossPercent)}%, reducing bitrate $currentBitrate→$newBr Mbps")
-                    currentBitrate = newBr
-                    updateEncoderBitrate(newBr)
-                }
-                lastLossTime = now
-            } else if (fractionLost <= 2 && currentBitrate < bitrateCeiling() &&
-                       now - lastLossTime > 15_000) {
-                // ~15s without real loss: step back up towards the user's bitrate
-                val newBr = minOf(bitrateCeiling(), maxOf(currentBitrate + 1, (currentBitrate * 1.15).toInt()))
-                Log.d(tag, "ABR: recovering $currentBitrate→$newBr Mbps")
-                currentBitrate = newBr
-                updateEncoderBitrate(newBr)
-                lastLossTime = now // wait another interval before the next step
-            }
-        }
+    /** RTCP Receiver Report, over UDP or TCP. [fractionLost] is 0-255, where 255 = 100% loss. */
+    private fun onReceiverReport(fractionLost: Int) {
+        lastLossPercent = fractionLost / 2.56
+        bitrate.onReport(fractionLost, SystemClock.elapsedRealtime())
+        applyBitrate()
+    }
+
+    private fun updateRecoveryWindow() {
+        val recover = wantsRecoveryWindow && now() >= memoryPressureUntil
+        videoProvider.setRecoveryWindow(if (recover) settingsManager.fps * 2 else 0)
+        audioProvider.limit = if (recover) 87 else 12
+    }
+
+    /** The system is short of memory: drop queued frames and keep the queues short for a while. */
+    fun onMemoryPressure() {
+        if (!cameraManager.isStreaming) return
+        Log.w(tag, "Memory pressure: dropping queued frames")
+        memoryPressureUntil = now() + 15
+        updateRecoveryWindow()
+        videoProvider.discardPending()
+        audioProvider.clear()
     }
 
     private fun updateServiceNotification(clientIp: String?) {
@@ -333,70 +396,113 @@ class StreamManager(
         requestEncoderSyncFrame()
     }
 
-    /** User changed the bitrate: becomes the new ABR ceiling. */
-    fun updateBitrate(mbps: Int) {
-        targetBitrate = mbps
-        minBitrate = maxOf(1, mbps / 5)
-        currentBitrate = bitrateCeiling()
-        updateEncoderBitrate(currentBitrate)
+    /** User changed the bitrate or switched ABR on or off. */
+    fun updateBitrate() {
+        if (cameraManager.isStreaming) resetBitrate()
     }
 
-    /** Highest bitrate ABR may use: the user's bitrate, lowered while the phone is hot. */
-    private fun bitrateCeiling(): Int {
-        val user = if (targetBitrate > 0) targetBitrate else settingsManager.bitrate // before ABR setup
-        return maxOf(minBitrate, (user * thermalFactor).toInt())
+    // ==================== Health check (once per second while streaming) ====================
+
+    private fun now(): Double = SystemClock.elapsedRealtime() / 1000.0
+
+    private fun currentHeat(): Heat {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return Heat.NORMAL
+        return try {
+            ThermalPolicy.heatFor((activity.getSystemService(Context.POWER_SERVICE) as PowerManager).currentThermalStatus)
+        } catch (e: Exception) { Heat.NORMAL }
     }
 
-    // ==================== Thermal protection ====================
-    // Lower the bitrate before the phone throttles itself (frame drops, stutter) or the
-    // camera service shuts the camera down. Android 10+ reports the thermal status.
+    private fun startTicker() {
+        thermal = ThermalPolicy()
+        bitrate.setThermal(1.0)
+        resetBitrate()
+        lastTick = now()
+        lastEncoded = 0L
+        slowSince = null
+        silentTicks = 0
+        attemptedRecovery = false
+        memoryPressureUntil = 0.0
+        handler.removeCallbacks(ticker)
+        handler.postDelayed(ticker, 1000)
+    }
 
-    private fun startThermalMonitor() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || thermalListener != null) return
+    private fun tick() {
+        if (!cameraManager.isStreaming) return
+        val now = now()
+        val encoded = videoProvider.totalEncodedFrames
+        val fps = (encoded - lastEncoded) / maxOf(0.001, now - lastTick)
+        val delivered = encoded != lastEncoded
+        lastTick = now
+        lastEncoded = encoded
+
+        // CameraX stops the camera while the app is in the background; that is not a fault
+        val foreground = (activity as? LifecycleOwner)?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) != false
+        slowSince = if (foreground && fps < settingsManager.fps * 0.9) slowSince ?: now else null
+        val slow = slowSince?.let { now - it >= 4 } ?: false
+
+        val heat = currentHeat()
+        thermal.update(heat, slow, now)
+        if (heat == Heat.CRITICAL) {
+            stopAll()
+            reportError(activity.getString(R.string.overheated))
+            return
+        }
+        bitrate.setThermal(thermal.factor)
+        applyBitrate()
+        if (memoryPressureUntil > 0 && now >= memoryPressureUntil) {
+            memoryPressureUntil = 0.0
+            updateRecoveryWindow()
+        }
+
+        // Some encoders go silent without an error. Restart once per outage; the first frame
+        // may take longer because the camera is still opening.
+        if (delivered) attemptedRecovery = false
+        silentTicks = if (delivered || !foreground) 0 else silentTicks + 1
+        if (silentTicks >= (if (encoded == 0L) 10 else 4) && !attemptedRecovery) {
+            attemptedRecovery = true
+            restartEncoder()
+            if (!cameraManager.isStreaming) return
+        }
+
+        callback?.onWarning(warnings(heat, slow))
+    }
+
+    /** Replace a stuck encoder. The client stays connected and continues at the new keyframe. */
+    private fun restartEncoder() {
+        Log.w(tag, "No encoded video, restarting the encoder")
+        cameraManager.unbind()
+        videoEncoder?.release(); videoEncoder = null
+        h265Encoder?.release(); h265Encoder = null
+        videoProvider.discardPending()
+        // The client was told the codec, so it has to stay the same
+        if (!startEncoder(activeCodec, cameraManager.encoderWidth, cameraManager.encoderHeight)) {
+            stopAll()
+            reportError(activity.getString(R.string.encoder_failed))
+            return
+        }
+        videoSender?.resetSPSPPS()
+        synchronized(this) { appliedBitrate = settingsManager.bitrate * 1_000_000 }
+        applyBitrate()
+        cameraManager.bindCameraUseCases()
+    }
+
+    private fun warnings(heat: Heat, slow: Boolean): String? {
+        val list = ArrayList<String>()
+        if (thermal.factor < 1.0) {
+            list.add(activity.getString(R.string.thermal_throttle, (settingsManager.bitrate * thermal.factor).toInt().coerceAtLeast(1)))
+        } else if (heat == Heat.SERIOUS) {
+            list.add(activity.getString(R.string.warn_hot))
+        }
+        if (slow) list.add(activity.getString(R.string.warn_low_fps))
+        if (memoryPressureUntil > 0) list.add(activity.getString(R.string.warn_memory))
         try {
             val pm = activity.getSystemService(Context.POWER_SERVICE) as PowerManager
-            val listener = PowerManager.OnThermalStatusChangedListener { status -> applyThermalStatus(status) }
-            pm.addThermalStatusListener(activity.mainExecutor, listener) // also reports the current status
-            thermalListener = listener
-        } catch (e: Exception) { Log.w(tag, "Thermal monitor unavailable: ${e.message}") }
-    }
-
-    private fun stopThermalMonitor() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-        val listener = thermalListener as? PowerManager.OnThermalStatusChangedListener ?: return
-        thermalListener = null
-        try {
-            (activity.getSystemService(Context.POWER_SERVICE) as PowerManager).removeThermalStatusListener(listener)
+            if (pm.isPowerSaveMode) list.add(activity.getString(R.string.warn_power_save))
+            val battery = activity.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+            val level = battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            if (level in 1..20 && !battery.isCharging) list.add(activity.getString(R.string.warn_battery, level))
         } catch (_: Exception) {}
-        thermalFactor = 1.0
-    }
-
-    private fun applyThermalStatus(status: Int) {
-        val factor = when (status) {
-            PowerManager.THERMAL_STATUS_MODERATE -> 0.75
-            PowerManager.THERMAL_STATUS_SEVERE -> 0.5
-            PowerManager.THERMAL_STATUS_CRITICAL,
-            PowerManager.THERMAL_STATUS_EMERGENCY,
-            PowerManager.THERMAL_STATUS_SHUTDOWN -> 0.3
-            else -> 1.0 // NONE, LIGHT
-        }
-        if (factor == thermalFactor) return
-        val hotter = factor < thermalFactor
-        thermalFactor = factor
-        Log.w(tag, "Thermal status $status: bitrate ceiling ${bitrateCeiling()} Mbps (factor $factor)")
-        if (!cameraManager.isStreaming) return
-        val ceiling = bitrateCeiling()
-        if (hotter) {
-            if (currentBitrate > ceiling) {
-                currentBitrate = ceiling
-                updateEncoderBitrate(ceiling)
-            }
-            reportError(activity.getString(R.string.thermal_throttle, ceiling))
-        } else if (System.currentTimeMillis() - lastLossTime > 15_000 && currentBitrate < ceiling) {
-            // Cooled down and the network is clean: go straight back up
-            currentBitrate = ceiling
-            updateEncoderBitrate(ceiling)
-        }
+        return if (list.isEmpty()) null else list.joinToString("  ·  ")
     }
 
     fun setFramerate(fps: Int) {
@@ -428,12 +534,10 @@ class StreamManager(
             }
             wifiLock?.acquire()
         } catch (e: Exception) { Log.w(tag, "Failed to acquire WifiLock: ${e.message}") }
-        startThermalMonitor()
     }
 
     private fun releaseLocks() {
         try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (e: Exception) {}
         try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (e: Exception) {}
-        stopThermalMonitor()
     }
 }

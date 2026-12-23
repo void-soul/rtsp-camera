@@ -247,18 +247,24 @@ private final class ClockWorker {
         control = nil
         token = value
         status.httpReady = false
+        status.error = nil
         if !value.isEmpty { listen() }
         refresh()
     }
 
     func listen() {
         do {
-            let listener = try NWListener(using: .tcp, on: 9124)
+            // Reopened right after the previous listener is cancelled, which releases
+            // the port asynchronously.
+            let parameters = NWParameters.tcp
+            parameters.allowLocalEndpointReuse = true
+            let listener = try NWListener(using: parameters, on: 9124)
             control = listener
             listener.stateUpdateHandler = { [weak self, weak listener] state in
                 guard let self, let listener, !self.stopped,
                       listener === self.control else { return }
                 self.status.httpReady = state == .ready
+                if state == .ready { self.status.error = nil }
                 if case .failed(let error) = state { self.status.error = error.localizedDescription }
                 self.refresh()
             }

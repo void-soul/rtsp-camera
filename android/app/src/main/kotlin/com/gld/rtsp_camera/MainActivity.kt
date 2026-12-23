@@ -55,6 +55,7 @@ class MainActivity : AppCompatActivity() {
         settingsManager = SettingsManager.getInstance(this)
         currentLanguage = settingsManager.language
         videoProvider.setQueueCapacity(settingsManager.queueCapacity)
+        SyncService.init(this)
 
         cameraManager = CameraManager(this, settingsManager, findViewById(R.id.surfaceView), Executors.newSingleThreadExecutor())
         streamManager = StreamManager(this, settingsManager, videoProvider, audioProvider, cameraManager)
@@ -103,6 +104,43 @@ class MainActivity : AppCompatActivity() {
         updatePerfMonitorPolling()
     }
 
+    override fun onStart() {
+        super.onStart()
+        isOnScreen = true
+        updateSyncService()
+        syncHandler.post(syncRunnable)
+    }
+
+    override fun onStop() {
+        syncHandler.removeCallbacks(syncRunnable)
+        super.onStop()
+        isOnScreen = false
+        updateSyncService()
+    }
+
+    private var isOnScreen = false
+
+    /** Clock polling and the HTTP control run while the app is visible or streaming. */
+    fun updateSyncService() {
+        if (isOnScreen || streamManager.isStreaming()) SyncService.resume() else SyncService.pause()
+    }
+
+    private val syncHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val syncRunnable = object : Runnable {
+        override fun run() {
+            uiController.updateSyncBadge()
+            syncHandler.postDelayed(this, 1000L)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        val low = level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        if (low && ::streamManager.isInitialized) streamManager.onMemoryPressure()
+    }
+
     override fun onPause() {
         perfHandler.removeCallbacks(perfRunnable)
         super.onPause()
@@ -140,6 +178,7 @@ class MainActivity : AppCompatActivity() {
             tvParamFocus = findViewById(R.id.tvParamFocus)
             tvStreamDuration = findViewById(R.id.tvStreamDuration)
             tvTransport = findViewById(R.id.tvTransport)
+            tvCenterTransport = findViewById(R.id.tvCenterTransport)
             tvWifi = findViewById(R.id.tvWifi)
             viewAlertBorder = findViewById(R.id.viewAlertBorder)
             btnPerfToggle = findViewById(R.id.btnPerfToggle)
@@ -150,6 +189,10 @@ class MainActivity : AppCompatActivity() {
             tvPerfAbrLoss = findViewById(R.id.tvPerfAbrLoss)
             tvPerfFpsQueue = findViewById(R.id.tvPerfFpsQueue)
             tvPerfFrames = findViewById(R.id.tvPerfFrames)
+            tvPerfRtp = findViewById(R.id.tvPerfRtp)
+            tvStabValue = findViewById(R.id.tvStabValue)
+            tvSyncBadge = findViewById(R.id.tvSyncBadge)
+            tvWarning = findViewById(R.id.tvWarning)
         }
         findViewById<View>(R.id.btnRtspUrlLayout).setOnClickListener { uiController.copyRtspAddress() }
         uiController.tvResolution.text = settingsManager.resolution
@@ -233,11 +276,12 @@ class MainActivity : AppCompatActivity() {
                 val queueSize = if (isStreaming) streamManager.getQueueSize() else 0
                 val queueCap = if (isStreaming) streamManager.getQueueCapacity() else 5
                 val fps = if (isStreaming) streamManager.getPushFps() else 0.0
-                val loss = if (isStreaming) streamManager.getLossPercent() else 0.0
-                val (abr, target) = if (isStreaming) streamManager.getAbrBitrate() else Pair(0, 0)
+                val loss = if (isStreaming) streamManager.getLossPercent() else -1.0
+                val (abr, target) = if (isStreaming) streamManager.getAbrBitrate() else Pair(0.0, 0)
 
                 uiController.updatePerfData(
-                    net, cpu, mem, isStreaming, sent, dropped, queueSize, queueCap, fps, loss, abr, target
+                    net, cpu, mem, isStreaming, sent, dropped, queueSize, queueCap, fps, loss, abr, target,
+                    streamManager.getSentMbps(), streamManager.getLatencyMs()
                 )
                 perfHandler.postDelayed(this, 1000L) // 1s
             }

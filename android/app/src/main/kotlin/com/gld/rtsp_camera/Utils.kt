@@ -1,29 +1,29 @@
 package com.gld.rtsp_camera
 
 import android.content.Context
-import java.net.InetAddress
+import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.Locale
 
 object Utils {
-    fun getIPAddress(context: Context): String {
+    /** IPv4 addresses a player could use, as interface name to address; Wi-Fi and cable before mobile data. */
+    fun addresses(): List<Pair<String, String>> {
+        val result = ArrayList<Pair<String, String>>()
         try {
-            val interfaces = NetworkInterface.getNetworkInterfaces()
-            while (interfaces.hasMoreElements()) {
-                val intf = interfaces.nextElement()
-                val addrs = intf.inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val addr = addrs.nextElement()
-                    if (!addr.isLoopbackAddress && addr is InetAddress) {
-                        val sAddr = addr.getHostAddress()
-                        val isIPv4 = sAddr.indexOf(':') < 0
-                        if (isIPv4) return sAddr
-                    }
+            for (intf in NetworkInterface.getNetworkInterfaces()) {
+                if (!intf.isUp || intf.isLoopback) continue
+                for (addr in intf.inetAddresses) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) result.add(intf.name to (addr.hostAddress ?: continue))
                 }
             }
         } catch (ex: Exception) { }
-        return "127.0.0.1"
+        val local = listOf("wlan", "ap", "swlan", "eth", "rndis", "usb")
+        return result.sortedBy { (name, _) -> if (local.any { name.startsWith(it) }) 0 else 1 }
     }
+
+    /** Address shown in the RTSP URL: the chosen one, otherwise the most likely LAN address. */
+    fun getIPAddress(context: Context): String =
+        SettingsManager.getInstance(context).bindAddress.ifEmpty { addresses().firstOrNull()?.second ?: "127.0.0.1" }
 
     /**
      * 根据用户语言设置创建对应的 Context，供 attachBaseContext 使用。

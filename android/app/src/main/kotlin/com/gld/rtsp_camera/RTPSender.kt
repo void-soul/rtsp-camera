@@ -17,7 +17,11 @@ class RTPSender(
     private val tcpChannel: Int = 0,
     private val rtcpSocket: DatagramSocket? = null,
     private val videoCodec: String = "h264",
-    private val streamStartPtsUs: java.util.concurrent.atomic.AtomicLong? = null
+    private val streamStartPtsUs: java.util.concurrent.atomic.AtomicLong? = null,
+    /** Shared by the audio and video of one PLAY so receivers can tell they belong together. */
+    cname: String = "rtsp-camera",
+    /** Put the capture time of each frame in its first RTP packet (multi-camera sync). */
+    private val captureTime: Boolean = false
 ) {
     private val tag = "RTPSender"
     private val running = AtomicBoolean(false)
@@ -34,6 +38,17 @@ class RTPSender(
     var currentFps = 0.0
         private set
 
+    /** RTP bytes per second put on the wire, headers included. */
+    @Volatile
+    var currentBitrateBps = 0L
+        private set
+
+    /** Capture to socket write in ms, smoothed; negative until known. */
+    @Volatile
+    var latencyMs = -1.0
+        private set
+
+    private var windowBytes = 0L
     private var fpsLastTime = 0L
     private var fpsFrameCount = 0
 
@@ -46,11 +61,16 @@ class RTPSender(
     private var frameIntervalTicks = 3000
     private val maxPacketSize = 1400
 
-    // RTCP sender for stream quality monitoring
+    // UDP only: sends our reports and receives the client's
     private var rtcpSender: RTCPSender? = null
+    private val reports = SenderReports(ssrc, clockRate, cname)
+    private var framePackets = 0
+    private var frameOctets = 0
+    /** Capture time for the next packet's header extension; null after a frame's first packet. */
+    private var pendingStamp: Long? = null
 
     // Track whether we've sent codec config (SPS/PPS or VPS/SPS/PPS) for this session
-    private var sentCodecConfig = false
+    @Volatile private var sentCodecConfig = false
 
     // H.265-specific helpers
     private fun getNalType(data: ByteArray, offset: Int): Int {
@@ -121,7 +141,7 @@ class RTPSender(
                 socket?.trafficClass = 0x10 // IPTOS_LOWDELAY
             } catch (e: Exception) { Log.w(tag, "Socket tuning failed: ${e.message}") }
             Log.d(tag, "RTP sender started to ${clientAddress.hostAddress}:$clientPort (local port: ${socket?.localPort})")
-            rtcpSender = RTCPSender(clientAddress, clientPort + 1, ssrc, clockRate, rtcpSocket).also {
+            rtcpSender = RTCPSender(clientAddress, clientPort + 1, rtcpSocket).also {
                 it.onPacketLoss = { fractionLost ->
                     onClientActivity?.invoke()
                     packetLossCallback?.invoke(fractionLost)
@@ -144,6 +164,13 @@ class RTPSender(
                 break
             }
             if (frame == null) continue
+            if (!running.get()) {
+                // Stopped while waiting: this frame may be the keyframe of the next session, so
+                // have the queue start over at a new one instead of continuing after it
+                frameProvider.recycleFrame(frame)
+                frameProvider.discardPending()
+                break
+            }
             try {
                 sendH264Frame(frame)
                 sentFrameCount++
@@ -189,6 +216,8 @@ class RTPSender(
         fpsFrameCount++
         if (nowMs - fpsLastTime >= 1000) {
             currentFps = fpsFrameCount * 1000.0 / (nowMs - fpsLastTime)
+            currentBitrateBps = windowBytes * 8000 / (nowMs - fpsLastTime)
+            windowBytes = 0
             fpsFrameCount = 0
             fpsLastTime = nowMs
         }
@@ -208,6 +237,11 @@ class RTPSender(
             }
             timestamp = (relativePtsUs * 90000 / 1000000) and 0xFFFFFFFFL
         }
+
+        val captured = SyncClock.captureTime(frame.presentationTimeUs)
+        pendingStamp = if (captureTime && captured != null) SyncClock.stamp(captured) else null
+        framePackets = 0
+        frameOctets = 0
 
         var packetCount = 0
         var nalCount = 0
@@ -252,13 +286,22 @@ class RTPSender(
             }
         }
 
+        // The report goes out with the frame it describes
+        val now = SyncClock.now()
+        reports.record(framePackets, frameOctets, timestamp, captured, now, SyncClock::stamp)?.let { report ->
+            if (isTcp) sendInterleaved(report, report.size, tcpChannel + 1) else rtcpSender?.send(report)
+        }
+
         // Flush any batched TCP data at frame boundary
         flushTcpBatch()
+        if (captured != null) {
+            val ms = ((SyncClock.now() - captured) * 1000).coerceAtLeast(0.0)
+            latencyMs = if (latencyMs < 0) ms else latencyMs + (ms - latencyMs) * 0.1
+        }
 
         if (frame.presentationTimeUs <= 0) {
             timestamp = (timestamp + frameIntervalTicks) and 0xFFFFFFFFL
         }
-        rtcpSender?.updateRTPTimestamp(timestamp)
 
         diagFrameCount++
         if (diagFrameCount <= 5 || diagFrameCount % 300 == 0) {
@@ -283,9 +326,9 @@ class RTPSender(
     }
 
     private fun sendSingleNALUPacket(source: ByteArray, offset: Int, size: Int, marker: Boolean) {
-        writeRTPHeader(rtpBuffer, marker)
-        System.arraycopy(source, offset, rtpBuffer, 12, size)
-        sendPacket(rtpBuffer, 12 + size)
+        val h = writeRTPHeader(rtpBuffer, marker)
+        System.arraycopy(source, offset, rtpBuffer, h, size)
+        sendPacket(rtpBuffer, h, size)
     }
 
     private fun sendFUAPackets(source: ByteArray, offset: Int, size: Int, marker: Boolean): Int {
@@ -330,30 +373,30 @@ class RTPSender(
             val chunkSize = minOf(maxPacketSize - fuOverhead, remaining)
             val lastPacket = (currentOffset + chunkSize) >= endOffset
 
-            writeRTPHeader(rtpBuffer, lastPacket && marker)
+            val h = writeRTPHeader(rtpBuffer, lastPacket && marker)
 
             if (isH265) {
                 // H.265 FU: PayloadHdr(2) + FU header(1) + payload
-                rtpBuffer[12] = fuIndicator.toByte()
-                rtpBuffer[13] = fuPayloadHdrByte2.toByte()
-                rtpBuffer[14] = when {
+                rtpBuffer[h] = fuIndicator.toByte()
+                rtpBuffer[h + 1] = fuPayloadHdrByte2.toByte()
+                rtpBuffer[h + 2] = when {
                     firstPacket -> fuHeaderStart.toByte()
                     lastPacket -> fuHeaderEnd.toByte()
                     else -> fuHeaderMid.toByte()
                 }
-                System.arraycopy(source, currentOffset, rtpBuffer, 15, chunkSize)
+                System.arraycopy(source, currentOffset, rtpBuffer, h + 3, chunkSize)
             } else {
                 // H.264 FU-A: indicator(1) + FU header(1) + payload
-                rtpBuffer[12] = fuIndicator.toByte()
-                rtpBuffer[13] = when {
+                rtpBuffer[h] = fuIndicator.toByte()
+                rtpBuffer[h + 1] = when {
                     firstPacket -> fuHeaderStart.toByte()
                     lastPacket -> fuHeaderEnd.toByte()
                     else -> fuHeaderMid.toByte()
                 }
-                System.arraycopy(source, currentOffset, rtpBuffer, 14, chunkSize)
+                System.arraycopy(source, currentOffset, rtpBuffer, h + 2, chunkSize)
             }
 
-            sendPacket(rtpBuffer, 12 + fuOverhead + chunkSize)
+            sendPacket(rtpBuffer, h, fuOverhead + chunkSize)
 
             currentOffset += chunkSize
             firstPacket = false
@@ -370,14 +413,14 @@ class RTPSender(
         val ppsData = extractNAL(pps)
 
         val totalNalSize = 2 + spsData.size + 2 + ppsData.size
-        if (12 + 1 + totalNalSize > rtpBuffer.size) {
+        if (MAX_HEADER + 1 + totalNalSize > rtpBuffer.size) {
             Log.w(tag, "SPS/PPS too large for STAP-A: $totalNalSize")
             return false
         }
 
-        writeRTPHeader(rtpBuffer, false)
-        rtpBuffer[12] = 0x78.toByte() // STAP-A: NRI=3(0x60) | type=24(0x18)
-        var pos = 13
+        val h = writeRTPHeader(rtpBuffer, false)
+        rtpBuffer[h] = 0x78.toByte() // STAP-A: NRI=3(0x60) | type=24(0x18)
+        var pos = h + 1
         rtpBuffer[pos++] = (spsData.size shr 8).toByte()
         rtpBuffer[pos++] = (spsData.size and 0xFF).toByte()
         System.arraycopy(spsData, 0, rtpBuffer, pos, spsData.size)
@@ -387,7 +430,7 @@ class RTPSender(
         System.arraycopy(ppsData, 0, rtpBuffer, pos, ppsData.size)
         pos += ppsData.size
 
-        sendPacket(rtpBuffer, pos)
+        sendPacket(rtpBuffer, h, pos - h)
         Log.d(tag, "Sent STAP-A: SPS=${spsData.size}, PPS=${ppsData.size}")
         return true
     }
@@ -403,16 +446,16 @@ class RTPSender(
         val ppsData = extractNAL(pps)
 
         val totalSize = 2 + vpsData.size + 2 + spsData.size + 2 + ppsData.size
-        if (12 + 2 + totalSize > rtpBuffer.size) {
+        if (MAX_HEADER + 2 + totalSize > rtpBuffer.size) {
             Log.w(tag, "VPS/SPS/PPS too large: $totalSize")
             return false
         }
 
-        writeRTPHeader(rtpBuffer, false)
+        val h = writeRTPHeader(rtpBuffer, false)
         // AP payload header (2 bytes): type 48 << 1 = 0x60, layer_id=0, tid+1=1
-        rtpBuffer[12] = 0x60.toByte()
-        rtpBuffer[13] = 0x01.toByte()
-        var pos = 14
+        rtpBuffer[h] = 0x60.toByte()
+        rtpBuffer[h + 1] = 0x01.toByte()
+        var pos = h + 2
         // VPS
         rtpBuffer[pos++] = (vpsData.size shr 8).toByte()
         rtpBuffer[pos++] = (vpsData.size and 0xFF).toByte()
@@ -429,7 +472,7 @@ class RTPSender(
         System.arraycopy(ppsData, 0, rtpBuffer, pos, ppsData.size)
         pos += ppsData.size
 
-        sendPacket(rtpBuffer, pos)
+        sendPacket(rtpBuffer, h, pos - h)
         Log.d(tag, "Sent H.265 AP: VPS=${vpsData.size}, SPS=${spsData.size}, PPS=${ppsData.size}")
         return true
     }
@@ -445,8 +488,11 @@ class RTPSender(
         return data
     }
 
-    private fun writeRTPHeader(packet: ByteArray, marker: Boolean) {
-        packet[0] = 0x80.toByte()
+    /** Writes the RTP header, with the capture time on a frame's first packet. Returns its size. */
+    private fun writeRTPHeader(packet: ByteArray, marker: Boolean): Int {
+        val stamp = pendingStamp
+        pendingStamp = null
+        packet[0] = (if (stamp != null) 0x90 else 0x80).toByte() // V=2, X if there is an extension
         val payloadType = 96
         packet[1] = ((if (marker) 0x80 else 0x00) or (payloadType and 0x7F)).toByte()
 
@@ -463,12 +509,16 @@ class RTPSender(
         packet[9] = ((ssrc shr 16) and 0xFF).toByte()
         packet[10] = ((ssrc shr 8) and 0xFF).toByte()
         packet[11] = (ssrc and 0xFF).toByte()
+        if (stamp == null) return 12
+        NetworkTime.writeExtension(packet, 12, stamp)
+        return MAX_HEADER
     }
 
-    private fun sendPacket(data: ByteArray, length: Int) {
+    private fun sendPacket(data: ByteArray, header: Int, payload: Int) {
+        val length = header + payload
         try {
             if (isTcp) {
-                sendInterleaved(data, length)
+                sendInterleaved(data, length, tcpChannel)
             } else {
                 if (rtpPacket == null) {
                     rtpPacket = DatagramPacket(data, length, clientAddress, clientPort)
@@ -477,13 +527,17 @@ class RTPSender(
                 }
                 socket?.send(rtpPacket)
             }
-            rtcpSender?.reportPacket(length)
+            framePackets++
+            frameOctets += payload
+            windowBytes += length
         } catch (e: Exception) {
+            // Over TCP a failed write means the connection is gone and the framing is broken
+            if (isTcp) throw e
             Log.w(tag, "Send error: ${e.message}")
         }
     }
 
-    private fun sendInterleaved(data: ByteArray, length: Int) {
+    private fun sendInterleaved(data: ByteArray, length: Int, channel: Int) {
         // Batch TCP interleaved writes to reduce system calls
         val headerLen = 4
         val totalLen = headerLen + length
@@ -491,7 +545,7 @@ class RTPSender(
             flushTcpBatch()
         }
         tcpBatchBuffer[tcpBatchLen] = 0x24.toByte()
-        tcpBatchBuffer[tcpBatchLen + 1] = tcpChannel.toByte()
+        tcpBatchBuffer[tcpBatchLen + 1] = channel.toByte()
         tcpBatchBuffer[tcpBatchLen + 2] = (length shr 8).toByte()
         tcpBatchBuffer[tcpBatchLen + 3] = (length and 0xFF).toByte()
         System.arraycopy(data, 0, tcpBatchBuffer, tcpBatchLen + headerLen, length)
@@ -514,5 +568,10 @@ class RTPSender(
             }
             tcpBatchLen = 0
         }
+    }
+
+    private companion object {
+        /** RTP header plus the capture-time extension. Still fits a 1500-byte MTU with a full payload. */
+        const val MAX_HEADER = 12 + NetworkTime.EXTENSION_BYTES
     }
 }

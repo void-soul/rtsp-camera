@@ -250,6 +250,14 @@ func checkSync() {
     let jump = ClockSample(time: 260, offset: -0.1, delay: 0.002)
     fit.update(Array(repeating: jump, count: 5), now: 260, live: true)
     precondition(fit.offset(at: 260) == old && fit.offset(at: 261) > old - 0.002)
+    // The host clock stands still while the phone sleeps: a step, not oscillator drift.
+    let drift = fit.drift
+    for i in 1...6 {
+        let t = 260 + Double(i * 10)
+        let woke = ClockSample(time: t, offset: 3600, delay: 0.002)
+        fit.update(Array(repeating: woke, count: 5), now: t, live: false)
+        precondition(abs(fit.offset(at: t) - 3600) < 1e-6 && abs(fit.drift) <= abs(drift) + 1e-9)
+    }
     for rate: UInt32 in [90000,44100] {
         var reports = SenderReports()
         let report = reports.record(count: 2, payload: 50, ssrc: 7, timestamp: .max, rate: rate,

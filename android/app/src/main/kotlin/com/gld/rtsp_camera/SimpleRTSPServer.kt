@@ -1,10 +1,12 @@
 package com.gld.rtsp_camera
 
 import android.util.Log
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.io.OutputStream
 import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -18,13 +20,44 @@ class SimpleRTSPServer(
     private val videoProvider: H264FrameProvider,
     private val audioProvider: AudioFrameProvider,
     private val audioEnabled: Boolean,
-    private val videoCodec: String = "h264"
+    private val videoCodec: String = "h264",
+    /** Listen only on this address; null = all interfaces. */
+    private val bindAddress: String? = null,
+    /** Set while multi-camera sync is on: announce the ID and the capture-time extension in the SDP. */
+    private val cameraID: String? = null
 ) {
     companion object {
         /** A session with no RTSP request, RTCP report or successful TCP write for this long is considered dead. */
         const val STALE_SESSION_MS = 60_000L
         /** Advertised in the Session header so clients send keep-alives in time (RFC 2326 §12.37). */
         const val SESSION_TIMEOUT_S = 60
+        private const val MAX_LINE = 8192
+        private const val MAX_BODY = 64 * 1024
+
+        /** One RTSP header line without its line end; null at end of stream. */
+        fun readLine(input: InputStream): String? {
+            val line = ByteArrayOutputStream(128)
+            while (true) {
+                val c = input.read()
+                if (c < 0) return null
+                if (c == '\n'.code) break
+                if (line.size() >= MAX_LINE) throw java.io.IOException("RTSP line too long")
+                line.write(c)
+            }
+            return line.toString("UTF-8").removeSuffix("\r")
+        }
+
+        /** Reads up to [length] bytes, fewer only at end of stream. */
+        fun readBytes(input: InputStream, length: Int): ByteArray? {
+            val data = ByteArray(length)
+            var read = 0
+            while (read < length) {
+                val n = input.read(data, read, length - read)
+                if (n < 0) return null
+                read += n
+            }
+            return data
+        }
     }
 
     private val tag = "SimpleRTSPServer"
@@ -35,7 +68,10 @@ class SimpleRTSPServer(
     // 动态端口分配计数器，从 50000 开始
     private val nextRtpPort = AtomicInteger(50000)
 
-    // Session 回调: 包含预创建的 RTP/RTCP Socket 及协商后的 TCP 通道号
+    /** Receiver Report of a TCP client, in 1/256 lost. UDP reports arrive at the RTP sender. */
+    @Volatile var onPacketLoss: ((fractionLost: Int) -> Unit)? = null
+
+    // Session 回调: 包含预创建的 RTP/RTCP Socket 及协商后的 TCP 通道号 (audioTcpChannel < 0: 无音频)
     private var onSessionPlay: ((address: java.net.InetAddress, videoPort: Int, audioPort: Int, videoSocket: DatagramSocket?, audioSocket: DatagramSocket?, videoRtcpSocket: DatagramSocket?, audioRtcpSocket: DatagramSocket?, tcpOutputStream: OutputStream?, videoTcpChannel: Int, audioTcpChannel: Int) -> Unit)? = null
     private var onStartStreaming: (() -> Unit)? = null
     private var onStopStreaming: (() -> Unit)? = null
@@ -75,7 +111,8 @@ class SimpleRTSPServer(
                 // SO_REUSEADDR must be set before bind, otherwise a quick stop/start fails with EADDRINUSE
                 ServerSocket().apply {
                     reuseAddress = true
-                    bind(InetSocketAddress(port))
+                    bind(if (bindAddress == null) InetSocketAddress(port)
+                         else InetSocketAddress(InetAddress.getByName(bindAddress), port))
                 }
             } catch (e: Exception) {
                 Log.e(tag, "Cannot listen on port $port", e)
@@ -145,15 +182,15 @@ class SimpleRTSPServer(
         Thread({
             try {
                 client.soTimeout = 2000
-                val reader = client.getInputStream().bufferedReader()
+                val input = BufferedInputStream(client.getInputStream())
                 var cseq = "0"
                 while (true) {
-                    val line = reader.readLine() ?: break
+                    val line = readLine(input) ?: break
                     if (line.isEmpty()) break
                     if (line.startsWith("CSeq:", ignoreCase = true)) cseq = line.substring(5).trim()
                 }
                 val out = client.getOutputStream()
-                out.write("RTSP/1.0 453 Not Enough Bandwidth\r\nCSeq: $cseq\r\n\r\n".toByteArray())
+                out.write("RTSP/1.0 453 Not Enough Bandwidth\r\nCSeq: $cseq\r\nConnection: close\r\n\r\n".toByteArray())
                 out.flush()
             } catch (_: Exception) {
             } finally {
@@ -233,6 +270,8 @@ class SimpleRTSPServer(
 
         // TCP interleaved 状态
         private var useTcp = false
+        private var videoReady = false
+        private var audioReady = false
         private var videoTcpChannel = 0
         private var audioTcpChannel = 2
 
@@ -241,10 +280,10 @@ class SimpleRTSPServer(
 
         fun handle() {
             try {
-                val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
+                val input = BufferedInputStream(socket.getInputStream())
                 val output = socket.getOutputStream()
                 while (running.get() && !socket.isClosed) {
-                    val request = readRequest(reader) ?: break
+                    val request = readRequest(input) ?: break
                     lastActivityMs = System.currentTimeMillis()
                     val response = processRequest(request)
                     if (!socket.isClosed) {
@@ -267,15 +306,39 @@ class SimpleRTSPServer(
             }
         }
 
-        private fun readRequest(reader: BufferedReader): String? {
+        /** Binary RTCP from a TCP client: '$', channel, 16-bit length, packet. */
+        private fun readInterleaved(input: InputStream): Boolean {
+            val header = readBytes(input, 3) ?: return false
+            val length = ((header[1].toInt() and 0xFF) shl 8) or (header[2].toInt() and 0xFF)
+            val data = readBytes(input, length) ?: return false
+            lastActivityMs = System.currentTimeMillis()
+            if (isPlaying && (header[0].toInt() and 0xFF) == videoTcpChannel + 1) {
+                RTCPSender.fractionLost(data, 0, length)?.let { onPacketLoss?.invoke(it) }
+            }
+            return true
+        }
+
+        private fun readRequest(input: InputStream): String? {
             val lines = mutableListOf<String>()
             var contentLength = 0
             while (true) {
-                val line = reader.readLine() ?: return null
+                if (lines.isEmpty()) {
+                    // RTCP and requests share the connection; only the first byte tells them apart
+                    input.mark(1)
+                    val first = input.read()
+                    if (first < 0) return null
+                    if (first == '$'.code) {
+                        if (!readInterleaved(input)) return null
+                        continue
+                    }
+                    input.reset()
+                }
+                val line = readLine(input) ?: return null
                 if (line.isEmpty()) {
                     if (lines.isEmpty()) continue // tolerate stray CRLF between requests
                     break
                 }
+                if (lines.size >= 100) throw java.io.IOException("Too many RTSP headers")
                 lines.add(line)
                 if (line.startsWith("CSeq:", ignoreCase = true)) {
                     cSeq = line.substringAfter(":").trim().toIntOrNull() ?: 0
@@ -284,15 +347,8 @@ class SimpleRTSPServer(
                 }
             }
             // Consume a request body (e.g. GET_PARAMETER/SET_PARAMETER) so it is not parsed as the next request
-            if (contentLength > 0) {
-                val body = CharArray(contentLength)
-                var read = 0
-                while (read < contentLength) {
-                    val n = reader.read(body, read, contentLength - read)
-                    if (n < 0) return null
-                    read += n
-                }
-            }
+            if (contentLength > MAX_BODY) throw java.io.IOException("RTSP body too large")
+            if (contentLength > 0) readBytes(input, contentLength) ?: return null
             return lines.joinToString("\r\n")
         }
 
@@ -312,78 +368,18 @@ class SimpleRTSPServer(
                     val sdp = buildSDP()
                     buildResponse("200 OK", "Content-Base: rtsp://${socket.localAddress.hostAddress}:$port$path/\r\nContent-Type: application/sdp\r\nContent-Length: ${sdp.toByteArray().size}", sdp)
                 }
-                "SETUP" -> {
-                    val transport = lines.find { it.startsWith("Transport:", true) } ?: ""
-                    val isTcpRequest = transport.contains("TCP", ignoreCase = true) || transport.contains("interleaved", ignoreCase = true)
-                    val portMatch = Regex("client_port=(\\d+)(?:-(\\d+))?").find(transport)
-                    val rtpPort = portMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
-
-                    if (isTcpRequest) {
-                        if (!useTcp) {
-                            useTcp = true
-                            onTransportNegotiated?.invoke("TCP")
-                        }
-                        // If we were already playing over UDP, allow re-PLAY with new transport
-                        if (isPlaying) isPlaying = false
-                        // Parse interleaved channels from Transport header, default to 0-1 for video, 2-3 for audio
-                        val interleavedMatch = Regex("interleaved=(\\d+)(?:-(\\d+))?").find(transport)
-                        if (interleavedMatch != null && url.contains("track0")) {
-                            videoTcpChannel = interleavedMatch.groupValues[1].toInt()
-                        } else if (interleavedMatch != null && url.contains("track1")) {
-                            audioTcpChannel = interleavedMatch.groupValues[1].toInt()
-                        }
-                    } else if (!useTcp) {
-                        // Only invoke UDP callback if we haven't already negotiated TCP
-                        onTransportNegotiated?.invoke("UDP")
-                    }
-
-                    var serverPortRange: String? = null
-                    if (url.contains("track0")) {
-                        clientVideoPort = rtpPort
-                        if (!useTcp) {
-                            // A repeated SETUP replaces the previous sockets instead of leaking them
-                            closeQuietly(videoRtpSocket, videoRtcpSocket)
-                            val pair = openRtpSocketPair()
-                            videoRtpSocket = pair?.first
-                            videoRtcpSocket = pair?.second
-                            if (pair != null) {
-                                serverPortRange = "${pair.first.localPort}-${pair.second.localPort}"
-                                Log.d(tag, "Video SETUP: client port $rtpPort, server port $serverPortRange")
-                            }
-                        }
-                    } else if (url.contains("track1")) {
-                        clientAudioPort = rtpPort
-                        if (!useTcp) {
-                            closeQuietly(audioRtpSocket, audioRtcpSocket)
-                            val pair = openRtpSocketPair()
-                            audioRtpSocket = pair?.first
-                            audioRtcpSocket = pair?.second
-                            if (pair != null) {
-                                serverPortRange = "${pair.first.localPort}-${pair.second.localPort}"
-                                Log.d(tag, "Audio SETUP: client port $rtpPort, server port $serverPortRange")
-                            }
-                        }
-                    }
-
-                    if (useTcp) {
-                        val ch = if (url.contains("track0")) videoTcpChannel else audioTcpChannel
-                        buildResponse("200 OK", "Transport: RTP/AVP/TCP;unicast;interleaved=$ch-${ch+1}\r\nSession: $rtspSessionId;timeout=$SESSION_TIMEOUT_S")
-                    } else if (serverPortRange == null) {
-                        Log.e(tag, "No free UDP port pair for SETUP $url")
-                        buildResponse("500 Internal Server Error", "Session: $rtspSessionId")
-                    } else {
-                        buildResponse("200 OK", "Transport: RTP/AVP;unicast;client_port=$rtpPort-${rtpPort+1};server_port=$serverPortRange\r\nSession: $rtspSessionId;timeout=$SESSION_TIMEOUT_S")
-                    }
-                }
+                "SETUP" -> setup(url.removeSuffix("/").endsWith("/track1"),
+                    lines.find { it.startsWith("Transport:", true) } ?: "")
                 "PLAY" -> {
+                    if (!videoReady) return buildResponse("455 Method Not Valid in This State", "Session: $rtspSessionId")
                     if (!isPlaying) {
                         isPlaying = true
                         val address = socket.inetAddress
                         if (useTcp) {
-                            Log.d(tag, "PLAY TCP: videoCh=$videoTcpChannel, audioCh=$audioTcpChannel")
                             val out = socket.getOutputStream()
                             val vCh = videoTcpChannel
-                            val aCh = audioTcpChannel
+                            val aCh = if (audioReady) audioTcpChannel else -1
+                            Log.d(tag, "PLAY TCP: videoCh=$vCh, audioCh=$aCh")
                             afterResponse = { onSessionPlay?.invoke(address, 0, 0, null, null, null, null, out, vCh, aCh) }
                         } else {
                             Log.d(tag, "PLAY UDP: vPort=$clientVideoPort, aPort=$clientAudioPort")
@@ -393,7 +389,7 @@ class SimpleRTSPServer(
                             val vP = clientVideoPort; val aP = clientAudioPort
                             videoRtpSocket = null; audioRtpSocket = null
                             videoRtcpSocket = null; audioRtcpSocket = null
-                            afterResponse = { onSessionPlay?.invoke(address, vP, aP, vS, aS, vR, aR, null, 0, 2) }
+                            afterResponse = { onSessionPlay?.invoke(address, vP, aP, vS, aS, vR, aR, null, 0, -1) }
                         }
                     }
                     buildResponse("200 OK", "Session: $rtspSessionId\r\nRange: npt=0.000-")
@@ -408,6 +404,56 @@ class SimpleRTSPServer(
                 else -> buildResponse("405 Method Not Allowed", "Allow: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER")
             }
         }
+
+        /** Anything that is not the audio track is video, so a SETUP on the bare stream URL works. */
+        private fun setup(audio: Boolean, transport: String): String {
+            if (audio && !audioEnabled) return buildResponse("404 Not Found", "")
+            val tcp = transport.contains("TCP", ignoreCase = true) || transport.contains("interleaved", ignoreCase = true)
+            // A new SETUP after PLAY starts over, possibly with another transport
+            if (isPlaying) {
+                isPlaying = false
+                videoReady = false
+                audioReady = false
+            }
+            // Both tracks of a session have to use the same transport
+            if ((if (audio) videoReady else audioReady) && tcp != useTcp) return unsupportedTransport()
+
+            if (tcp) {
+                val match = Regex("interleaved=(\\d+)").find(transport)
+                val channel = if (match != null) match.groupValues[1].toIntOrNull() ?: -1 else if (audio) 2 else 0
+                if (channel !in 0..254) return unsupportedTransport()
+                closeQuietly(videoRtpSocket, videoRtcpSocket, audioRtpSocket, audioRtcpSocket)
+                videoRtpSocket = null; videoRtcpSocket = null; audioRtpSocket = null; audioRtcpSocket = null
+                if (audio) { audioTcpChannel = channel; audioReady = true } else { videoTcpChannel = channel; videoReady = true }
+                useTcp = true
+                onTransportNegotiated?.invoke("TCP")
+                return buildResponse("200 OK", "Transport: RTP/AVP/TCP;unicast;interleaved=$channel-${channel + 1}\r\nSession: $rtspSessionId;timeout=$SESSION_TIMEOUT_S")
+            }
+
+            val rtpPort = Regex("client_port=(\\d+)").find(transport)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            if (rtpPort !in 1..65534) return unsupportedTransport()
+            // A repeated SETUP replaces the previous sockets instead of leaking them
+            if (audio) closeQuietly(audioRtpSocket, audioRtcpSocket) else closeQuietly(videoRtpSocket, videoRtcpSocket)
+            val pair = openRtpSocketPair()
+            if (audio) {
+                audioRtpSocket = pair?.first; audioRtcpSocket = pair?.second
+                clientAudioPort = rtpPort; audioReady = pair != null
+            } else {
+                videoRtpSocket = pair?.first; videoRtcpSocket = pair?.second
+                clientVideoPort = rtpPort; videoReady = pair != null
+            }
+            if (pair == null) {
+                Log.e(tag, "No free UDP port pair for SETUP")
+                return buildResponse("500 Internal Server Error", "Session: $rtspSessionId")
+            }
+            useTcp = false
+            onTransportNegotiated?.invoke("UDP")
+            val serverPorts = "${pair.first.localPort}-${pair.second.localPort}"
+            Log.d(tag, "${if (audio) "Audio" else "Video"} SETUP: client port $rtpPort, server ports $serverPorts")
+            return buildResponse("200 OK", "Transport: RTP/AVP;unicast;client_port=$rtpPort-${rtpPort + 1};server_port=$serverPorts\r\nSession: $rtspSessionId;timeout=$SESSION_TIMEOUT_S")
+        }
+
+        private fun unsupportedTransport(): String = buildResponse("461 Unsupported Transport", "")
 
         private fun buildSDP(): String {
             val sps = videoProvider.getSPS()
@@ -454,10 +500,14 @@ class SimpleRTSPServer(
                 ""
             }
 
+            val syncLines = if (cameraID == null) "" else
+                "a=extmap:1 urn:ietf:params:rtp-hdrext:ntp-64\r\na=x-camera-id:$cameraID\r\n"
+
             return "v=0\r\n" +
                    "o=- 0 0 IN IP4 $ip\r\ns=RTSP Camera\r\nc=IN IP4 0.0.0.0\r\nt=0 0\r\n" +
                    "a=range:npt=now-\r\n" +
                    videoSection +
+                   syncLines +
                    audioSection
         }
 
@@ -473,7 +523,8 @@ class SimpleRTSPServer(
         }
 
         private fun buildResponse(s: String, h: String, b: String = ""): String {
-            return "RTSP/1.0 $s\r\nCSeq: $cSeq\r\n$h\r\n\r\n$b"
+            val headers = if (h.isEmpty()) "" else "$h\r\n"
+            return "RTSP/1.0 $s\r\nCSeq: $cSeq\r\n$headers\r\n$b"
         }
 
         private fun closeQuietly(vararg sockets: DatagramSocket?) {

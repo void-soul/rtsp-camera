@@ -239,6 +239,19 @@ jobs:
           path: dist/*.ipa
           if-no-files-found: error
 
+  # Encoder, queue, clock and policy checks on the Mac itself. Kept apart from the app build
+  # so that a quirk of the runner's virtual GPU cannot block a release.
+  test-ios:
+    name: iOS core tests
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run checks
+        run: bash ios/Tests/run.sh
+
   release:
     name: Create Release
     needs: [ build-android, build-ios ]
