@@ -2,6 +2,7 @@ package com.gld.rtsp_camera
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.SystemClock
 import android.util.Log
 import androidx.preference.PreferenceManager
 import org.json.JSONObject
@@ -12,7 +13,6 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
@@ -41,8 +41,8 @@ class SyncStatus(
 }
 
 /**
- * Multi-camera sync: follows the NTP clock of a PC on the LAN and can be controlled over HTTP
- * (port 9124). Protocol and behaviour match the iOS app, see ios/SYNC.md.
+ * Lets the PC set this phone's clock or NTP server over HTTP (port 9124). There is nothing to
+ * configure on the phone. Protocol and behaviour match the iOS app, see ios/SYNC.md.
  */
 object SyncService {
     private const val TAG = "SyncService"
@@ -50,11 +50,13 @@ object SyncService {
 
     private lateinit var prefs: SharedPreferences
     var cameraID = ""; private set
-    var enabled = false; private set
-    var source = ""; private set
-    var port = 123; private set
-    /** Bearer token for the HTTP control; empty while it is off. Never stored. */
-    var token = ""; private set
+    /** NTP server on the LAN; empty while the PC has not set one. */
+    private var source = ""
+    private var port = 123
+    /** Set while the PC has set the time itself instead of an NTP server. */
+    private var manual: ManualTime? = null
+
+    private class ManualTime(val time: Double, val slept: Long)
 
     private var running = false
     private var poller: Poller? = null
@@ -70,9 +72,6 @@ object SyncService {
             (b[0] == 172 && b[1] in 16..31) || (b[0] == 169 && b[1] == 254)
     }
 
-    fun isValidID(id: String): Boolean =
-        id.length in 1..32 && id.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '_' || it == '-' }
-
     @Synchronized
     fun init(context: Context) {
         if (::prefs.isInitialized) return
@@ -80,18 +79,19 @@ object SyncService {
         cameraID = prefs.getString("camera_id", null)
             ?: ("CAM-" + UUID.randomUUID().toString().take(6).uppercase(java.util.Locale.ROOT))
                 .also { prefs.edit().putString("camera_id", it).apply() }
-        enabled = prefs.getBoolean("sync_enabled", false)
-        source = prefs.getString("sync_source", "") ?: ""
+        val saved = if (prefs.getBoolean("sync_enabled", false)) prefs.getString("sync_source", "") ?: "" else ""
+        source = if (isLocal(saved)) saved else ""
         port = prefs.getInt("sync_port", 123).let { if (it in 1..65535) it else 123 }
+        SyncClock.synced = source.isNotEmpty()
     }
 
-    /** App in the foreground: resume polling and the HTTP control. */
+    /** App in the foreground: follow the NTP server and accept requests from the PC. */
     @Synchronized
     fun resume() {
         if (running) return
         running = true
         startPoller()
-        startHttp()
+        http = ControlServer().also { it.start() }
     }
 
     /** App in the background without a stream: no sockets, no polling. */
@@ -102,40 +102,26 @@ object SyncService {
         http?.stop(); http = null
     }
 
+    /** Sample now. False without a server, while sampling, or if it last started under 3 s ago. */
     @Synchronized
-    fun configure(id: String, enabled: Boolean, source: String, port: Int, httpOn: Boolean): Boolean {
-        if (!isValidID(id) || port !in 1..65535 || (enabled && source.isNotEmpty() && !isLocal(source))) return false
-        val changed = this.enabled != enabled || this.source != source || this.port != port
-        cameraID = id
-        this.enabled = enabled
-        this.source = source
-        this.port = port
-        prefs.edit().putString("camera_id", id).putBoolean("sync_enabled", enabled)
-            .putString("sync_source", source).putInt("sync_port", port).apply()
-        if (httpOn == token.isEmpty() || (httpOn && http?.ready != true)) {
-            http?.stop(); http = null
-            token = if (!httpOn) "" else token.ifEmpty { UUID.randomUUID().toString() }
-            if (running) startHttp()
-        }
-        if (changed) {
-            poller?.cancel(); poller = null
-            SyncClock.reset()
-            if (running) startPoller()
-        }
-        return true
-    }
-
-    /** Sample now. False if sync is off, already sampling, or it last started under 3 s ago. */
-    @Synchronized
-    fun resync(): Boolean = poller?.request() ?: false
+    private fun resync(): Boolean = poller?.request() ?: false
 
     @Synchronized
     fun status(): SyncStatus {
-        val server = "$source:$port"
+        val server = if (source.isEmpty()) "" else "$source:$port"
         val ready = http?.ready == true
         val error = http?.error
-        if (!enabled) return SyncStatus(cameraID, "off", server, null, null, null, null, null, 0, ready, error)
         val now = SyncClock.now()
+        val set = manual
+        if (set != null && abs(sleptMs() - set.slept) > 50) {
+            // Slept since: the time that was set no longer holds, and nothing corrects it.
+            manual = null
+            SyncClock.synced = false
+        } else if (set != null) {
+            val offset = SyncClock.read { it.offset(now) }
+            return SyncStatus(cameraID, "manual", server, offset * 1000, null, null, null, max(0.0, now - set.time), 0, ready, error)
+        }
+        if (source.isEmpty()) return SyncStatus(cameraID, "off", server, null, null, null, null, null, 0, ready, error)
         return SyncClock.read { fit ->
             val sample = fit.points.lastOrNull()
             if (sample == null) {
@@ -158,40 +144,64 @@ object SyncService {
     }
 
     private fun startPoller() {
-        if (!enabled || !isLocal(source)) return
+        if (source.isEmpty()) return
         poller = Poller(source, port).also { it.start() }
     }
 
-    private fun startHttp() {
-        if (token.isEmpty()) return
-        http = ControlServer(token).also { it.start() }
-    }
+    /** Milliseconds spent asleep since boot. The media clock stands still meanwhile. */
+    private fun sleptMs(): Long = SystemClock.elapsedRealtime() - System.nanoTime() / 1_000_000
 
-    /** PUT /v1/ntp. Keeps the current offset and slews to the new server. */
+    /** PUT /v1/ntp. Without a host, the PC that sent the request is the server. */
     @Synchronized
-    private fun changeSource(body: ByteArray): String {
-        val host: String
-        val newPort: Int
-        try {
-            val json = JSONObject(String(body, Charsets.UTF_8))
-            host = json.getString("host")
-            newPort = if (json.isNull("port")) 123 else json.getInt("port")
-        } catch (e: Exception) {
-            return "400 Bad Request"
+    private fun changeSource(body: ByteArray, caller: String): String {
+        val config = NtpRequest.parse(body, caller) ?: return "400 Bad Request"
+        if (!running) return "409 Conflict"
+        if (!config.enabled) {
+            if (source.isEmpty()) return "200 OK"
+            poller?.cancel(); poller = null
+            save("", port)
+            SyncClock.synced = false
+            SyncClock.reset()
+            return "200 OK"
         }
-        if (!isLocal(host) || newPort !in 1..65535) return "400 Bad Request"
-        if (!enabled || !running) return "409 Conflict"
-        if (source == host && port == newPort) return "200 OK"
+        if (source == config.host && port == config.port) return "200 OK"
         val now = SyncClock.now()
         if (now - lastChange < 3) return "429 Too Many Requests"
         lastChange = now
         poller?.cancel()
-        source = host
-        port = newPort
-        prefs.edit().putString("sync_source", host).putInt("sync_port", newPort).apply()
+        manual = null
+        save(config.host, config.port)
+        // Keeps the current offset and slews to the new server
         SyncClock.changeSource()
+        SyncClock.synced = true
         startPoller()
         return "202 Accepted"
+    }
+
+    private fun save(host: String, newPort: Int) {
+        source = host
+        port = newPort
+        prefs.edit().putBoolean("sync_enabled", host.isNotEmpty())
+            .putString("sync_source", host).putInt("sync_port", newPort).apply()
+    }
+
+    /** PUT /v1/time. Refused while an NTP server is in charge, which would undo it. */
+    @Synchronized
+    private fun setTime(body: ByteArray, received: Double): String {
+        val unix = parseTime(body) ?: return "400 Bad Request"
+        if (source.isNotEmpty()) return "409 Conflict"
+        SyncClock.set(unix, received)
+        manual = ManualTime(received, sleptMs())
+        SyncClock.synced = true
+        return "200 OK"
+    }
+
+    /** Seconds since 1970 from {"unixMS": …}; null unless it is a plausible date (2020–2100). */
+    fun parseTime(body: ByteArray): Double? = try {
+        JSONObject(String(body, Charsets.UTF_8)).getDouble("unixMS")
+            .takeIf { it in 1_577_836_800_000.0..4_102_444_800_000.0 }?.div(1000)
+    } catch (e: Exception) {
+        null
     }
 
     @Synchronized
@@ -278,7 +288,7 @@ object SyncService {
         }
     }
 
-    private class ControlServer(private val token: String) {
+    private class ControlServer {
         @Volatile var ready = false; private set
         @Volatile var error: String? = null; private set
         @Volatile private var stopped = false
@@ -287,22 +297,24 @@ object SyncService {
 
         fun start() {
             Thread({
-                try {
-                    val socket = ServerSocket()
-                    listener = socket
-                    socket.reuseAddress = true
-                    socket.bind(InetSocketAddress(HTTP_PORT))
-                    if (stopped) { socket.close(); return@Thread }
-                    ready = true
-                    while (!stopped) accept(socket.accept())
-                } catch (e: Exception) {
-                    if (!stopped) {
-                        Log.w(TAG, "HTTP control unavailable", e)
-                        error = e.message ?: e.javaClass.simpleName
+                while (!stopped) {
+                    try {
+                        ServerSocket().use { socket ->
+                            listener = socket
+                            socket.reuseAddress = true
+                            socket.bind(InetSocketAddress(HTTP_PORT))
+                            error = null
+                            ready = true
+                            while (!stopped) accept(socket.accept())
+                        }
+                    } catch (e: Exception) {
+                        if (!stopped) {
+                            Log.w(TAG, "HTTP control unavailable", e)
+                            error = e.message ?: e.javaClass.simpleName
+                        }
                     }
-                } finally {
                     ready = false
-                    try { listener?.close() } catch (_: Exception) {}
+                    if (!stopped) Thread.sleep(5000) // port in use: try again
                 }
             }, "SyncHttp").apply { isDaemon = true }.start()
         }
@@ -320,7 +332,7 @@ object SyncService {
             }
             clients.incrementAndGet()
             Thread({
-                try { serve(client) } catch (_: Exception) {
+                try { serve(client, address.hostAddress ?: "") } catch (_: Exception) {
                 } finally {
                     try { client.close() } catch (_: Exception) {}
                     clients.decrementAndGet()
@@ -328,7 +340,7 @@ object SyncService {
             }, "SyncHttpClient").apply { isDaemon = true }.start()
         }
 
-        private fun serve(client: Socket) {
+        private fun serve(client: Socket, caller: String) {
             val deadline = System.nanoTime() + 3_000_000_000L
             val input = client.getInputStream()
             val buffer = ByteArray(ControlRequest.MAX_BYTES)
@@ -343,15 +355,14 @@ object SyncService {
                 length += n
                 request = ControlRequest.parse(buffer, length)
             }
+            val received = SyncClock.now()
             var body = "{}"
-            val code = when {
-                stopped || !MessageDigest.isEqual("Bearer $token".toByteArray(), request.authorization.toByteArray()) ->
-                    "401 Unauthorized"
-                request.line == "GET /v1/status HTTP/1.1" -> { body = status().toJson(); "200 OK" }
-                request.line == ControlRequest.PUT_NTP ->
-                    request.body?.let { changeSource(it) } ?: "400 Bad Request"
-                request.line == "POST /v1/sync HTTP/1.1" ->
-                    if (!enabled || source.isEmpty()) "409 Conflict"
+            val code = when (request.line) {
+                "GET /v1/status HTTP/1.1" -> { body = status().toJson(); "200 OK" }
+                ControlRequest.PUT_NTP -> request.body?.let { changeSource(it, caller) } ?: "400 Bad Request"
+                ControlRequest.PUT_TIME -> request.body?.let { setTime(it, received) } ?: "400 Bad Request"
+                "POST /v1/sync HTTP/1.1" ->
+                    if (source.isEmpty()) "409 Conflict"
                     else if (resync()) "202 Accepted" else "429 Too Many Requests"
                 else -> "404 Not Found"
             }
@@ -364,10 +375,11 @@ object SyncService {
 }
 
 /** A parsed HTTP control request. [body] is null when a PUT has no usable body. */
-class ControlRequest(val line: String, val authorization: String, val body: ByteArray?) {
+class ControlRequest(val line: String, val body: ByteArray?) {
     companion object {
         const val MAX_BYTES = 4096
         const val PUT_NTP = "PUT /v1/ntp HTTP/1.1"
+        const val PUT_TIME = "PUT /v1/time HTTP/1.1"
 
         /** Returns null while the request is still incomplete. */
         fun parse(data: ByteArray, length: Int): ControlRequest? {
@@ -382,17 +394,32 @@ class ControlRequest(val line: String, val authorization: String, val body: Byte
             val lines = String(data, 0, end, Charsets.ISO_8859_1).split("\r\n")
             fun header(name: String) = lines.drop(1).filter { it.startsWith("$name:", ignoreCase = true) }
                 .map { it.substring(name.length + 1).trim() }
-            val authorization = header("Authorization").firstOrNull() ?: ""
-            if (lines[0] != PUT_NTP) return ControlRequest(lines[0], authorization, null)
+            if (lines[0] != PUT_NTP && lines[0] != PUT_TIME) return ControlRequest(lines[0], null)
 
             val start = end + 4
             val size = header("Content-Length").singleOrNull()?.toIntOrNull()
             if (size == null || size !in 1..512 || size > MAX_BYTES - start || header("Transfer-Encoding").isNotEmpty()) {
-                return ControlRequest(lines[0], authorization, null)
+                return ControlRequest(lines[0], null)
             }
             if (length - start < size) return null
             val body = if (length - start == size) data.copyOfRange(start, start + size) else null
-            return ControlRequest(lines[0], authorization, body)
+            return ControlRequest(lines[0], body)
+        }
+    }
+}
+
+/** Body of PUT /v1/ntp: {"enabled": true, "host": "…", "port": 123}, every field optional. */
+class NtpRequest(val enabled: Boolean, val host: String, val port: Int) {
+    companion object {
+        /** Null if invalid. [caller] is the address the request came from. */
+        fun parse(body: ByteArray, caller: String): NtpRequest? = try {
+            val json = JSONObject(String(body, Charsets.UTF_8))
+            val enabled = if (json.isNull("enabled")) true else json.getBoolean("enabled")
+            val host = if (json.isNull("host")) caller else json.getString("host")
+            val port = if (json.isNull("port")) 123 else json.getInt("port")
+            if (enabled && (!SyncService.isLocal(host) || port !in 1..65535)) null else NtpRequest(enabled, host, port)
+        } catch (e: Exception) {
+            null
         }
     }
 }

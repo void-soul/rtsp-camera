@@ -192,7 +192,6 @@ struct ContentView: View {
     @State private var showCameraLog = false
 
     @State private var showCopiedToast = false
-    @State private var showSync = false
     @State private var showNetworkDialog = false
     @State private var showHelpDialog = false
     @State private var isUiVisible = true
@@ -316,7 +315,6 @@ struct ContentView: View {
             isManualFocus = false
             localExposure = cameraManager.exposureBias
         }
-        .sheet(isPresented: $showSync) { SyncSettings() }
         .overlay(alignment: .topLeading) { SyncBadge().allowsHitTesting(false)
                 // Below the performance panel when that is showing.
                 .padding(.top, perfEnabled && streamManager.isServerRunning && isUiVisible ? 230 : 52) }
@@ -362,7 +360,12 @@ struct ContentView: View {
             }
         }
         .onChange(of: scenePhase) { phase in
-            if phase == .active { isUiVisible = true }
+            if phase == .active {
+                isUiVisible = true
+                SyncService.shared.resume()
+            } else if phase == .background && !streamManager.isServerRunning {
+                SyncService.shared.pause()
+            }
             // Coming back from Settings (permission granted) or from another app that held
             // the camera: bring the camera back without needing a relaunch.
             if phase == .active && !cameraManager.isRunning && cameraManager.cameraError != nil {
@@ -1059,9 +1062,6 @@ struct ContentView: View {
                 HStack {
                     Text(L.tr("network_settings")).font(.headline)
                     Spacer()
-                    Button { showSync = true } label: {
-                        Label(L.language == "zh" ? "多机同步" : "Sync", systemImage: "clock.arrow.circlepath")
-                    }
                 }
 
                 if streamManager.isServerRunning {

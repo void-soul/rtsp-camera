@@ -132,7 +132,6 @@ class MainEventHandlers(
         uiController.tvCodec.setOnClickListener { uiController.showCodecPopup(it as View) }
 
         activity.findViewById<View>(R.id.btnStabLayout).setOnClickListener { uiController.toggleStabilization() }
-        uiController.tvSyncBadge.setOnClickListener { uiController.showSyncDialog() }
         activity.findViewById<View>(R.id.btnWbLayout).setOnClickListener { uiController.showWbPopup(it as View) }
         activity.findViewById<View>(R.id.btnFilterLayout).setOnClickListener { uiController.showFilterPopup(it as View) }
         uiController.tvLanguage.setOnClickListener { uiController.showLanguagePopup(it as View) }

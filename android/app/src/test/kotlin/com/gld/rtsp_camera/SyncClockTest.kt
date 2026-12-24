@@ -145,25 +145,51 @@ class SyncClockTest {
     }
 
     @Test
-    fun `only LAN addresses and plain camera IDs are accepted`() {
+    fun `only LAN addresses are accepted`() {
         for (ip in listOf("192.168.1.2", "10.0.0.1", "172.16.0.1", "172.31.255.1", "169.254.3.4")) assertTrue(ip, SyncService.isLocal(ip))
         for (ip in listOf("8.8.8.8", "172.32.0.1", "192.168.1", "192.168.1.256", "192.168.1.+2", "pc.local", "")) assertFalse(ip, SyncService.isLocal(ip))
-        assertTrue(SyncService.isValidID("CAM-1_a"))
-        for (id in listOf("", "a b", "a\r\nb", "相机", "x".repeat(33))) assertFalse(id, SyncService.isValidID(id))
+    }
+
+    @Test
+    fun `the PC that asks is the NTP server unless it names another`() {
+        fun parse(json: String) = NtpRequest.parse(json.toByteArray(), "192.168.1.9")
+        val own = parse("{}")!!
+        assertEquals(Triple(true, "192.168.1.9", 123), Triple(own.enabled, own.host, own.port))
+        val other = parse("""{"host":"10.0.0.5","port":1123}""")!!
+        assertEquals(Triple(true, "10.0.0.5", 1123), Triple(other.enabled, other.host, other.port))
+        assertFalse(parse("""{"enabled":false}""")!!.enabled)
+        for (bad in listOf("", "x", """{"host":"8.8.8.8"}""", """{"port":0}""", """{"port":70000}""")) assertNull(bad, parse(bad))
+    }
+
+    @Test
+    fun `time set by the PC is validated`() {
+        assertEquals(1_800_000_000.125, SyncService.parseTime("""{"unixMS":1800000000125}""".toByteArray())!!, 1e-6)
+        for (bad in listOf("", "{}", """{"unixMS":1800000000}""", """{"unixMS":"x"}""")) assertNull(bad, SyncService.parseTime(bad.toByteArray()))
+    }
+
+    @Test
+    fun `setting the time steps when idle and slews during a stream`() {
+        val fit = ClockFit()
+        fit.set(5.0, 400.0, live = false)
+        assertEquals(5.0, fit.offset(400.0), 1e-9)
+        assertEquals(5.0, fit.offset(500.0), 1e-9)
+        fit.set(4.0, 500.0, live = true)
+        assertEquals(5.0, fit.offset(500.0), 1e-9)
+        assertEquals(4.999, fit.offset(501.0), 1e-9)
     }
 
     private fun http(text: String): ControlRequest? = text.toByteArray().let { ControlRequest.parse(it, it.size) }
 
     @Test
     fun `HTTP control requests are parsed`() {
-        val get = http("GET /v1/status HTTP/1.1\r\nauthorization: Bearer t\r\n\r\n")!!
+        val get = http("GET /v1/status HTTP/1.1\r\nHost: phone\r\n\r\n")!!
         assertEquals("GET /v1/status HTTP/1.1", get.line)
-        assertEquals("Bearer t", get.authorization)
 
-        val put = "PUT /v1/ntp HTTP/1.1\r\nAuthorization: Bearer t\r\nContent-Length: 4\r\n\r\n"
-        assertNull("headers incomplete", http("PUT /v1/ntp HTTP/1.1\r\nAuth"))
+        val put = "PUT /v1/ntp HTTP/1.1\r\ncontent-length: 4\r\n\r\n"
+        assertNull("headers incomplete", http("PUT /v1/ntp HTTP/1.1\r\nCont"))
         assertNull("body incomplete", http(put + "ab"))
         assertEquals("abcd", String(http(put + "abcd")!!.body!!))
+        assertEquals("abcd", String(http(put.replace("ntp", "time") + "abcd")!!.body!!))
         assertNull("body too long", http(put + "abcde")!!.body)
         assertNull("no length", http("PUT /v1/ntp HTTP/1.1\r\n\r\nabcd")!!.body)
         assertNull("oversized", http("PUT /v1/ntp HTTP/1.1\r\nContent-Length: 513\r\n\r\n")!!.body)

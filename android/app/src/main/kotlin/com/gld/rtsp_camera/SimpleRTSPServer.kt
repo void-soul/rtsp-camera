@@ -23,9 +23,13 @@ class SimpleRTSPServer(
     private val videoCodec: String = "h264",
     /** Listen only on this address; null = all interfaces. */
     private val bindAddress: String? = null,
-    /** Set while multi-camera sync is on: announce the ID and the capture-time extension in the SDP. */
-    private val cameraID: String? = null
+    /** Announced in the SDP with the capture-time extension once the PC has set this phone's clock. */
+    private val cameraID: String = ""
 ) {
+    /** Whether the current player was told about capture times. Decided once per player, at DESCRIBE. */
+    @Volatile var captureTime = false
+        private set
+
     companion object {
         /** A session with no RTSP request, RTCP report or successful TCP write for this long is considered dead. */
         const val STALE_SESSION_MS = 60_000L
@@ -500,7 +504,8 @@ class SimpleRTSPServer(
                 ""
             }
 
-            val syncLines = if (cameraID == null) "" else
+            captureTime = SyncClock.synced
+            val syncLines = if (!captureTime) "" else
                 "a=extmap:1 urn:ietf:params:rtp-hdrext:ntp-64\r\na=x-camera-id:$cameraID\r\n"
 
             return "v=0\r\n" +

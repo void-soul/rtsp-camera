@@ -38,7 +38,7 @@ A cross-platform native RTSP camera streaming app that turns your phone into a h
 - **GOP control** — Adjustable keyframe interval (1–120 frames)
 - **Dynamic bitrate** — 1–60 Mbps, adjustable mid-stream without restart
 - **Auto profile** — Optional. Picks codec, bitrate, GOP and queue for the chosen size and frame rate
-- **Multi-camera sync** — Phones follow the NTP clock of a PC and stamp frames with their capture time
+- **Clock interface for multi-camera setups** — A PC sets the time or NTP server of each phone over HTTP; frames then carry their capture time
 - **Codec selection** — H.264 or H.265, configurable before starting
 - **Audio** — AAC-LC 44.1 kHz (optional, disable before starting)
 - **Network** — Configurable RTSP port and path
@@ -79,7 +79,7 @@ Settings UI                        Low-latency Queue
 
 ## Getting Started
 
-For streaming from several phones (Android, iPhone or both), see [LAN clock sync, HTTP control and RTP timestamps](ios/SYNC.md). On Android open Network → Camera sync.
+For streaming from several phones (Android, iPhone or both), the PC client does the synchronizing. There is nothing to configure in the app: see the [HTTP clock interface and RTP timestamps](ios/SYNC.md).
 
 ### Android
 
@@ -116,7 +116,7 @@ xcodebuild -project ios/RTSPCamera.xcodeproj \
 |---|---|
 | Bitrate chip | Choose a value, **Auto (recommended)** or **Adaptive bitrate**. Auto uses the same table as iOS with H.265, or H.264 at 1.5 times the bitrate when the phone has no hardware H.265 encoder, and turns stabilization off. Changing a managed setting turns Auto off and keeps the current values. |
 | Adaptive bitrate | More than 5% loss reduces the target by 25%, down to 20% of the setting. 15 seconds of clean reports raise it by 10%. Reports are read over UDP and TCP. |
-| Network | RTSP port, path, listen address (all interfaces or one local IPv4) and camera sync. |
+| Network | RTSP port, path, and listen address (all interfaces or one local IPv4). |
 | Thermal protection (Android 10+) | At severe heat with the frame rate below 90%, the target drops to 75% after 10 seconds and 50% after 45 seconds. Every 30 stable seconds restores 25 points. Streaming stops at the emergency level, where Android closes the camera. |
 | HUD | RTP is the video RTP rate. TX is capture to local socket write. Loss is shown once a receiver report arrives. |
 | Warnings | Heat, low frame rate, low memory, battery saver, and battery at or below 20% while not charging. |

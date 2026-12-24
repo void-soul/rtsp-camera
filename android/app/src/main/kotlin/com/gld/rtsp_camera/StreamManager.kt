@@ -181,7 +181,7 @@ class StreamManager(
         if (audioActive) { audioEncoder = AudioEncoder(audioProvider); audioEncoder?.start() }
 
         val server = SimpleRTSPServer(settingsManager.rtspPort, settingsManager.rtspPath, videoProvider, audioProvider, audioActive, activeCodec,
-            bindAddress, if (SyncService.enabled) SyncService.cameraID else null)
+            bindAddress, SyncService.cameraID)
         server.onPacketLoss = { onReceiverReport(it) }
         server.setStreamingCallbacks(
             start = {},
@@ -249,14 +249,14 @@ class StreamManager(
             audioSender?.stop()
             // Start with a keyframe and no older audio: seconds of old audio would set the shared
             // start PTS and break A/V sync.
-            wantsRecoveryWindow = tcpOutput != null && SyncService.enabled
+            wantsRecoveryWindow = tcpOutput != null && server.captureTime
             updateRecoveryWindow()
             videoProvider.setConsumerActive(true)
             audioProvider.clear()
             streamStartPtsUs.set(-1L)
             lastLossPercent = -1.0
             SyncClock.setLive(true)
-            val captureTime = SyncService.enabled
+            val captureTime = server.captureTime
             val cname = java.util.UUID.randomUUID().toString()
 
             val vs = if (tcpOutput != null) {

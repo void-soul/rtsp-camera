@@ -70,16 +70,24 @@ class SimpleRTSPServerTest {
 
     @After
     fun tearDown() {
+        SyncClock.synced = false
         sockets.forEach { it.close() }
         server.stop()
     }
 
     @Test
-    fun `describe announces the capture time extension`() {
+    fun `describe announces capture times once the PC has set the clock`() {
         val client = Client()
-        val (status, headers) = client.request("DESCRIBE")
-        assertEquals("200 OK", status)
-        val sdp = String(SimpleRTSPServer.readBytes(client.input, headers["content-length"]!!.toInt())!!)
+        fun describe(): String {
+            val (status, headers) = client.request("DESCRIBE")
+            assertEquals("200 OK", status)
+            return String(SimpleRTSPServer.readBytes(client.input, headers["content-length"]!!.toInt())!!)
+        }
+        assertFalse(describe().contains("ntp-64"))
+        assertFalse(server.captureTime)
+        SyncClock.synced = true
+        val sdp = describe()
+        assertTrue(server.captureTime)
         val video = sdp.substringAfter("m=video").substringBefore("m=audio")
         assertTrue(sdp, video.contains("a=extmap:1 urn:ietf:params:rtp-hdrext:ntp-64\r\n"))
         assertTrue(sdp, video.contains("a=x-camera-id:CAM-1\r\n"))

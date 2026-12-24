@@ -70,6 +70,15 @@ struct ClockFit {
         anchor = now
     }
 
+    /// One-off setting without a time server.
+    mutating func set(_ target: Double, now: Double, live: Bool) {
+        let current = offset(at: now)
+        self = ClockFit()
+        anchor = now
+        origin = live ? current : target
+        correction = target - origin
+    }
+
     mutating func update(_ batch: [ClockSample], now: Double, live: Bool) {
         guard batch.count >= 3 else { return }
         let best = batch.sorted { $0.delay < $1.delay }.prefix(3).sorted { $0.offset < $1.offset }
@@ -111,6 +120,18 @@ final class SyncClock {
     private let lock = NSLock()
     private var fit = ClockFit()
     private var live = false
+    private var active = false
+
+    /// The PC has set the time or an NTP server. New players then get capture times.
+    var synced: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return active }
+        set { lock.lock(); defer { lock.unlock() }; active = newValue }
+    }
+
+    func set(unix: Double, at host: Double) {
+        lock.lock(); defer { lock.unlock() }
+        fit.set(unix - base - host, now: host, live: live)
+    }
 
     func setLive(_ value: Bool) {
         lock.lock(); defer { lock.unlock() }

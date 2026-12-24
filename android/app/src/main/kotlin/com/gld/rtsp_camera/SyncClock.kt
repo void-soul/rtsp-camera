@@ -110,6 +110,15 @@ class ClockFit {
         anchor = now
     }
 
+    /** One-off setting without a time server. */
+    fun set(target: Double, now: Double, live: Boolean) {
+        val current = offset(now)
+        reset()
+        anchor = now
+        origin = if (live) current else target
+        correction = target - origin
+    }
+
     fun update(batch: List<ClockSample>, now: Double, live: Boolean) {
         if (batch.size < 3) return
         val best = batch.sortedBy { it.delay }.take(3).sortedBy { it.offset }
@@ -157,6 +166,10 @@ object SyncClock {
     /** Unix time minus phone clock, fixed at launch so a later wall-clock change moves nothing. */
     val base: Double = System.currentTimeMillis() / 1000.0 - now()
 
+    /** The PC has set the time or an NTP server. New players then get capture times. */
+    @Volatile var synced = false
+
+    @Synchronized fun set(unix: Double, host: Double) { fit.set(unix - base - host, host, live) }
     @Synchronized fun setLive(value: Boolean) { live = value }
     @Synchronized fun changeSource() { fit.changeSource(now()) }
     @Synchronized fun reset() { if (!live) fit.reset() }

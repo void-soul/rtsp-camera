@@ -472,6 +472,8 @@ private class RTSPSession {
                            "a=control:\(base)/track0\r\n"
         }
         
+        // Decided once per player, so its stream always matches its SDP.
+        server.captureTime = SyncClock.shared.synced
         if server.captureTime {
             videoSection += "a=extmap:1 urn:ietf:params:rtp-hdrext:ntp-64\r\n"
             videoSection += "a=x-camera-id:\(server.cameraID)\r\n"

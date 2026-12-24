@@ -308,14 +308,10 @@ class UiController(
 
     fun updateSyncBadge() {
         val status = SyncService.status()
-        val text = SyncDialog.badge(activity, status)
+        val text = SyncBadge.badge(activity, status)
         tvSyncBadge.visibility = if (text == null) View.GONE else View.VISIBLE
         tvSyncBadge.text = text ?: ""
-        tvSyncBadge.setTextColor(Color.parseColor(if (status.state == "locked") "#30D158" else "#FFD60A"))
-    }
-
-    fun showSyncDialog() {
-        SyncDialog(activity, callback?.isStreaming() == true).show()
+        tvSyncBadge.setTextColor(Color.parseColor(if (status.state == "locked" || status.state == "manual") "#30D158" else "#FFD60A"))
     }
 
     fun updateWarning(message: String?) {
@@ -466,7 +462,6 @@ class UiController(
                 updateRtspAddress()
                 callback?.onNetworkSettingsChanged()
             }
-            .setNeutralButton(R.string.sync_title) { _, _ -> showSyncDialog() }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
@@ -545,7 +540,6 @@ class UiController(
         val items = if (isZh) listOf(
             HelpItem(android.R.drawable.ic_menu_crop, "分辨率", "视频画面尺寸。仅支持设备硬件支持的分辨率，不同摄像头支持的分辨率可能不同。"),
             HelpItem(android.R.drawable.ic_menu_crop, "码率", "视频压缩码率(Mbps)。越高画质越好，但带宽占用越大。「自动」按分辨率和帧率选择编码、码率、K 和 Q，并关闭防抖；「自适应」在丢包时降低码率。"),
-            HelpItem(R.drawable.ic_network, "多机同步", "网络设置 → 多机同步。多台手机跟随同一台电脑的 NTP 时钟，接收端可按采集时间对齐画面。"),
             HelpItem(android.R.drawable.ic_media_play, "帧率(FPS)", "每秒编码帧数。越高越流畅，但发热和带宽增加。"),
             HelpItem(android.R.drawable.ic_menu_agenda, "K(关键帧间隔)", "每隔多少帧产生一个关键帧(I帧)。建议设为帧率的整数倍(如帧率30则K选30/60)，值越小延迟越低但码率增加。"),
             HelpItem(android.R.drawable.ic_menu_agenda, "Q(帧队列容量)", "发送前暂存的视频帧数。较小值(2-3)延迟最低但易因网络抖动丢包卡顿；较大值(15-30)更平滑但积压延迟。建议网络好设小，网络差调大。"),
@@ -561,7 +555,6 @@ class UiController(
         ) else listOf(
             HelpItem(android.R.drawable.ic_menu_crop, "Resolution", "Video size. Only hardware-supported resolutions are available; support varies by camera."),
             HelpItem(android.R.drawable.ic_menu_crop, "Bitrate", "Compression rate (Mbps). Higher = better quality but more bandwidth. Auto picks codec, bitrate, K and Q for the resolution and FPS and turns stabilization off; Adaptive lowers the bitrate on packet loss."),
-            HelpItem(R.drawable.ic_network, "Camera sync", "Network → Camera sync. Several phones follow the NTP clock of one PC, so a receiver can align their frames by capture time."),
             HelpItem(android.R.drawable.ic_media_play, "FPS", "Frames per second. Higher = smoother but more heat & bandwidth."),
             HelpItem(android.R.drawable.ic_menu_agenda, "K (Keyframe Interval)", "Frames between I-frames. Preferably equal to FPS or a multiple of FPS (e.g. FPS=30 -> K=30/60). Lower = less latency but higher bitrate."),
             HelpItem(android.R.drawable.ic_menu_agenda, "Q (Queue Capacity)", "Number of frames cached before sending. Smaller (2-3) = lowest latency but prone to stutters; larger (15-30) = smoother but aggregates latency under packet loss."),

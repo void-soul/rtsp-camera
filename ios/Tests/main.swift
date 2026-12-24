@@ -258,6 +258,11 @@ func checkSync() {
         fit.update(Array(repeating: woke, count: 5), now: t, live: false)
         precondition(abs(fit.offset(at: t) - 3600) < 1e-6 && abs(fit.drift) <= abs(drift) + 1e-9)
     }
+    // Set by the PC without a time server: at once when idle, gradually during PLAY.
+    fit.set(5, now: 400, live: false)
+    precondition(fit.offset(at: 400) == 5 && fit.offset(at: 500) == 5 && fit.points.isEmpty)
+    fit.set(4, now: 500, live: true)
+    precondition(fit.offset(at: 500) == 5 && abs(fit.offset(at: 501) - 4.999) < 1e-9)
     for rate: UInt32 in [90000,44100] {
         var reports = SenderReports()
         let report = reports.record(count: 2, payload: 50, ssrc: 7, timestamp: .max, rate: rate,

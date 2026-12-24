@@ -201,7 +201,6 @@ class StreamManager: NSObject, ObservableObject {
 
         guard let server = rtspServer else { return }
         server.bindIP = settings.bindIP
-        server.captureTime = SyncService.shared.enabled
         server.cameraID = SyncService.shared.cameraID
         server.onFailure = { [weak self, weak server] message in
             DispatchQueue.main.async {
@@ -292,7 +291,7 @@ class StreamManager: NSObject, ObservableObject {
         let session = AVAudioSession.sharedInstance()
         do {
             // Configure for background audio playback
-            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
             try? session.setPreferredSampleRate(44100)
             try session.setActive(true)
         } catch {
