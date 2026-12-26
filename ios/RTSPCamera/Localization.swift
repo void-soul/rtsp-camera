@@ -25,10 +25,27 @@ enum AppLanguage: String {
     }
 }
 
+/// Keep the key and any device-provided detail until the view renders.
+struct LocalizedMessage: Equatable {
+    let key: String
+    let detail: String?
+
+    init(_ key: String, detail: String? = nil) {
+        self.key = key
+        self.detail = detail
+    }
+
+    var text: String {
+        let title = L.tr(key)
+        guard let detail, !detail.isEmpty else { return title }
+        return title + " · " + detail
+    }
+}
+
 enum L {
     /// Current active language code ("zh" or "en"). Set by the UI when the user picks
     /// a language; read by `tr()` on every string lookup.
-    static var language: String = SettingsManager.shared.resolvedLanguage
+    static var language = AppLanguage.auto.resolved
 
     /// English / Chinese translations keyed by a stable identifier.
     /// Only user-visible strings are listed here; technical labels (RES/BITRATE/FPS/GOP/
@@ -37,12 +54,43 @@ enum L {
         "encode_config_error": ["en": "Encoder unavailable. Disable HDR or lower the resolution.", "zh": "编码器无法启用，请关闭 HDR 或降低分辨率。"],
         "video_timeout": ["en": "Video stopped. Let the phone cool down or lower the resolution before retrying.", "zh": "长时间没有视频输出，推流已停止。请等手机降温或降低分辨率后重试。"],
         "hdr_hint": ["en": "Select H.265 and a supported format before starting", "zh": "停推后选择 H.265 和支持 HDR 的规格"],
-        "dim_30": ["en": "Low light · switch to 30 FPS", "zh": "暗光 · 切换到 30 FPS 延长曝光"],
+        "more_menu": ["en": "More", "zh": "更多"],
+        "display_menu": ["en": "Display", "zh": "显示"],
+        "devices_menu": ["en": "Audio and torch", "zh": "音频与补光"],
+        "language_menu": ["en": "Language", "zh": "语言"],
+        "language_auto": ["en": "System", "zh": "跟随系统"],
+        "image_title": ["en": "Image", "zh": "画面设置"],
+        "restore_auto": ["en": "Auto exposure", "zh": "恢复自动曝光"],
+        "motion_tab": ["en": "Sports", "zh": "运动"],
+        "shutter": ["en": "Fixed", "zh": "固定快门"],
+        "flicker": ["en": "Flicker", "zh": "抗频闪"],
+        "other_tab": ["en": "More", "zh": "其他"],
+        "motion_help": ["en": "Choose the longest exposure. iOS can shorten it and adjust ISO with the light. Faster settings may add noise in low light.", "zh": "选择最长曝光时间。iOS 可缩短曝光并自动调节 ISO。光线不足时，快门越快越容易出现噪点。"],
+        "motion_250": ["en": "Jogging", "zh": "慢跑"],
+        "motion_500": ["en": "Running", "zh": "奔跑"],
+        "motion_1000": ["en": "Ball sports", "zh": "球类"],
+        "motion_2000": ["en": "Fast action in daylight", "zh": "强光高速动作"],
+        "fast_shutters": ["en": "Fast", "zh": "高速"],
+        "regular_shutters": ["en": "Standard", "zh": "常规"],
+        "iso_lock": ["en": "Locks ISO", "zh": "同时锁定 ISO"],
+        "fixed_help": ["en": "Locks shutter and ISO. Selecting a speed adjusts ISO once to maintain brightness within the camera’s limits.", "zh": "锁定快门和 ISO。选择快门时会在镜头支持的范围内补偿一次 ISO，之后保持固定。"],
+        "flicker_help": ["en": "Choose the local mains frequency. This locks shutter and ISO. Longer exposures can blur fast action.", "zh": "按场地供电频率选择。固定快门并锁定 ISO，曝光变长可能增加运动拖影。"],
+        "led_help": ["en": "LED dimmers vary. Start near the measured flicker frequency in Hz, apply and check for bands. No automatic detection.", "zh": "若已知 LED 闪烁频率，可将快门分母调到该频率再应用，观察条纹。此处不自动检测灯频。"],
+        "apply_shutter": ["en": "Apply", "zh": "应用"],
+        "fps_conflict": ["en": "Unavailable at this format", "zh": "当前规格不支持"],
+        "lowlight_help": ["en": "Auto exposure may slow the shutter. Frame rate is unchanged.", "zh": "暗光模式可能延长曝光，帧率保持不变。"],
+        "exposure_reset": ["en": "Exposure reset for the new lens or format.", "zh": "镜头或规格已变更，已恢复自动曝光。"],
+        "exposure_unavailable": ["en": "Exposure unavailable for this lens or format.", "zh": "当前镜头或规格无法应用此曝光设置。"],
+        "manual_lens": ["en": "For fixed exposure, choose a supported physical camera.", "zh": "当前镜头无法固定曝光，请切换到支持的物理镜头。"],
+        "d_horizon": ["en": "More → Display → Horizon level. Green means within 0.5° of level. Visible only on the phone.", "zh": "右上角更多 → 显示 → 水平仪。偏差在 0.5° 以内时变绿。仅在手机预览显示。"],
+        "d_camera_preview": ["en": "Use the eye icon to show or hide the viewfinder.", "zh": "使用顶部眼睛图标开关本机预览。"],
+        "d_audio": ["en": "More → Audio and torch → Audio. Stop streaming before changing the microphone.", "zh": "右上角更多 → 音频与补光 → 音频，停推后可切换。"],
+        "h_flash": ["en": "Torch", "zh": "补光灯"],
+        "d_flash": ["en": "More → Audio and torch → Torch.", "zh": "右上角更多 → 音频与补光 → 补光灯。"],
+        "d_perf": ["en": "More → Display → Performance. Thermal shows the iOS heat level and any heat-related bitrate cap as a share of the configured target. TX measures capture to local send completion. LOSS requires receiver reports.", "zh": "右上角更多 → 显示 → 性能监控。温度显示系统热状态，温控上限表示热保护允许的码率占设置值的比例。TX 是采集到本机发送完成的时间，LOSS 需接收端报告。"],
         "dim_scene": ["en": "Low light · Auto +0.5 EV", "zh": "暗光 · 自动曝光 +0.5 EV"],
-        "flicker": ["en": "Anti-flicker · fixed shutter", "zh": "抗频闪 · 固定快门"],
-        "shutter": ["en": "Shutter · locks ISO", "zh": "曝光时间 · 同时锁定 ISO"],
-        "manual_lens": ["en": "Select a physical camera for manual exposure", "zh": "手动曝光请切换到物理镜头"],
-        "d_rate": ["en": "STAB toggles standard stabilization. ABR follows receiver reports. TARGET ignores loss. Both respect thermal limits.", "zh": "STAB 开关标准防抖。RATE 的 ABR 根据接收端丢包调整，TARGET 保持用户目标，两者均受温控限制。"],
+        "d_stabilize": ["en": "STAB turns on standard video stabilization to reduce camera shake. It cannot freeze a moving subject.", "zh": "使用系统标准视频防抖，减轻手持拍摄时的画面晃动。拍摄快速运动的物体时，可在画面设置中缩短曝光时间。"],
+        "d_rate": ["en": "Adaptive responds to packet loss reported by the receiver. Target keeps the configured target regardless of loss. Both respect thermal protection.", "zh": "自适应模式根据接收端报告的丢包情况调整码率。目标码率模式忽略丢包，维持设定的编码目标。两种模式均受热保护限制。"],
         "packet_loss": ["en": "Packet loss > 5%", "zh": "丢包超过 5%"],
         "low_power": ["en": "Low power mode", "zh": "低电量模式"],
         "battery_low": ["en": "Battery ≤ 20%", "zh": "电量 ≤ 20%"],
@@ -57,7 +105,7 @@ enum L {
         "copy_url": ["en": "Copy URL", "zh": "复制地址"],
         "all_interfaces": ["en": "Auto · all interfaces", "zh": "自动 · 所有接口"],
         "interface": ["en": "Listen address", "zh": "监听地址"],
-        "no_interface": ["en": "Address unavailable · ", "zh": "地址不可用 · "],
+        "no_interface": ["en": "Address unavailable", "zh": "地址不可用"],
         "lens_failed": ["en": "Lens switch failed. Check camera settings.", "zh": "镜头切换失败，请检查相机设置"],
         "lens_wide": ["en": "Wide", "zh": "广角"],
         "lens_tele": ["en": "Tele", "zh": "长焦"],
@@ -68,9 +116,17 @@ enum L {
         "start_stream": ["en": "Start streaming", "zh": "开始推流"],
         "memory_pressure": ["en": "Low memory · queue cleared", "zh": "内存紧张，已清理队列"],
         "press_to_start":   ["en": "Press play to start streaming", "zh": "点击播放按钮开始推流"],
+        "camera_address": ["en": "Camera IP", "zh": "相机 IP"],
         "network_settings": ["en": "Network Settings",              "zh": "网络设置"],
         "rtsp_port":        ["en": "RTSP Port",                     "zh": "RTSP 端口"],
-        "rtsp_path":        ["en": "RTSP Path",                     "zh": "RTSP 路径"],
+        "main_path":        ["en": "Original", "zh": "原画"],
+        "preview_path":     ["en": "Preview", "zh": "预览流"],
+        "preview_idle":     ["en": "Preview ready · encoder idle", "zh": "等待预览连接，未启动预览编码器"],
+        "preview_live":     ["en": "Preview connected", "zh": "预览流已连接"],
+        "preview_paused":   ["en": "Preview paused to protect the original stream", "zh": "为保障原画稳定，已暂停预览流"],
+        "preview_os":       ["en": "Hardware preview requires iOS 17.4 or later.", "zh": "硬件编码预览流需要 iOS 17.4 或更新版本。"],
+        "preview_help":     ["en": "On demand · up to 640 px wide, 15 fps, 1 Mbps, no audio. One viewer per path.", "zh": "预览流按需编码，宽度最高 640 像素，15 帧/秒，目标 1 Mbps，无音频。每路限一个客户端。"],
+        "invalid_paths":    ["en": "Use two different paths without spaces or track conflicts.", "zh": "请填写不同的后缀，避开空格和音视频轨道路径。"],
         "cancel":           ["en": "Cancel",                        "zh": "取消"],
         "ok":               ["en": "OK",                            "zh": "确定"],
         "help":             ["en": "Help",                          "zh": "帮助"],
@@ -85,6 +141,13 @@ enum L {
         "cam_err_input":       ["en": "The camera could not be opened (video input rejected).",
                                 "zh": "无法打开相机（视频输入被拒绝）"],
         "cam_err_start":       ["en": "The capture session did not start.",   "zh": "相机采集会话未能启动"],
+        "rtsp_failure":        ["en": "RTSP server error", "zh": "RTSP 服务异常"],
+        "cam_auth_status":     ["en": "Camera authorization status", "zh": "相机授权状态"],
+        "cam_background":      ["en": "Camera paused in the background", "zh": "应用已进入后台，相机暂停"],
+        "cam_mic_busy":        ["en": "Another app is using the microphone", "zh": "其他应用正在使用麦克风"],
+        "cam_busy":            ["en": "Another app is using the camera", "zh": "其他应用正在使用相机"],
+        "cam_multitasking":    ["en": "Camera unavailable while multitasking", "zh": "多任务模式下相机不可用"],
+        "cam_pressure":        ["en": "System pressure interrupted the camera", "zh": "系统压力过高，相机采集已中断"],
         "cam_err_interrupted": ["en": "Camera interrupted",                   "zh": "相机被中断"],
         "cam_err_runtime":     ["en": "Camera error",                         "zh": "相机错误"],
         "cam_starting":        ["en": "Starting camera…",                     "zh": "正在启动相机…"],
@@ -105,8 +168,25 @@ enum L {
         "h_bitrate":        ["en": "Bitrate",        "zh": "码率"],
         "h_fps":            ["en": "Frame Rate",     "zh": "帧率"],
         "transport_auto": ["en": "Auto UDP/TCP", "zh": "自动 UDP/TCP"],
-        "recommend": ["en": "Auto", "zh": "推荐"],
-        "d_recommend": ["en": "Choose HEVC, adaptive bitrate and GOP based on resolution, FPS and HDR. Turns stabilization off. Editing a managed setting switches to manual. Stop H.264 streaming before enabling.", "zh": "按分辨率、帧率和 HDR 自动设置码率和 GOP，使用 HEVC、开启 ABR、关闭防抖。手动修改这些参数即退出推荐。H.264 推流时需先停止推流。"],
+        "recommend":        ["en": "Auto setup",    "zh": "推荐参数"],
+        "profile_manual":   ["en": "Manual", "zh": "手动"],
+        "profile_endurance":["en": "Endurance", "zh": "长效"],
+        "profile_balanced": ["en": "Balanced", "zh": "均衡"],
+        "profile_sports":   ["en": "Sports", "zh": "高速运动"],
+        "profile_keep":     ["en": "Keep current settings", "zh": "保留当前设置"],
+        "profile_stop_h264":["en": "Stop H.264 streaming to use presets.", "zh": "请先停止 H.264 推流，再选择推荐模式。"],
+        "d_recommend": ["en": "Endurance lowers bitrate. Balanced uses the standard targets. Sports uses GOP 5 and caps exposure at 1/500 s through 60 fps or 1/1000 s above 60 fps. All three use H.265, adaptive bitrate and thermal protection with stabilization off. Manual keeps the current values.", "zh": "长效降低码率，均衡使用标准码率。高速运动使用 GOP 5，60 帧及以下最长曝光 1/500 秒，更高帧率为 1/1000 秒。三档均使用 H.265、自适应码率和热保护，关闭防抖。切到手动或调整受管参数会保留当前设置。"],
+        "bar_ev":           ["en": "EV",            "zh": "曝光补偿"],
+        "bar_wb":           ["en": "WB",            "zh": "白平衡"],
+        "bar_stabilize":    ["en": "STAB",          "zh": "防抖"],
+        "bar_image":        ["en": "Image",         "zh": "画面"],
+        "bar_rate":         ["en": "Rate mode",     "zh": "码率模式"],
+        "rate_adaptive":    ["en": "Adaptive",      "zh": "自适应"],
+        "rate_target":      ["en": "Target",        "zh": "目标码率"],
+        "control_on":       ["en": "On",            "zh": "开"],
+        "control_off":      ["en": "Off",           "zh": "关"],
+        "control_auto":     ["en": "Auto",          "zh": "自动"],
+        "control_manual":   ["en": "Manual",        "zh": "手动"],
         "h_gop":            ["en": "Keyframe Interval", "zh": "关键帧间隔"],
         "h_codec":          ["en": "Codec",          "zh": "编码格式"],
         "h_zoom":           ["en": "Zoom",           "zh": "变焦"],
@@ -115,32 +195,36 @@ enum L {
         "h_wb":             ["en": "White Balance",  "zh": "白平衡"],
         "h_filter":         ["en": "Filter",         "zh": "滤镜"],
         "h_audio":          ["en": "Audio",          "zh": "音频"],
-        "h_flash":          ["en": "Flash",          "zh": "闪光灯"],
         "h_flip":           ["en": "Camera Flip",    "zh": "切换镜头"],
         "h_preview_off":    ["en": "Preview Off",    "zh": "关闭预览"],
+        "h_horizon":        ["en": "Horizon level", "zh": "水平仪"],
         "h_perf":           ["en": "Performance",    "zh": "性能监控"],
         "h_network":        ["en": "Network Settings", "zh": "网络设置"],
 
-        "d_camera_preview": ["en": "Always visible. Toggle with eye icon in top bar.", "zh": "始终可见，用顶部栏的眼睛图标切换。"],
         "d_start_stop":     ["en": "Red button on right edge starts/stops RTSP streaming.", "zh": "右侧红色按钮开始/停止 RTSP 推流。"],
         "d_resolution":     ["en": "Tap RES to change (4K/1080p/720p).", "zh": "点击 RES 切换分辨率 (4K/1080p/720p)。"],
         "d_bitrate":        ["en": "Tap BITRATE to adjust (5-60 Mbps).", "zh": "点击 BITRATE 调整码率 (5-60 Mbps)。"],
         "d_fps":            ["en": "Tap FPS to set frame rate (24/30/60/120).", "zh": "点击 FPS 设置帧率 (24/30/60/120)。"],
         "d_gop":            ["en": "Tap GOP to set keyframe interval.", "zh": "点击 GOP 设置关键帧间隔。"],
         "d_codec":          ["en": "Tap CODEC to switch H.264/H.265 (only when not streaming).", "zh": "点击 CODEC 切换 H.264/H.265（仅未推流时）。"],
-        "d_zoom":           ["en": "Tap ZOOM, then use slider (1x-10x).", "zh": "点击变焦，然后用滑块 (1x-10x)。"],
-        "d_exposure":       ["en": "Tap EV, then use slider (-3 to +3).", "zh": "点击曝光，然后用滑块 (-3 到 +3)。"],
-        "d_focus":          ["en": "Tap FOCUS, then AF/MF toggle + slider.", "zh": "点击对焦，切换自动/手动 + 滑块。"],
+        "d_zoom":           ["en": "Tap Zoom and use the slider.", "zh": "点击变焦，拖动滑块调整倍率。"],
+        "d_exposure":       ["en": "Tap EV and use the slider to adjust exposure compensation.", "zh": "点击曝光补偿，拖动滑块调整亮度。"],
+        "d_focus":          ["en": "Tap Focus, switch from Auto to Manual and adjust the slider.", "zh": "点击对焦，切换自动/手动 + 滑块。"],
         "d_wb":             ["en": "Tap WB for presets.", "zh": "点击白平衡选择预设。"],
         "d_filter":         ["en": "Tap FILTER for effects.", "zh": "点击滤镜选择效果。"],
-        "d_audio":          ["en": "Toggle microphone with speaker icon.", "zh": "用扬声器图标开关麦克风。"],
-        "d_flash":          ["en": "Toggle torch with flashlight icon.", "zh": "用闪光灯图标开关手电筒。"],
         "d_flip":           ["en": "Choose a physical lens or automatic switching. While streaming, only compatible lenses are available.", "zh": "点镜头图标选择物理镜头或自动多摄。推流中只允许同分辨率、同帧率切换。"],
         "d_preview_off":    ["en": "Hide preview to save battery.", "zh": "隐藏预览以省电。"],
-        "d_perf":           ["en": "RTP is video throughput. TX is capture to local send completion, excluding playback. LOSS requires receiver reports.", "zh": "RTP 是视频发送速率，TX 是采集到本机完成发送的耗时，不含客户端播放。LOSS 无接收报告时显示横线。"],
         "d_network":        ["en": "Choose a local address, port and path before streaming. Tap an address to copy its URL.", "zh": "推流前选择监听地址、端口和路径。推流中可点网卡地址复制链接。"],
 
         // Performance HUD title
+        "temp_normal":      ["en": "Thermal · Normal",   "zh": "温度 · 正常"],
+        "temp_warm":        ["en": "Thermal · Warm",     "zh": "温度 · 偏热"],
+        "temp_hot":         ["en": "Thermal · Hot",      "zh": "温度 · 高温"],
+        "temp_critical":    ["en": "Thermal · Critical", "zh": "温度 · 临界"],
+        "temp_unknown":     ["en": "Thermal · Unknown",  "zh": "温度 · 未知"],
+        "temp_cool":        ["en": "Let cool",           "zh": "请先降温"],
+        "temp_cap":         ["en": "Heat cap %d%%",      "zh": "温控上限 %d%%"],
+        "temp_uncapped":    ["en": "No heat cap",        "zh": "温控未限码率"],
         "perf_title":       ["en": "PERFORMANCE MONITOR", "zh": "性能监控"],
 
         // Filters / White balance presets (short labels)
@@ -164,19 +248,5 @@ enum L {
             return entry[language] ?? entry["en"] ?? key
         }
         return key
-    }
-}
-
-// MARK: - SettingsManager language support
-extension SettingsManager {
-    /// Stored language preference: "auto", "zh", or "en".
-    var language: String {
-        get { defaults.string(forKey: "language") ?? "auto" }
-        set { defaults.set(newValue, forKey: "language") }
-    }
-
-    /// Resolve the stored preference to a concrete language code ("zh"/"en").
-    var resolvedLanguage: String {
-        return AppLanguage(rawValue: language)?.resolved ?? "en"
     }
 }

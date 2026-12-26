@@ -63,6 +63,16 @@ struct ClockFit {
         return origin + elapsed * drift + (correction < 0 ? -slew : slew)
     }
 
+    func remainingCorrection(at time: Double) -> Double {
+        max(0, abs(correction) - max(0, time - anchor) * 0.001)
+    }
+
+    // Between PLAY sessions no active timeline needs gradual correction.
+    mutating func settle() {
+        origin += correction
+        correction = 0
+    }
+
     mutating func changeSource(at now: Double) {
         let previous = offset(at: now)
         self = ClockFit()
@@ -90,6 +100,7 @@ struct ClockFit {
         // is oscillator drift, so do not fit a line through such a step.
         if let last = points.last, now - last.time > 120 || abs(sample.offset - last.offset) > 0.2 {
             points.removeAll()
+            drift = 0
         }
         points.append(sample)
         points.removeAll { now - $0.time > 300 }
@@ -135,6 +146,9 @@ final class SyncClock {
 
     func setLive(_ value: Bool) {
         lock.lock(); defer { lock.unlock() }
+        if live && !value {
+            if active { fit.settle() } else { fit = ClockFit() }
+        }
         live = value
     }
 
@@ -145,7 +159,10 @@ final class SyncClock {
 
     func reset() {
         lock.lock(); defer { lock.unlock() }
-        if !live { fit = ClockFit() }
+        if live {
+            // Stop following the old source without stepping an active stream.
+            fit.changeSource(at: Self.now)
+        } else { fit = ClockFit() }
     }
 
     func update(_ samples: [ClockSample]) {

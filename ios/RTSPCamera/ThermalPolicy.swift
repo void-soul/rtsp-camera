@@ -25,6 +25,11 @@ struct VideoWatchdog {
 /// Sampled by both thermal notifications and the one-second telemetry timer.
 struct ThermalPolicy {
     private(set) var factor = 1.0
+    /// Share of the configured target allowed by heat alone. Critical heat stops capture.
+    var bitrateLimitPercent: Int? {
+        guard factor > 0, factor < 1 else { return nil }
+        return Int((factor * 100).rounded())
+    }
     private var stressedSince: TimeInterval?
     private var stableSince: TimeInterval?
 

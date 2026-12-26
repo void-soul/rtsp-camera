@@ -3,88 +3,18 @@ import UIKit
 import Darwin
 import QuartzCore
 
-private let IFF_UP = Int32(0x1)
-private let IFF_LOOPBACK = Int32(0x8)
-
-// Replicate the BSD if_data layout for statistics since net/if.h is not bridged by default in Swift
-private struct LocalIfData {
-    var ifi_type: UInt8 = 0
-    var ifi_typelen: UInt8 = 0
-    var ifi_physical: UInt8 = 0
-    var ifi_addrlen: UInt8 = 0
-    var ifi_hdrlen: UInt8 = 0
-    var ifi_recvquota: UInt8 = 0
-    var ifi_xmitquota: UInt8 = 0
-    var ifi_unused1: UInt8 = 0
-    var ifi_mtu: UInt32 = 0
-    var ifi_metric: UInt32 = 0
-    var ifi_baudrate: UInt32 = 0
-    var ifi_ipackets: UInt32 = 0
-    var ifi_ierrors: UInt32 = 0
-    var ifi_opackets: UInt32 = 0
-    var ifi_oerrors: UInt32 = 0
-    var ifi_collisions: UInt32 = 0
-    var ifi_ibytes: UInt32 = 0
-    var ifi_obytes: UInt32 = 0
-}
-
 class PerformanceMonitor {
-    private var lastTxBytes: UInt64 = 0
-    private var lastRxBytes: UInt64 = 0
-    private var lastTime: TimeInterval = 0
+    private var uploadMeter = UploadMeter()
 
     // MARK: - Network Speed (Upload)
 
     func getNetworkSpeed() -> String {
-        let now = CACurrentMediaTime()
-        let (txBytes, _) = getNetworkBytes()
-
-        if lastTime == 0 {
-            lastTxBytes = txBytes
-            lastTime = now
-            return "0.0 KB/s"
-        }
-
-        let timeDiff = now - lastTime
-        let byteDiff = txBytes &- lastTxBytes
-
-        lastTxBytes = txBytes
-        lastTime = now
-
-        guard timeDiff > 0, byteDiff > 0 else { return "0.0 KB/s" }
-
-        let speedBytesPerSec = Double(byteDiff) / timeDiff
+        let speedBytesPerSec = uploadMeter.sample(UploadMeter.counters(), at: CACurrentMediaTime())
         if speedBytesPerSec >= 1024 * 1024 {
             return String(format: "%.2f MB/s", speedBytesPerSec / (1024 * 1024))
         } else {
             return String(format: "%.1f KB/s", speedBytesPerSec / 1024)
         }
-    }
-
-    private func getNetworkBytes() -> (UInt64, UInt64) {
-        var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return (0, 0) }
-        defer { freeifaddrs(ifaddr) }
-
-        var txTotal: UInt64 = 0
-        var rxTotal: UInt64 = 0
-        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
-
-        while let addr = ptr {
-            let flags = Int32(addr.pointee.ifa_flags)
-            if (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0 {
-                let name = String(cString: addr.pointee.ifa_name)
-                if name.hasPrefix("en") || name.hasPrefix("bridge") || name.hasPrefix("pdp_ip") {
-                    if let rawData = addr.pointee.ifa_data {
-                        let data = rawData.assumingMemoryBound(to: LocalIfData.self)
-                        txTotal += UInt64(data.pointee.ifi_obytes)
-                        rxTotal += UInt64(data.pointee.ifi_ibytes)
-                    }
-                }
-            }
-            ptr = addr.pointee.ifa_next
-        }
-        return (txTotal, rxTotal)
     }
 
     // MARK: - Memory Usage

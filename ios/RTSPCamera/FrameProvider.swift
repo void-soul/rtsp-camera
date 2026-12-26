@@ -47,6 +47,8 @@ final class FrameProvider<Payload: FramePayload> {
     private var expectedFPS = 0
     private var previousPTS: Int64?
     private var captureDrops = 0
+    private var lastCaptureReason: String?
+    private var encoderDrops = 0
     private var timestampDrops = 0
 
     func setExpectedFPS(_ fps: Int, recover: Bool = false) {
@@ -77,19 +79,36 @@ final class FrameProvider<Payload: FramePayload> {
         return consumer != nil
     }
 
-    func recordCaptureDrop() {
-        lock.lock()
-        if consumer != nil { captureDrops += 1 }
-        lock.unlock()
-    }
-
-    var totalDroppedFrames: Int {
+    func recordCaptureDrop(reason: String? = nil) {
         lock.lock()
         defer { lock.unlock() }
-        // Camera callbacks and encoder output run on different queues. Treat
-        // both as estimates of the same upstream loss, then add queue losses.
-        return dropped + max(captureDrops, timestampDrops)
+        guard consumer != nil else { return }
+        captureDrops += 1
+        lastCaptureReason = reason
     }
+
+    func recordEncoderDrop() {
+        lock.lock()
+        defer { lock.unlock() }
+        if consumer != nil { encoderDrops += 1 }
+    }
+
+    struct DropStats: Equatable {
+        let camera, encoder, gaps, queue: Int
+        let lastCameraReason: String?
+
+        // The same missing frame can appear in both a callback and a PTS gap.
+        var total: Int { queue + max(camera + encoder, gaps) }
+    }
+
+    var dropStats: DropStats {
+        lock.lock()
+        defer { lock.unlock() }
+        return DropStats(camera: captureDrops, encoder: encoderDrops, gaps: timestampDrops,
+                         queue: dropped, lastCameraReason: lastCaptureReason)
+    }
+
+    var totalDroppedFrames: Int { dropStats.total }
 
     func discardPending() {
         lock.lock()
@@ -109,6 +128,8 @@ final class FrameProvider<Payload: FramePayload> {
         dropped = 0
         previousPTS = nil
         captureDrops = 0
+        lastCaptureReason = nil
+        encoderDrops = 0
         timestampDrops = 0
         waitingForKeyframe = keyframeRequester != nil
         consumer = consume
@@ -124,6 +145,23 @@ final class FrameProvider<Payload: FramePayload> {
         }
         previousPTS = timestampUs
         let limit = max(capacity, burstCapacity)
+        if burstCapacity > 0, keyframeRequester != nil, data.count <= byteLimit,
+           frames.count >= limit || bytes + data.count > byteLimit {
+            // For synchronized TCP, retain the longest independently decodable
+            // suffix that fits alongside the new frame. Audio already keeps a
+            // rolling window. An ordinary low-latency queue still resets below.
+            var remaining = bytes
+            for index in frames.indices {
+                if index > 0, frames[index].isKeyFrame,
+                   frames.count - index < limit, remaining + data.count <= byteLimit {
+                    dropped += index
+                    frames.removeFirst(index)
+                    bytes = remaining
+                    break
+                }
+                remaining -= frames[index].data.count
+            }
+        }
         if frames.count >= limit || bytes + data.count > byteLimit {
             // After losing a reference frame, never send dependent frames until an IDR.
             if let request = keyframeRequester {

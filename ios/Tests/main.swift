@@ -4,6 +4,96 @@ import VideoToolbox
 // Fail on a stalled encoder teardown instead of leaving CI blocked forever.
 DispatchQueue.global().asyncAfter(deadline: .now() + 45) { fatalError("Test timeout") }
 
+func checkUploadMeter() {
+    var meter = UploadMeter()
+    precondition(meter.sample(["en0": .max - 2_000_000, "en8": 100], at: 1) == 0)
+    // Both counters advance, but only Wi-Fi wraps. A new interface has no baseline.
+    precondition(meter.sample(["en0": 2_999_999, "en8": 120, "en1": 500], at: 2) == 5_000_020)
+    // Wi-Fi resets, Ethernet disappears, and en1 uploads 500 bytes in half a second.
+    precondition(meter.sample(["en0": 0, "en1": 1000], at: 2.5) == 1000)
+    precondition(meter.sample(["en8": 8000], at: 3) == 0)
+    precondition(meter.sample(["en8": 20_000], at: 13) == 0)
+    precondition(meter.sample(["en8": 20_025], at: 14) == 25)
+    _ = UploadMeter.counters()
+}
+checkUploadMeter()
+
+func checkRuntimeLanguage() {
+    let previous = L.language
+    defer { L.language = previous }
+    L.language = "zh"
+    let wide = LocalizedMessage("lens_wide")
+    let unavailable = LocalizedMessage("no_interface", detail: "10.0.0.1")
+    let keys = ["lens_wide", "lens_ultra", "lens_tele", "lens_front", "lens_auto",
+                "lens_failed", "exposure_reset", "exposure_unavailable", "cam_err_interrupted",
+                "cam_background", "cam_busy", "cam_pressure", "cam_mic_busy", "cam_multitasking",
+                "cam_err_runtime", "cam_err_input", "rtsp_failure", "encode_config_error",
+                "video_timeout", "critical", "temp_normal", "bar_stabilize"]
+    let messages = keys.map { LocalizedMessage($0) }
+    let chinese = messages.map(\.text)
+    precondition(wide.text == "广角" && unavailable.text == "地址不可用 · 10.0.0.1")
+    L.language = "en"
+    precondition(wide.text == "Wide" && unavailable.text == "Address unavailable · 10.0.0.1")
+    for (message, zh) in zip(messages, chinese) {
+        precondition(zh != message.text && message.text != message.key, "Missing translation: \(message.key)")
+    }
+    L.language = "zh"
+    precondition(messages.map(\.text) == chinese)
+    Swift.print("Runtime language round-trip passed")
+}
+checkRuntimeLanguage()
+
+func checkHorizon() {
+    for side in [-1.0, 1.0] {
+        var filter = HorizonFilter()
+        precondition(filter.update(x: side, y: 0) == 0)
+        precondition(filter.update(x: side * cos(.pi / 6), y: side * 0.5) == -30)
+        precondition(filter.update(x: side * cos(.pi / 6), y: -side * 0.5) == 30)
+        precondition(filter.update(x: 0.01, y: 0.02) == nil)
+        precondition(filter.update(x: side, y: 0) == 0)
+        precondition(filter.update(x: side, y: side * 0.01) == -0.2)
+        precondition(filter.update(x: .nan, y: 0) == nil)
+        precondition(filter.update(x: side * 0.01, y: 1) == -side * 89.4)
+        precondition(filter.update(x: -side * 0.01, y: 1) == side * 89.4)
+    }
+}
+checkHorizon()
+
+func checkPreviewPaths() {
+    precondition(RTSPMount.normalize("live") == "/live")
+    precondition(RTSPMount.normalize(" /cam/main/ ") == "/cam/main")
+    for bad in ["/", "a b", "../x", "a//b", "a?b", "x#y", "a%2Fb"] {
+        precondition(RTSPMount.normalize(bad) == nil, bad)
+    }
+    precondition(!RTSPMount.distinct("/live", "/live"))
+    precondition(!RTSPMount.distinct("/live", "/live/track0"))
+    let preview = RTSPMount(path: "/cam/low", videoCodec: "h264", audioEnabled: false, udpBasePort: 50004)
+    let server = SimpleRTSPServer(port: 9527, path: "/cam/main", videoCodec: "h265", audioEnabled: true, preview: preview)
+    precondition(server.resolve("rtsp://camera:9527/cam/main/", setup: false) === server.main)
+    precondition(server.resolve("/cam/main/track1", setup: true) === server.main)
+    precondition(server.resolve("rtsp://camera:9527/cam/low/track0?key=1", setup: true) === preview)
+    precondition(server.resolve("/cam/low/track0", setup: false) == nil)
+    precondition(server.resolve("/cam/low2", setup: false) == nil)
+    let single = SimpleRTSPServer(port: 9527, path: "/live", videoCodec: "h265", audioEnabled: true)
+    precondition(single.resolve("/preview", setup: false) == nil)
+    for fps in [24, 25, 30, 50, 60, 120] {
+        var cadence = PreviewCadence()
+        let count = (0..<(fps * 10)).filter { cadence.accept(Int64($0) * 1_000_000 / Int64(fps)) }.count
+        precondition(count == 150)
+        precondition(cadence.accept(80_000_000))
+        precondition(!cadence.accept(80_001_000))
+        precondition(cadence.accept(0))
+    }
+    let stream = PreviewStream()
+    stream.protect(true, server: server, now: 10)
+    precondition(stream.paused && !stream.playing)
+    stream.protect(false, server: server, now: 24)
+    precondition(stream.paused)
+    stream.protect(false, server: server, now: 25)
+    precondition(!stream.paused && !stream.playing)
+}
+checkPreviewPaths()
+
 func checkSlowReader() {
     let queue = FrameProvider<Data>(capacity: 2, byteLimit: 8)
     let blocked = DispatchSemaphore(value: 0)
@@ -32,6 +122,25 @@ func checkSlowReader() {
     precondition(!queue.hasConsumer)
     print("Slow reader and keyframe recovery passed")
 }
+
+func checkDropAccounting() {
+    let q = FrameProvider<Data>(capacity: 10, byteLimit: 128)
+    q.setExpectedFPS(60)
+    q.setConsumer { _ in }
+    q.add(Data([1]), timestampUs: 0)
+    q.recordCaptureDrop(reason: "FrameWasLate")
+    q.recordEncoderDrop()
+    precondition(q.totalDroppedFrames == 2)
+    q.add(Data([2]), timestampUs: 50_000)
+    let stats = q.dropStats
+    precondition(stats.camera == 1 && stats.lastCameraReason == "FrameWasLate")
+    precondition(stats.encoder == 1 && stats.gaps == 2 && stats.total == 2)
+    q.setConsumer(nil)
+    q.recordEncoderDrop()
+    q.recordCaptureDrop()
+    precondition(q.dropStats.total == 0 && q.dropStats.lastCameraReason == nil)
+}
+checkDropAccounting()
 
 func checkTimestampGaps() {
     let provider = FrameProvider<Data>(capacity: 10, byteLimit: 128)
@@ -148,9 +257,10 @@ for rate: Int32 in [8000, 16000, 44100, 48000] { checkAudio(rate: rate) }
 
 func checkThermalPolicy() {
     var policy = ThermalPolicy()
-    func sample(_ state: ProcessInfo.ThermalState, _ stress: Bool, _ now: Double, _ expected: Double) {
+    func sample(_ state: ProcessInfo.ThermalState, _ stress: Bool, _ now: Double, _ expected: Double, limit: Int? = nil) {
         policy.update(state, stressed: stress, now: now)
         precondition(policy.factor == expected, "Unexpected thermal limit at \(now)")
+        precondition(policy.bitrateLimitPercent == limit, "Wrong HUD thermal limit at \(now)")
     }
     sample(.nominal, true, 0, 1)
     sample(.fair, true, 100, 1)
@@ -158,14 +268,14 @@ func checkThermalPolicy() {
     sample(.serious, true, 201, 1)
     sample(.serious, false, 210, 1)
     sample(.serious, true, 211, 1)
-    sample(.serious, true, 221, 0.75)
-    sample(.serious, true, 256, 0.5)
-    sample(.serious, false, 257, 0.5)
-    sample(.serious, false, 286, 0.5)
-    sample(.serious, false, 287, 0.75)
+    sample(.serious, true, 221, 0.75, limit: 75)
+    sample(.serious, true, 256, 0.5, limit: 50)
+    sample(.serious, false, 257, 0.5, limit: 50)
+    sample(.serious, false, 286, 0.5, limit: 50)
+    sample(.serious, false, 287, 0.75, limit: 75)
     sample(.serious, false, 317, 1)
     sample(.serious, true, 318, 1)
-    sample(.serious, true, 328, 0.75)
+    sample(.serious, true, 328, 0.75, limit: 75)
     sample(.fair, true, 329, 1)
     sample(.critical, false, 330, 0)
     print("Thermal policy passed")
@@ -342,11 +452,37 @@ func checkStreamProfiles() {
         (3840, 2160, 30, false, 15), (3840, 2160, 60, false, 25),
         (3840, 2160, 60, true, 30), (3840, 2160, 120, true, 60)
     ] {
-        let profile = StreamProfile(width: width, height: height, fps: fps, hdr: hdr)
+        let profile = StreamProfile(mode: .balanced, width: width, height: height, fps: fps, hdr: hdr)!
         precondition(profile.bitrate == expected && profile.gop == min(30, fps))
         precondition(profile.codec == "h265" && profile.adaptive)
     }
-    print("Stream profiles passed")
+    func fourK(_ mode: StreamMode, fps: Int = 60, hdr: Bool = false) -> StreamProfile? {
+        StreamProfile(mode: mode, width: 3840, height: 2160, fps: fps, hdr: hdr)
+    }
+    precondition(StreamMode.saved(nil, legacyRecommended: false) == .manual)
+    precondition(StreamMode.saved(nil, legacyRecommended: true) == .balanced)
+    precondition(StreamMode.saved("sports", legacyRecommended: false) == .sports)
+    precondition(StreamMode.saved("unknown", legacyRecommended: true) == .manual)
+    precondition(fourK(.manual) == nil && StreamMode.manual.exposure(fps: 60) == nil)
+    for (mode, sdr, hdr, gop) in [(StreamMode.endurance, 20, 24, 60),
+                                   (.balanced, 25, 30, 30), (.sports, 40, 45, 5)] {
+        for hlg in [false, true] {
+            let preset = fourK(mode, hdr: hlg)!
+            precondition(preset.bitrate == (hlg ? hdr : sdr) && preset.gop == gop)
+            precondition(preset.codec == "h265" && preset.adaptive)
+        }
+        for rate in [24, 30, 60, 120] {
+            let preset = fourK(mode, fps: rate, hdr: true)!
+            precondition((1...60).contains(preset.bitrate))
+            if mode == .sports {
+                precondition(preset.gop == 5)
+                precondition(mode.exposure(fps: rate) == .motion(rate > 60 ? 1000 : 500))
+            } else { precondition(mode.exposure(fps: rate) == .auto) }
+        }
+    }
+    precondition(StreamProfile(mode: .sports, width: 1920, height: 1080, fps: 60, hdr: false)?.bitrate == 16)
+    precondition(fourK(.sports, fps: 0) == nil)
+    Swift.print("Stream profiles passed")
 }
 checkStreamProfiles()
 
@@ -429,6 +565,13 @@ func checkSync() {
     precondition(fit.offset(at: 400) == 5 && fit.offset(at: 500) == 5 && fit.points.isEmpty)
     fit.set(4, now: 500, live: true)
     precondition(fit.offset(at: 500) == 5 && abs(fit.offset(at: 501) - 4.999) < 1e-9)
+    precondition(abs(fit.remainingCorrection(at: 501) - 0.999) < 1e-9)
+    fit.settle()
+    precondition(fit.offset(at: 502) == 4 && fit.remainingCorrection(at: 502) == 0)
+    fit.set(4.25, now: 503, live: true)
+    precondition(abs(fit.remainingCorrection(at: 504) - 0.249) < 1e-9)
+    fit.changeSource(at: 504)
+    precondition(abs(fit.offset(at: 600) - 4.001) < 1e-9 && fit.remainingCorrection(at: 600) == 0)
     for rate: UInt32 in [90000,44100] {
         var reports = SenderReports()
         let report = reports.record(count: 2, payload: 50, ssrc: 7, timestamp: .max, rate: rate,
@@ -508,3 +651,66 @@ func checkTransportStall(recover: Bool) {
 checkTransportStall(recover: false)
 checkTransportStall(recover: true)
 print("Bounded TCP recovery and legacy overflow reproduced at 30 Mbps")
+
+// Block a 30 Mbps, GOP 15 source for 6.5 s. The final queue must begin
+// at the earliest independently decodable frame within both budgets.
+func checkLongTCPStall(byteLimit: Int, first: Int) {
+    let q = FrameProvider<Data>(capacity: 10, byteLimit: byteLimit)
+    q.setExpectedFPS(60, recover: true)
+    let blocked = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    let done = DispatchSemaphore(value: 0)
+    var expected = first
+    q.keyframeRequester = { fatalError("An IDR was already buffered") }
+    q.setConsumer { frame in
+        let n = Int((frame.timestampUs * 60 + 500_000) / 1_000_000)
+        if n == 0 {
+            blocked.signal()
+            release.wait()
+        } else {
+            precondition(n == expected && (n != first || frame.isKeyFrame))
+            expected += 1
+            if n == 390 { done.signal() }
+        }
+    }
+    let payload = Data(repeating: 1, count: 62_500)
+    for n in 0...390 {
+        q.add(payload, timestampUs: Int64(n * 1_000_000 / 60), isKeyFrame: n % 15 == 0)
+        if n == 0 { precondition(blocked.wait(timeout: .now() + 2) == .success) }
+    }
+    precondition(q.totalDroppedFrames == first - 1)
+    precondition(q.takePeakDepth() == min(120, byteLimit / payload.count))
+    release.signal()
+    precondition(done.wait(timeout: .now() + 2) == .success)
+    q.setConsumer(nil)
+}
+
+checkLongTCPStall(byteLimit: 8 * 1024 * 1024, first: 285)
+checkLongTCPStall(byteLimit: 60 * 62_500, first: 345)
+
+func checkExposureLimits() {
+    var limits = ExposureLimits(shortest: 1.0 / 2000, longest: 1.0 / 60, auto: true, custom: true)
+    precondition(CameraExposure.motion(500).supportsBias)
+    precondition(!CameraExposure.fixed(500).supportsBias)
+    precondition(!CameraExposure.lowLight.supportsBias)
+    precondition(limits.allows(.fixed(60)) && !limits.allows(.fixed(50)))
+    precondition(ExposureLimits.sports.allSatisfy { limits.allows(.motion($0)) })
+    precondition(!limits.allows(.fixed(0)) && !limits.allows(.motion(4000)))
+    precondition(limits.fineRange == 60...2000)
+    precondition(ExposureLimits.mains(50) == .fixed(100))
+    precondition(ExposureLimits.mains(60) == .fixed(120))
+    limits.longest = 1.0 / 120
+    precondition(!limits.allows(ExposureLimits.mains(50)))
+    precondition(limits.allows(ExposureLimits.mains(60)))
+    precondition(limits.allows(.fixed(479)) && limits.allows(.fixed(480)))
+    limits.longest = 1.0 / 240
+    precondition(!limits.allows(ExposureLimits.mains(60)))
+    precondition(limits.allows(.motion(500)) && limits.allows(.fixed(500)))
+    limits.custom = false
+    precondition(limits.fineRange == nil && !limits.allows(.fixed(500)))
+    precondition(limits.allows(.motion(500)) && limits.allows(.auto))
+    limits.auto = false
+    precondition(!limits.allows(.motion(250)) && !limits.allows(.lowLight))
+    precondition(!ExposureLimits().allows(.fixed(500)))
+}
+checkExposureLimits()

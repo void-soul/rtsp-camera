@@ -7,6 +7,7 @@ struct SyncStatus: Codable, Equatable {
     var state: String
     var server: String
     var offsetMS: Double?
+    var remainingMS: Double?
     var rttMS: Double?
     var estimateMS: Double?
     var driftPPM: Double?
@@ -133,6 +134,7 @@ private final class ClockWorker {
             // Slept since: the time that was set no longer holds, and nothing corrects it.
             manual = nil
             clock.synced = false
+            clock.reset()
         }
         let fit = clock.snapshot()
         let now = SyncClock.now
@@ -141,6 +143,7 @@ private final class ClockWorker {
                               httpReady: status.httpReady, error: status.error)
         if let set = manual {
             next.state = "manual"
+            next.remainingMS = fit.remainingCorrection(at: now) * 1000
             next.offsetMS = fit.offset(at: now) * 1000
             next.ageSeconds = max(0, now - set.time)
         } else if !source.isEmpty, let sample = fit.points.last {

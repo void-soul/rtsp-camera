@@ -35,6 +35,12 @@ struct EncodedVideo: FramePayload {
 }
 
 class H264Encoder {
+    private let requireHardware: Bool
+
+    init(requireHardware: Bool = false) {
+        self.requireHardware = requireHardware
+    }
+
     private var session: VTCompressionSession?
     // Callbacks take only lock. Never hold it while VideoToolbox drains callbacks.
     private let lifecycle = NSLock()
@@ -199,9 +205,11 @@ class H264Encoder {
         // kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder requires iOS 17.4+.
         var encoderSpec: CFDictionary? = nil
         if #available(iOS 17.4, *) {
-            encoderSpec = [
-                kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: kCFBooleanTrue
-            ] as CFDictionary
+            let key = requireHardware ? kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder
+                                      : kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder
+            encoderSpec = [key as String: kCFBooleanTrue] as CFDictionary
+        } else if requireHardware {
+            return false
         }
 
         var status = VTCompressionSessionCreate(
@@ -307,6 +315,7 @@ class H264Encoder {
         )
         
         if status != noErr {
+            recordSkippedInput()
             print("VTCompressionSessionEncodeFrame failed: \(status)")
         }
     }

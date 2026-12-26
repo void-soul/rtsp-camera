@@ -135,25 +135,35 @@ struct ControlButton: View {
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 2) {
-                Text(label)
-                    .font(.system(size: 10, weight: .semibold))
-                    .tracking(0.5)
-                    .foregroundColor(isActive ? Theme.accent : .white.opacity(0.85))
-                Text(value)
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    .foregroundColor(Theme.accent)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isActive ? Theme.chip : .clear)
-                    .padding(.horizontal, 4)
-            )
-            .contentShape(Rectangle())
+            ControlLabel(label: label, value: value, isActive: isActive)
         }
         .buttonStyle(.plain)
+    }
+}
+
+private struct ControlLabel: View {
+    let label: String
+    let value: String
+    let isActive: Bool
+
+    var body: some View {
+        VStack(spacing: 2) {
+            Text(label)
+                .font(.system(size: 10, weight: .semibold))
+                .tracking(0.5)
+                .foregroundColor(isActive ? Theme.accent : .white.opacity(0.85))
+            Text(value)
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .foregroundColor(Theme.accent)
+        }
+        .lineLimit(1).minimumScaleFactor(0.75)
+        .frame(maxWidth: .infinity, minHeight: 44)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isActive ? Theme.chip : .clear)
+                .padding(.horizontal, 4)
+        )
+        .contentShape(Rectangle())
     }
 }
 
@@ -194,13 +204,13 @@ struct ContentView: View {
     @State private var showCopiedToast = false
     @State private var showNetworkDialog = false
     @State private var showHelpDialog = false
+    @State private var showImageSettings = false
     @State private var isUiVisible = true
     @State private var editIP = ""
     @State private var interfaces: [Utils.Address] = []
-    @State private var recommended = SettingsManager.shared.recommended
+    @State private var streamMode = SettingsManager.shared.streamMode
     @State private var adaptive = SettingsManager.shared.adaptiveBitrate
-    /// Monotonic id bumped whenever the UI language changes; applied via `.id()` on the
-    /// root so the whole view tree is rebuilt and all `L.tr()` lookups re-resolve.
+    // Refresh menus and status labels without detaching the camera preview.
     @State private var uiLangId = 0
 
     // Active bottom control mode: nil, "zoom", "ev", "focus"
@@ -210,7 +220,7 @@ struct ContentView: View {
     @State private var localZoom: CGFloat = 1.0
     @State private var localExposure: Float = 0.0
     @State private var localLensPosition: Float = 0.5
-    @State private var isManualFocus = false
+    private var isManualFocus: Bool { cameraManager.cameraCaps.manualFocus && cameraManager.focusMode == .locked }
 
     // Settings (inline, directly editable)
     @State private var resolution = SettingsManager.shared.resolution
@@ -220,6 +230,7 @@ struct ContentView: View {
     @State private var codec = SettingsManager.shared.videoCodec
     @State private var audioEnabled = SettingsManager.shared.audioEnabled
     @State private var previewEnabled = SettingsManager.shared.previewEnabled
+    @AppStorage("horizonEnabled") private var horizonEnabled = true
     @State private var perfEnabled = SettingsManager.shared.perfMonitorEnabled
 
     // Device-backed resolution list (matches Android: labels like "4K 16:9")
@@ -252,6 +263,8 @@ struct ContentView: View {
     private let codecs = ["h264", "h265"]
 
     private var visiblePreview: Bool { previewEnabled && !streamManager.pausePreview }
+    private var showsPerformance: Bool { perfEnabled && isUiVisible }
+    private let performanceWidth: CGFloat = 220
 
     var body: some View {
         ZStack {
@@ -268,6 +281,12 @@ struct ContentView: View {
                 cameraStatusView
             } else if !visiblePreview {
                 centerStatusView
+                    .padding(.leading, showsPerformance ? performanceWidth + 16 : 0)
+                    .padding(.trailing, showsPerformance ? 96 : 0)
+            } else if horizonEnabled && scenePhase == .active {
+                HorizonLevel()
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
 
             // Layer 3-6: UI overlay
@@ -280,44 +299,57 @@ struct ContentView: View {
                     }
                     bottomBar
                 }
+                .id(uiLangId)
             }
 
-            if perfEnabled && streamManager.isServerRunning && isUiVisible {
-                perfOverlay.allowsHitTesting(false)
-            }
             if streamManager.clientDisconnected {
                 alertBorderOverlay.allowsHitTesting(false)
-            }
-            if !warnings.isEmpty {
-                Text(warnings.joined(separator: " · "))
-                    .font(.caption.bold()).foregroundColor(.white)
-                    .multilineTextAlignment(.center)
-                    .padding(7).background(Color.red.opacity(0.85), in: Capsule())
-                    .frame(maxWidth: 420)
-                    .padding(.top, 44)
-                    .frame(maxHeight: .infinity, alignment: .top)
-                    .allowsHitTesting(false)
             }
             startStopButton
         }
         .statusBarHidden(true)
         .preferredColorScheme(.dark)
-        .id(uiLangId)
-        .onChange(of: cameraManager.shutter) { _ in
+        .onChange(of: cameraManager.exposure) { _ in
             if activeControl == "ev" { activeControl = nil }
         }
         .onChange(of: cameraManager.exposureBias) { value in
-            if cameraManager.lowLight && activeControl == "ev" { activeControl = nil }
             if activeControl != "ev" { localExposure = value }
         }
         .onChange(of: cameraManager.activeLensID) { _ in
             activeControl = nil
-            isManualFocus = false
             localExposure = cameraManager.exposureBias
         }
-        .overlay(alignment: .topLeading) { SyncBadge().allowsHitTesting(false)
-                // Below the performance panel when that is showing.
-                .padding(.top, perfEnabled && streamManager.isServerRunning && isUiVisible ? 230 : 52) }
+        .overlay(alignment: .topLeading) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if showsPerformance { perfOverlay }
+                    SyncBadge().id(uiLangId)
+                }
+                if !warnings.isEmpty {
+                    Text(warnings.joined(separator: " · "))
+                        .font(.caption.bold()).foregroundColor(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(7).background(Color.red.opacity(0.85), in: Capsule())
+                        .frame(maxWidth: 420)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            .padding(.top, 52)
+            .padding(.horizontal, 8)
+            .allowsHitTesting(false)
+        }
+        .overlay {
+            if showImageSettings {
+                ImageSettings(camera: cameraManager, device: activeLens,
+                              canHDR: codec == "h265" && activeLens.map {
+                                  cameraManager.supportsHDR($0, fps: Int(fps) ?? 30)
+                              } == true, streaming: streamManager.isServerRunning,
+                              useManualSettings: useManualSettings) {
+                    showImageSettings = false
+                }
+                .id(uiLangId)
+            }
+        }
         .overlay {
             if showNetworkDialog {
                 networkDialogOverlay
@@ -351,13 +383,17 @@ struct ContentView: View {
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
-            // Sync the in-memory language table with the persisted preference on launch.
-            L.language = SettingsManager.shared.resolvedLanguage
+            interfaces = Utils.addresses()
 
             // Preview does not need microphone access.
             cameraManager.ensureAuthorized(includeAudio: false) { granted in
                 if granted { startCameraPreview() }
             }
+        }
+        .onReceive(Timer.publish(every: 4, on: .main, in: .common).autoconnect()) { _ in
+            guard showNetworkDialog || !streamManager.isServerRunning else { return }
+            let current = Utils.addresses()
+            if current.map(\.label) != interfaces.map(\.label) { interfaces = current }
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
@@ -380,11 +416,15 @@ struct ContentView: View {
             syncRecommendation()
         }
         .onChange(of: cameraManager.hdr) { _ in syncRecommendation() }
+        .onChange(of: cameraManager.exposureNotice) { notice in
+            if notice != nil, let expected = streamMode.exposure(fps: SettingsManager.shared.fps),
+               cameraManager.exposure != expected { useManualSettings() }
+        }
     }
 
     private func syncRecommendation() {
         let s = SettingsManager.shared
-        guard s.recommended else { return }
+        guard s.streamMode != .manual else { return }
         if !streamManager.isServerRunning { s.applyRecommendation(hdr: cameraManager.hdr) }
         bitrate = String(s.bitrate)
         gop = String(s.gop)
@@ -393,19 +433,27 @@ struct ContentView: View {
     }
 
     private func useManualSettings() {
-        if recommended {
-            recommended = false
-            SettingsManager.shared.recommended = false
-        }
+        guard streamMode != .manual else { return }
+        streamMode = .manual
+        SettingsManager.shared.streamMode = .manual
     }
 
-    private func toggleRecommendation() {
-        if recommended { useManualSettings(); return }
+    private func canSelect(_ mode: StreamMode) -> Bool {
+        guard let exposure = mode.exposure(fps: SettingsManager.shared.fps) else { return true }
+        return (!streamManager.isServerRunning || codec == "h265") &&
+            cameraManager.exposureLimits.allows(exposure)
+    }
+
+    private func selectMode(_ mode: StreamMode) {
+        guard mode != streamMode, canSelect(mode) else { return }
         let s = SettingsManager.shared
-        s.recommended = true
-        recommended = true
+        activeControl = nil
+        guard let exposure = mode.exposure(fps: s.fps) else { useManualSettings(); return }
+        s.streamMode = mode
+        streamMode = mode
         let reset = s.applyRecommendation(hdr: cameraManager.hdr)
         cameraManager.setOIS(false)
+        if cameraManager.exposure != exposure { cameraManager.setExposure(exposure) }
         syncRecommendation()
         streamManager.applyEncoderSettings(resetNetwork: reset)
     }
@@ -418,7 +466,7 @@ struct ContentView: View {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 28))
                     .foregroundColor(.yellow)
-                Text(error)
+                Text(error.text)
                     .font(.system(size: 15, weight: .medium))
                     .foregroundColor(.white)
                     .multilineTextAlignment(.center)
@@ -478,8 +526,9 @@ struct ContentView: View {
     private var centerStatusView: some View {
         VStack(spacing: 12) {
             if streamManager.isServerRunning {
-                Text(streamManager.streamUrl)
+                Text(verbatim: streamManager.streamUrl)
                     .font(.system(size: 18, design: .monospaced))
+                    .lineLimit(2).minimumScaleFactor(0.7).multilineTextAlignment(.center)
                     .foregroundColor(.white.opacity(0.6))
                     .onTapGesture {
                         UIPasteboard.general.string = streamManager.streamUrl
@@ -497,8 +546,9 @@ struct ContentView: View {
                 let ip = settings.bindIP.isEmpty ? Utils.getIPAddress() : settings.bindIP
                 let placeholderUrl = "rtsp://\(ip):\(settings.rtspPort)\(settings.rtspPath)"
                 
-                Text(placeholderUrl)
+                Text(verbatim: placeholderUrl)
                     .font(.system(size: 16, design: .monospaced))
+                    .lineLimit(2).minimumScaleFactor(0.7).multilineTextAlignment(.center)
                     .foregroundColor(.white.opacity(0.4))
                     .onTapGesture {
                         UIPasteboard.general.string = placeholderUrl
@@ -510,7 +560,7 @@ struct ContentView: View {
                     .foregroundColor(.white.opacity(0.3))
             }
         }
-        .padding(.horizontal, 28)
+        .padding(.horizontal, showsPerformance ? 12 : 28)
         .padding(.vertical, 18)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -530,7 +580,7 @@ struct ContentView: View {
             ParamMenu(title: "RES",
                       options: resolutionOptions.map { $0.resolutionKey },
                       selection: $resolution,
-                      disabled: cameraManager.hdr || streamManager.isClientConnected || streamManager.isStopping || cameraManager.changingLens,
+                      disabled: cameraManager.hdr || streamManager.isClientConnected || streamManager.previewPlaying || streamManager.isStopping || cameraManager.changingLens,
                       optionLabel: { key in
                           let s = SettingsManager.shared
                           if let entry = resolutionOptions.first(where: { $0.resolutionKey == key }) {
@@ -585,34 +635,7 @@ struct ContentView: View {
 
             Spacer(minLength: 8)
 
-            // Center: RTSP URL
-            if streamManager.isServerRunning {
-                HStack(spacing: 6) {
-                    Text(streamManager.streamUrl)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    TransportBadge(mode: streamManager.transportMode, size: 11)
-                    if let client = streamManager.clientIp {
-                        Text("● \(client)")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundColor(Theme.liveGreen)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(
-                    Capsule().fill(Theme.chip)
-                        .overlay(Capsule().stroke(Theme.hairline, lineWidth: 1))
-                )
-                .contentShape(Capsule())
-                .onTapGesture {
-                    UIPasteboard.general.string = streamManager.streamUrl
-                    showCopiedToast = true
-                }
-            }
-
+            cameraAddress
             Spacer(minLength: 8)
 
             // Right: icon buttons
@@ -626,56 +649,19 @@ struct ContentView: View {
                     previewEnabled.toggle()
                     SettingsManager.shared.previewEnabled = previewEnabled
                 }
-
-                // Audio toggle
-                topBarButton(
-                    icon: audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
-                    isActive: audioEnabled,
-                    disabled: streamManager.isServerRunning
-                ) {
-                    audioEnabled.toggle()
-                    SettingsManager.shared.audioEnabled = audioEnabled
-                }
-
-                // Flash
-                topBarButton(
-                    icon: cameraManager.isTorchOn ? "flashlight.on.fill" : "flashlight.off.fill",
-                    isActive: cameraManager.isTorchOn, disabled: !cameraManager.cameraCaps.torch
-                ) {
-                    cameraManager.toggleTorch()
-                }
+                .accessibilityLabel(L.tr("h_camera_preview"))
 
                 lensMenu
+                    .accessibilityLabel(L.tr("h_flip"))
 
-                // Network settings
-                topBarButton(icon: "network") {
+                topBarButton(icon: "network", isActive: streamManager.previewPlaying) {
                     showNetworkDialog = true
                 }
+                .accessibilityLabel(L.tr("h_network"))
 
-                // Perf toggle
-                topBarButton(icon: "chart.bar.fill", isActive: perfEnabled) {
-                    perfEnabled.toggle()
-                    SettingsManager.shared.perfMonitorEnabled = perfEnabled
-                }
-
-                // Language switch (Auto / 中文 / EN) — flips the table language and
-                // bumps uiLangId so the whole view tree re-renders with new strings.
-                Menu {
-                    Button("Auto") { setLanguage("auto") }
-                    Button("中文")  { setLanguage("zh") }
-                    Button("EN")   { setLanguage("en") }
-                } label: {
-                    Image(systemName: "globe")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundColor(.white.opacity(0.85))
-                        .frame(width: 32, height: 32)
-                }
-
-                // Help button
-                topBarButton(icon: "questionmark.circle") {
-                    showHelpDialog = true
-                }
+                moreMenu
             }
+            .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, 10)
         .padding(.top, 6)
@@ -683,12 +669,93 @@ struct ContentView: View {
         .background(Theme.topScrim.ignoresSafeArea(edges: .top))
     }
 
+    // Keep the local address separate from receiver details and URL paths.
+    private var cameraAddress: some View {
+        let running = streamManager.isServerRunning
+        let endpoint = running ? URLComponents(string: streamManager.streamUrl) : nil
+        let selected = SettingsManager.shared.bindIP
+        let ip = endpoint?.host ?? (selected.isEmpty ? interfaces.first?.ip : selected)
+        let port = endpoint?.port ?? SettingsManager.shared.rtspPort
+        return Button {
+            if running {
+                UIPasteboard.general.string = streamManager.streamUrl
+                showCopiedToast = true
+            } else {
+                showNetworkDialog = true
+            }
+        } label: {
+            VStack(spacing: 2) {
+                Text(verbatim: ip.map { "\($0):\(port)" } ?? L.tr("network_settings"))
+                    .font(.system(size: 14, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white).lineLimit(1).minimumScaleFactor(0.55)
+                HStack(spacing: 5) {
+                    if running { TransportBadge(mode: streamManager.transportMode, size: 10) }
+                    if let client = streamManager.clientIp {
+                        Text("→ " + client).font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(Theme.liveGreen).lineLimit(1).minimumScaleFactor(0.6)
+                    } else {
+                        Text(L.tr("camera_address")).font(.system(size: 10)).foregroundColor(.secondary)
+                    }
+                }
+            }
+            .padding(.horizontal, 6)
+            .frame(maxWidth: 226, minHeight: 40)
+            .background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.hairline))
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(L.tr(running ? "copy_url" : "network_settings"))
+    }
+
+    private var moreMenu: some View {
+        Menu {
+            Menu {
+                Toggle(L.tr("h_horizon"), isOn: $horizonEnabled)
+                Toggle(L.tr("h_perf"), isOn: Binding(
+                    get: { perfEnabled },
+                    set: { perfEnabled = $0; SettingsManager.shared.perfMonitorEnabled = $0 }
+                ))
+            } label: { Label(L.tr("display_menu"), systemImage: "rectangle.on.rectangle") }
+            Menu {
+                Toggle(L.tr("h_audio"), isOn: Binding(
+                    get: { audioEnabled },
+                    set: { audioEnabled = $0; SettingsManager.shared.audioEnabled = $0 }
+                ))
+                .disabled(streamManager.isServerRunning)
+                Toggle(L.tr("h_flash"), isOn: Binding(
+                    get: { cameraManager.isTorchOn },
+                    set: { if $0 != cameraManager.isTorchOn { cameraManager.toggleTorch() } }
+                ))
+                .disabled(!cameraManager.cameraCaps.torch || cameraManager.changingLens)
+            } label: { Label(L.tr("devices_menu"), systemImage: "mic") }
+            Menu {
+                Picker(L.tr("language_menu"), selection: Binding(
+                    get: { SettingsManager.shared.language }, set: setLanguage
+                )) {
+                    Text(L.tr("language_auto")).tag("auto")
+                    Text("中文").tag("zh")
+                    Text("English").tag("en")
+                }
+            } label: { Label(L.tr("language_menu"), systemImage: "globe") }
+            Button { showHelpDialog = true } label: {
+                Label(L.tr("help"), systemImage: "questionmark.circle")
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 19, weight: .medium))
+                .foregroundColor(cameraManager.isTorchOn ? Theme.accent : .white)
+                .frame(width: 38, height: 38)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(L.tr("more_menu"))
+    }
+
     private func topBarButton(icon: String, isActive: Bool = false, disabled: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
                 .font(.system(size: 15, weight: .medium))
                 .foregroundColor(isActive ? Theme.accent : .white.opacity(0.85))
-                .frame(width: 32, height: 32)
+                .frame(width: 38, height: 38)
                 .background(Circle().fill(isActive ? Theme.accent.opacity(0.18) : .clear))
                 .contentShape(Circle())
         }
@@ -701,39 +768,38 @@ struct ContentView: View {
 
     private var bottomBar: some View {
         HStack(spacing: 0) {
-            ControlButton(label: "ZOOM", value: String(format: "%.1fx", cameraManager.zoomFactor),
+            ControlButton(label: L.tr("h_zoom"), value: String(format: "%.1fx", cameraManager.zoomFactor),
                           isActive: activeControl == "zoom") {
                 toggleControl("zoom")
             }
             .disabled(minZoom >= maxZoom)
-            ControlButton(label: "EV", value: String(format: "%+.1f", cameraManager.exposureBias),
+            ControlButton(label: L.tr("bar_ev"), value: String(format: "%+.1f", cameraManager.exposureBias),
                           isActive: activeControl == "ev") {
                 toggleControl("ev")
             }
-            .disabled(cameraManager.shutter != 0 || cameraManager.lowLight || cameraManager.cameraCaps.minEV >= cameraManager.cameraCaps.maxEV)
-            ControlButton(label: "FOCUS", value: isManualFocus ? "MF" : "AF",
+            .disabled(!cameraManager.exposure.supportsBias || cameraManager.cameraCaps.minEV >= cameraManager.cameraCaps.maxEV)
+            ControlButton(label: L.tr("h_focus"), value: L.tr(isManualFocus ? "control_manual" : "control_auto"),
                           isActive: activeControl == "focus") {
                 toggleControl("focus")
             }
             .disabled(!cameraManager.cameraCaps.manualFocus)
             whiteBalanceMenu
-            ControlButton(label: "STAB", value: cameraManager.isOISEnabled && cameraManager.cameraCaps.stabilization ? "ON" : "OFF") {
+            ControlButton(label: L.tr("bar_stabilize"),
+                          value: L.tr(cameraManager.isOISEnabled && cameraManager.cameraCaps.stabilization ? "control_on" : "control_off")) {
                 useManualSettings()
                 cameraManager.setOIS(!cameraManager.isOISEnabled)
             }
             .disabled(!cameraManager.cameraCaps.stabilization)
+            .accessibilityHint(L.tr("d_stabilize"))
             imageMenu
-            ControlButton(label: L.tr("recommend"), value: recommended ? "ON" : "OFF",
-                          isActive: recommended, action: toggleRecommendation)
-                .disabled(!cameraManager.isRunning || cameraManager.changingLens || streamManager.isStopping ||
-                          (!recommended && streamManager.isServerRunning && codec != "h265"))
-                .accessibilityHint(L.tr("d_recommend"))
-            ControlButton(label: "RATE", value: adaptive ? "ABR" : "TARGET") {
+            recommendationMenu
+            ControlButton(label: L.tr("bar_rate"), value: L.tr(adaptive ? "rate_adaptive" : "rate_target")) {
                 useManualSettings()
                 adaptive.toggle()
                 SettingsManager.shared.adaptiveBitrate = adaptive
                 streamManager.applyEncoderSettings(resetNetwork: true)
             }
+            .accessibilityHint(L.tr("d_rate"))
         }
         .frame(height: 48)
         .padding(.horizontal, 8)
@@ -742,6 +808,34 @@ struct ContentView: View {
         .background(Theme.bottomScrim.ignoresSafeArea(edges: .bottom))
     }
     
+    private func modeSummary(_ mode: StreamMode) -> String {
+        let s = SettingsManager.shared
+        guard let profile = s.profile(for: mode, hdr: cameraManager.hdr),
+              let exposure = mode.exposure(fps: s.fps) else { return L.tr("profile_keep") }
+        return "\(profile.bitrate) Mbps · GOP \(profile.gop) · \(exposure.localizedLabel)"
+    }
+
+    private var recommendationMenu: some View {
+        Menu {
+            ForEach(StreamMode.allCases, id: \.self) { mode in
+                Button { selectMode(mode) } label: {
+                    Text(L.tr("profile_" + mode.rawValue))
+                    Text(modeSummary(mode))
+                    if mode == streamMode { Image(systemName: "checkmark") }
+                }
+                .disabled(!canSelect(mode))
+            }
+            if streamManager.isServerRunning && codec != "h265" {
+                Text(L.tr("profile_stop_h264"))
+            }
+        } label: {
+            ControlLabel(label: L.tr("recommend") + " ▾", value: L.tr("profile_" + streamMode.rawValue),
+                         isActive: streamMode != .manual)
+        }
+        .disabled(!cameraManager.isRunning || cameraManager.changingLens || streamManager.isStopping)
+        .accessibilityHint(L.tr("d_recommend"))
+    }
+
     private var whiteBalanceMenu: some View {
         Menu {
             ForEach(availableWbPresets, id: \.self) { mode in
@@ -757,14 +851,14 @@ struct ContentView: View {
                 if cameraManager.autoLens, let lens = activeLens?.activePrimaryConstituent,
                    lens.isLockingWhiteBalanceWithCustomDeviceGainsSupported,
                    cameraManager.supportsStream(lens) {
-                    Button(L.tr("wb_use_lens") + " · " + cameraManager.lensName(lens)) {
+                    Button(L.tr("wb_use_lens") + " · " + cameraManager.lensName(lens).text) {
                         cameraManager.selectLens(lens, streaming: streamManager.isServerRunning)
                     }
                 }
             }
         } label: {
             VStack(spacing: 2) {
-                Text("WB ▾").font(.system(size: 10, weight: .semibold)).foregroundColor(.white)
+                Text(L.tr("bar_wb") + " ▾").font(.system(size: 10, weight: .semibold)).foregroundColor(.white)
                 Text(wbDisplayLabel(cameraManager.currentWBMode))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(Theme.accent).lineLimit(1).minimumScaleFactor(0.6)
@@ -826,13 +920,18 @@ struct ContentView: View {
                         helpItem(L.tr("h_codec"),          L.tr("d_codec"))
                         helpItem(L.tr("h_zoom"),           L.tr("d_zoom"))
                         helpItem(L.tr("h_exposure"),       L.tr("d_exposure"))
+                        helpItem(L.tr("motion_tab"),       L.tr("motion_help"))
+                        helpItem(L.tr("shutter"),          L.tr("fixed_help"))
+                        helpItem(L.tr("flicker"),          L.tr("flicker_help"))
                         helpItem(L.tr("h_focus"),          L.tr("d_focus"))
                         helpItem(L.tr("h_wb"),             L.tr("d_wb"))
-                        helpItem("STAB / RATE", L.tr("d_rate"))
+                        helpItem(L.tr("bar_stabilize"), L.tr("d_stabilize"))
+                        helpItem(L.tr("bar_rate"), L.tr("d_rate"))
                         helpItem(L.tr("h_audio"),          L.tr("d_audio"))
                         helpItem(L.tr("h_flash"),          L.tr("d_flash"))
                         helpItem(L.tr("h_flip"),           L.tr("d_flip"))
                         helpItem(L.tr("h_preview_off"),    L.tr("d_preview_off"))
+                        helpItem(L.tr("h_horizon"),        L.tr("d_horizon"))
                         helpItem(L.tr("h_perf"),           L.tr("d_perf"))
                         helpItem(L.tr("h_network"),        L.tr("d_network"))
                     }
@@ -846,7 +945,8 @@ struct ContentView: View {
             }
             .background(Color(.systemBackground))
             .cornerRadius(12)
-            .frame(width: 320, height: 400)
+            .frame(maxWidth: 360, maxHeight: 400)
+            .padding(.vertical, 8)
         }
     }
     
@@ -884,12 +984,13 @@ struct ContentView: View {
             } else if activeControl == "focus" {
                 HStack(spacing: 8) {
                     Button(action: toggleFocusMode) {
-                        Text(isManualFocus ? "MF" : "AF")
+                        Text(L.tr(isManualFocus ? "control_manual" : "control_auto"))
                             .font(.caption2.bold())
                             .foregroundColor(.white)
-                            .frame(width: 28, height: 28)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 32)
                             .background(isManualFocus ? Color.orange : Color.blue)
-                            .clipShape(Circle())
+                            .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
 
@@ -902,7 +1003,7 @@ struct ContentView: View {
                             .font(.caption2).foregroundColor(.white.opacity(0.6))
                             .frame(width: 28)
                     } else {
-                        Text("Continuous Auto Focus")
+                        Text(L.tr("continuous_af"))
                             .font(.caption2)
                             .foregroundColor(.white.opacity(0.5))
                         Spacer()
@@ -962,31 +1063,61 @@ struct ContentView: View {
 
     // MARK: - Performance HUD
 
-    private var perfOverlay: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            // Header
-            Text(L.tr("perf_title"))
-                .font(.system(size: 9, weight: .bold))
-                .foregroundColor(Color(red: 1.0, green: 0.84, blue: 0.0)) // Gold
-                .tracking(1.0)
+    private var thermalStatus: (title: String, color: Color) {
+        switch streamManager.thermalState {
+        case .nominal: return (L.tr("temp_normal"), .green)
+        case .fair: return (L.tr("temp_warm"), .yellow)
+        case .serious: return (L.tr("temp_hot"), .orange)
+        case .critical: return (L.tr("temp_critical"), .red)
+        @unknown default: return (L.tr("temp_unknown"), .secondary)
+        }
+    }
 
-            // Build version
-            Text("V\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")（\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")）")
-                .font(.system(size: 8, design: .monospaced))
-                .foregroundColor(.white.opacity(0.4))
-            
-            // Section 1: System Resources
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 12) {
-                    LabelValueView(label: "CPU", value: streamManager.perfCpu, color: .cyan)
-                    LabelValueView(label: "MEM", value: streamManager.perfMem, color: .cyan)
-                }
-                HStack(spacing: 12) {
-                    LabelValueView(label: "NET", value: streamManager.perfNet, color: .cyan)
-                    LabelValueView(label: "BAT", value: streamManager.perfBat, color: .cyan)
+    private var perfOverlay: some View {
+        let status = thermalStatus
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(L.tr("perf_title"))
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundColor(Color(red: 1.0, green: 0.84, blue: 0.0))
+                    .tracking(1.0)
+                Spacer(minLength: 2)
+                Text("V\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                    .font(.system(size: 8, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.6))
+            }
+            HStack(spacing: 4) {
+                Image(systemName: "thermometer").accessibilityHidden(true)
+                Text(status.title)
+                Spacer(minLength: 2)
+                if streamManager.thermalState == .critical {
+                    Text(L.tr("temp_cool"))
+                } else if streamManager.isServerRunning {
+                    if let percent = streamManager.thermalLimitPercent {
+                        Text(String(format: L.tr("temp_cap"), percent))
+                    } else {
+                        Text(L.tr("temp_uncapped")).foregroundColor(.white.opacity(0.8))
+                    }
                 }
             }
-            
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundColor(status.color)
+            .lineLimit(1).minimumScaleFactor(0.85)
+            .accessibilityElement(children: .combine)
+
+            if streamManager.isServerRunning {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 12) {
+                        LabelValueView(label: "CPU", value: streamManager.perfCpu, color: .cyan)
+                        LabelValueView(label: "MEM", value: streamManager.perfMem, color: .cyan)
+                    }
+                    HStack(spacing: 12) {
+                        LabelValueView(label: "NET", value: streamManager.perfNet, color: .cyan)
+                        LabelValueView(label: "BAT", value: streamManager.perfBat, color: .cyan)
+                    }
+                }
+            }
+
             // Section 2: Streaming Telemetry (Only when client is connected)
             if streamManager.isClientConnected {
                 Divider()
@@ -1033,6 +1164,7 @@ struct ContentView: View {
         }
         .font(.system(size: 10, design: .monospaced))
         .padding(10)
+        .frame(width: performanceWidth, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 8)
                 .fill(Color.black.opacity(0.65))
@@ -1041,10 +1173,6 @@ struct ContentView: View {
                         .stroke(Color.white.opacity(0.15), lineWidth: 1)
                 )
         )
-        .padding(.top, 40)
-        .padding(.leading, 8)
-        .frame(maxWidth: 220, alignment: .topLeading)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     // MARK: - Network Dialog
@@ -1052,85 +1180,160 @@ struct ContentView: View {
     @State private var editPort = ""
     @State private var editPath = ""
 
+    @State private var editPreviewPath = ""
+    @State private var editRemotePreview = true
+
+    private var validPaths: Bool {
+        guard let main = RTSPMount.normalize(editPath) else { return false }
+        guard editRemotePreview else { return true }
+        guard let preview = RTSPMount.normalize(editPreviewPath) else { return false }
+        return RTSPMount.distinct(main, preview)
+    }
+
+    private func streamLink(_ title: String, _ url: String) -> some View {
+        Button {
+            UIPasteboard.general.string = url
+            showCopiedToast = true
+        } label: {
+            HStack {
+                Text(title).font(.caption.bold()).foregroundColor(.white).fixedSize()
+                Text(verbatim: url).font(.system(size: 12, design: .monospaced))
+                    .lineLimit(nil).multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true).layoutPriority(1)
+                Spacer(minLength: 2)
+                Image(systemName: "doc.on.doc").font(.footnote).fixedSize()
+            }
+            .padding(9)
+            .background(Theme.chip, in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    @ViewBuilder private var networkFields: some View {
+        HStack(spacing: 2) {
+            Text(L.tr("interface")).fixedSize()
+            Spacer(minLength: 0)
+            Picker(L.tr("interface"), selection: $editIP) {
+                Text(L.tr("all_interfaces")).tag("")
+                ForEach(interfaces) { item in Text(item.label).tag(item.ip) }
+                if !editIP.isEmpty && !interfaces.contains(where: { $0.ip == editIP }) {
+                    Text(L.tr("no_interface") + editIP).tag(editIP)
+                }
+            }.pickerStyle(.menu).labelsHidden().font(.subheadline)
+                .lineLimit(1).minimumScaleFactor(0.65)
+        }
+        HStack {
+            Text(L.tr("rtsp_port")).frame(width: 96, alignment: .leading)
+            TextField("9527", text: $editPort).keyboardType(.numberPad)
+        }
+        HStack {
+            Text(L.tr("main_path")).frame(width: 96, alignment: .leading)
+            TextField("/live", text: $editPath)
+        }
+        if #available(iOS 17.4, *) {
+            HStack {
+                Toggle(L.tr("preview_path"), isOn: $editRemotePreview)
+                    .labelsHidden().accessibilityLabel(L.tr("preview_path"))
+                Text(L.tr("preview_path"))
+                TextField("/preview", text: $editPreviewPath).disabled(!editRemotePreview)
+            }
+        } else {
+            Text(L.tr("preview_os")).font(.caption)
+        }
+        if !validPaths { Text(L.tr("invalid_paths")).font(.caption).foregroundColor(.orange) }
+    }
+
+    private var networkLinks: some View {
+        let bound = interfaces.filter { editIP.isEmpty || editIP == $0.ip }
+        return VStack(alignment: .leading, spacing: 12) {
+            if bound.isEmpty {
+                Text(L.tr("no_interface") + editIP).font(.callout).foregroundColor(.orange)
+            }
+            ForEach(bound) { item in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(item.name).font(.caption.monospaced()).foregroundColor(Theme.accent)
+                        Text(verbatim: item.ip).font(.system(size: 18, weight: .bold, design: .monospaced))
+                            .minimumScaleFactor(0.8).lineLimit(1)
+                    }
+                    if let port = UInt16(editPort), port > 0, let path = RTSPMount.normalize(editPath) {
+                        let base = "rtsp://\(item.ip):\(port)"
+                        streamLink(L.tr("main_path"), base + path)
+                        if editRemotePreview, validPaths, let preview = RTSPMount.normalize(editPreviewPath) {
+                            streamLink(L.tr("preview_path"), base + preview)
+                        }
+                    }
+                }
+            }
+            if editRemotePreview { Text(L.tr("preview_help")).font(.caption).foregroundColor(.secondary) }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var networkDialogOverlay: some View {
-        ZStack {
+        let running = streamManager.isServerRunning
+        return ZStack {
             Color.black.opacity(0.4)
                 .ignoresSafeArea()
                 .onTapGesture { showNetworkDialog = false }
-
-            VStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text(L.tr("network_settings")).font(.headline)
                     Spacer()
-                }
-
-                if streamManager.isServerRunning {
-                    Text(streamManager.streamUrl).font(.caption.monospaced())
-                    Button(L.tr("copy_url")) {
-                        UIPasteboard.general.string = streamManager.streamUrl
-                        showCopiedToast = true
+                    if running && !streamManager.previewUrl.isEmpty {
+                        let state = streamManager.previewPaused ? "preview_paused" :
+                            (streamManager.previewPlaying ? "preview_live" : "preview_idle")
+                        Text(L.tr(state)).font(.caption)
+                            .foregroundColor(streamManager.previewPaused ? .orange : .secondary)
                     }
-                } else {
-                    Picker(L.tr("interface"), selection: $editIP) {
-                        Text(L.tr("all_interfaces")).tag("")
-                        ForEach(interfaces) { item in Text(item.label).tag(item.ip) }
-                        if !editIP.isEmpty && !interfaces.contains(where: { $0.ip == editIP }) {
-                            Text(L.tr("no_interface") + editIP).tag(editIP)
+                }
+                HStack(alignment: .top, spacing: 14) {
+                    if !running {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 10) { networkFields }
+                                .textFieldStyle(.roundedBorder)
+                                .textInputAutocapitalization(.never)
+                                .disableAutocorrection(true)
                         }
+                        .frame(maxWidth: 290)
+                        Divider()
                     }
-                    .pickerStyle(.menu)
+                    ScrollView { networkLinks }
                 }
-                ForEach(interfaces.filter { !streamManager.isServerRunning || editIP.isEmpty || editIP == $0.ip }) { item in
-                    Button {
-                        UIPasteboard.general.string = "rtsp://\(item.ip):\(editPort)\(editPath)"
-                        showCopiedToast = true
-                    } label: {
-                        Label(item.label, systemImage: "doc.on.doc").font(.caption.monospaced())
+                HStack {
+                    if !running {
+                        Button(L.tr("cancel")) { showNetworkDialog = false }
+                            .keyboardShortcut(.cancelAction)
                     }
-                }
-                if !streamManager.isServerRunning {
-                    HStack {
-                        Text(L.tr("rtsp_port"))
-                            .frame(width: 80, alignment: .leading)
-                        TextField("Port", text: $editPort)
-                            .textFieldStyle(.roundedBorder)
-                            .keyboardType(.numberPad)
-                    }
-
-                    HStack {
-                        Text(L.tr("rtsp_path"))
-                            .frame(width: 80, alignment: .leading)
-                        TextField("Path", text: $editPath)
-                            .textFieldStyle(.roundedBorder)
-                    }
-
-                }
-                HStack(spacing: 20) {
-                    Button(L.tr("cancel")) { showNetworkDialog = false }
-                        .keyboardShortcut(.cancelAction)
+                    Spacer()
                     Button(L.tr("ok")) {
-                        if !streamManager.isServerRunning, let p = Int(editPort), p > 0, p < 65536, editPath.hasPrefix("/") {
-                            SettingsManager.shared.bindIP = editIP
-                            streamManager.networkError = ""
-                            SettingsManager.shared.rtspPort = p
-                            SettingsManager.shared.rtspPath = editPath
+                        if !running, let port = UInt16(editPort), port > 0, let main = RTSPMount.normalize(editPath) {
+                            let s = SettingsManager.shared
+                            s.bindIP = editIP
+                            streamManager.networkError = nil
+                            s.rtspPort = Int(port)
+                            s.rtspPath = main
+                            s.remotePreviewEnabled = editRemotePreview
+                            if let path = RTSPMount.normalize(editPreviewPath) { s.previewPath = path }
                         }
                         showNetworkDialog = false
                     }
-                    .disabled(!streamManager.isServerRunning && (UInt16(editPort) ?? 0 == 0 || !editPath.hasPrefix("/") || editPath.contains(where: { $0.isWhitespace })))
+                    .disabled(!running && ((UInt16(editPort) ?? 0) == 0 || !validPaths))
                     .keyboardShortcut(.defaultAction)
                 }
             }
-            .padding(24)
-            .background(Color(.systemBackground))
-            .cornerRadius(12)
-            .frame(width: 340)
+            .padding(16)
+            .frame(maxWidth: running ? 500 : 744, maxHeight: 350)
+            .background(Color(white: 0.09), in: RoundedRectangle(cornerRadius: 14))
+            .padding(8)
         }
         .onAppear {
             interfaces = Utils.addresses()
-            editIP = SettingsManager.shared.bindIP
-            editPort = "\(SettingsManager.shared.rtspPort)"
-            editPath = SettingsManager.shared.rtspPath
+            let s = SettingsManager.shared
+            editIP = s.bindIP
+            editPort = "\(s.rtspPort)"
+            editPath = s.rtspPath
+            editPreviewPath = s.previewPath
+            if #available(iOS 17.4, *) { editRemotePreview = s.remotePreviewEnabled }
+            else { editRemotePreview = false }
         }
     }
 
@@ -1141,46 +1344,12 @@ struct ContentView: View {
     }
 
     private var imageMenu: some View {
-        let c = cameraManager
-        let options = c.shutterOptions
-        let canHDR = codec == "h265" && activeLens.map { c.supportsHDR($0, fps: Int(fps) ?? 30) } == true
-        return Menu {
-            Button(c.hdr ? "✓ HDR · HLG 10-bit" : "HDR · HLG 10-bit") { c.setHDR(!c.hdr) }
-                .disabled(streamManager.isServerRunning || !canHDR)
-            if !canHDR || streamManager.isServerRunning { Text(L.tr("hdr_hint")) }
-            Button(c.lowLight || c.shutter != 0 ? "AUTO" : "✓ AUTO") { c.setExposure(shutter: 0) }
-            Button((c.lowLight ? "✓ " : "") + L.tr("dim_scene")) {
-                c.setExposure(shutter: 0, lowLight: !c.lowLight)
-            }
-            if fps == "60" && fpsList.contains("30") {
-                Button(L.tr("dim_30")) {
-                    fps = "30"
-                    SettingsManager.shared.fps = 30
-                    streamManager.applyCaptureSettings()
-                    syncRecommendation()
-                    c.setExposure(shutter: 0, lowLight: true)
-                }
-            }
-            Menu(L.tr("flicker")) {
-                ForEach([50, 60], id: \.self) { hz in
-                    let speed = options.contains(hz * 2) ? hz * 2 : hz
-                    Button("\(hz) Hz · 1/\(speed) s") { c.setExposure(shutter: speed) }
-                        .disabled(!options.contains(speed))
-                }
-            }.disabled(options.isEmpty)
-            Menu(L.tr("shutter")) {
-                ForEach(options, id: \.self) { speed in
-                    Button((c.shutter == speed ? "✓ " : "") + "1/\(speed) s") { c.setExposure(shutter: speed) }
-                }
-            }.disabled(options.isEmpty)
-            if options.isEmpty { Text(L.tr("manual_lens")) }
-        } label: {
-            VStack(spacing: 3) {
-                Text(c.hdr ? "HDR" : "IMAGE").font(.system(size: 10, weight: .medium))
-                Text(c.lowLight ? "+0.5 EV" : (c.shutter == 0 ? "AUTO" : "1/\(c.shutter)"))
-                    .font(.system(size: 12, weight: .bold)).foregroundColor(.yellow)
-            }.frame(maxWidth: .infinity, minHeight: 44).foregroundColor(.white)
-        }.disabled(c.changingLens || streamManager.isStopping)
+        ControlButton(label: L.tr("bar_image") + (cameraManager.hdr ? " HDR" : ""), value: cameraManager.exposure.localizedLabel,
+                      isActive: showImageSettings) {
+            activeControl = nil
+            showImageSettings = true
+        }
+        .disabled(cameraManager.changingLens || streamManager.isStopping)
     }
 
     private var lensMenu: some View {
@@ -1191,24 +1360,24 @@ struct ContentView: View {
                 Button {
                     cameraManager.selectLens(device, streaming: streamManager.isServerRunning)
                 } label: {
-                    Text(cameraManager.lensName(device))
+                    Text(cameraManager.lensName(device).text)
                     if cameraManager.activeLensID == device.uniqueID { Image(systemName: "checkmark") }
                 }.disabled(!compatible || (cameraManager.hdr && !cameraManager.supportsHDR(device, fps: s.fps)))
             }
         } label: {
             VStack(spacing: 1) {
                 Image(systemName: "camera.rotate.fill").font(.caption)
-                Text((cameraManager.autoLens ? "A · " : "") + cameraManager.primaryLens).font(.system(size: 9)).lineLimit(1)
+                Text((cameraManager.autoLens ? "A · " : "") + (cameraManager.primaryLens?.text ?? "")).font(.system(size: 9)).lineLimit(1)
             }.foregroundColor(.white).frame(minWidth: 36, minHeight: 32)
         }
         .disabled(cameraManager.changingLens || streamManager.isStopping)
     }
 
     private var warnings: [String] {
-        if !streamManager.networkError.isEmpty { return [streamManager.networkError] }
+        if let error = streamManager.networkError { return [error.text] }
         guard streamManager.isServerRunning else { return [] }
         var items = [String]()
-        if !cameraManager.lensWarning.isEmpty { items.append(cameraManager.lensWarning) }
+        if let warning = cameraManager.lensWarning { items.append(warning.text) }
         switch streamManager.thermalState {
         case .fair: items.append(L.tr("warm"))
         case .serious: items.append(L.tr(previewEnabled ? "hot_preview" : "hot"))
@@ -1235,7 +1404,6 @@ struct ContentView: View {
             localLensPosition = cameraManager.currentLensPosition
             cameraManager.setLensPosition(localLensPosition)
         }
-        isManualFocus.toggle()
     }
 
     private func toggleControl(_ name: String) {
@@ -1248,15 +1416,13 @@ struct ContentView: View {
                 switch name {
                 case "zoom": localZoom = cameraManager.zoomFactor
                 case "ev":   localExposure = cameraManager.exposureBias
+                case "focus": localLensPosition = cameraManager.currentLensPosition
                 default: break
                 }
             }
         }
     }
 
-    /// Switch the interface language. Persists the choice, updates the in-memory lookup
-    /// table language, and bumps uiLangId so SwiftUI rebuilds the entire view tree and
-    /// every L.tr() call re-resolves (runtime switching, no app relaunch needed).
     private func setLanguage(_ code: String) {
         SettingsManager.shared.language = code
         L.language = SettingsManager.shared.resolvedLanguage

@@ -22,6 +22,10 @@
 		FC90012428E95F6C000B26E1 /* SyncClock.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC90012328E95F6C000B26E1 /* SyncClock.swift */; };
 		FC90022428E95F6C000B26E1 /* SyncService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC90022328E95F6C000B26E1 /* SyncService.swift */; };
 		FC90032428E95F6C000B26E1 /* SyncBadge.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC90032328E95F6C000B26E1 /* SyncBadge.swift */; };
+		FC90072428E95F6C000B26E1 /* ImageSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC90072328E95F6C000B26E1 /* ImageSettings.swift */; };
+		FC90062428E95F6C000B26E1 /* Exposure.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC90062328E95F6C000B26E1 /* Exposure.swift */; };
+		FC90052428E95F6C000B26E1 /* PreviewStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC90052328E95F6C000B26E1 /* PreviewStream.swift */; };
+		FC90042428E95F6C000B26E1 /* HorizonLevel.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC90042328E95F6C000B26E1 /* HorizonLevel.swift */; };
 		2B11112728E95F6C000B26E1 /* PerformanceMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11112628E95F6C000B26E1 /* PerformanceMonitor.swift */; };
 		2B11112928E95F6C000B26E1 /* FrameProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11112828E95F6C000B26E1 /* FrameProvider.swift */; };
 		2B11112B28E95F6C000B26E1 /* Localization.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11112A28E95F6C000B26E1 /* Localization.swift */; };
@@ -46,6 +50,10 @@
 		FC90012328E95F6C000B26E1 /* SyncClock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncClock.swift; sourceTree = "<group>"; };
 		FC90022328E95F6C000B26E1 /* SyncService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncService.swift; sourceTree = "<group>"; };
 		FC90032328E95F6C000B26E1 /* SyncBadge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncBadge.swift; sourceTree = "<group>"; };
+		FC90072328E95F6C000B26E1 /* ImageSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageSettings.swift; sourceTree = "<group>"; };
+		FC90062328E95F6C000B26E1 /* Exposure.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Exposure.swift; sourceTree = "<group>"; };
+		FC90052328E95F6C000B26E1 /* PreviewStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewStream.swift; sourceTree = "<group>"; };
+		FC90042328E95F6C000B26E1 /* HorizonLevel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HorizonLevel.swift; sourceTree = "<group>"; };
 		2B11112528E95F6C000B26E1 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		2B11112628E95F6C000B26E1 /* PerformanceMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerformanceMonitor.swift; sourceTree = "<group>"; };
 		2B11112828E95F6C000B26E1 /* FrameProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrameProvider.swift; sourceTree = "<group>"; };
@@ -100,6 +108,10 @@
 				FC90012328E95F6C000B26E1 /* SyncClock.swift */,
 				FC90022328E95F6C000B26E1 /* SyncService.swift */,
 				FC90032328E95F6C000B26E1 /* SyncBadge.swift */,
+				FC90072328E95F6C000B26E1 /* ImageSettings.swift */,
+				FC90062328E95F6C000B26E1 /* Exposure.swift */,
+				FC90052328E95F6C000B26E1 /* PreviewStream.swift */,
+				FC90042328E95F6C000B26E1 /* HorizonLevel.swift */,
 				2B11112628E95F6C000B26E1 /* PerformanceMonitor.swift */,
 				2B11112828E95F6C000B26E1 /* FrameProvider.swift */,
 				2B11112A28E95F6C000B26E1 /* Localization.swift */,
@@ -194,6 +206,10 @@
 				FC90012428E95F6C000B26E1 /* SyncClock.swift in Sources */,
 				FC90022428E95F6C000B26E1 /* SyncService.swift in Sources */,
 				FC90032428E95F6C000B26E1 /* SyncBadge.swift in Sources */,
+				FC90072428E95F6C000B26E1 /* ImageSettings.swift in Sources */,
+				FC90062428E95F6C000B26E1 /* Exposure.swift in Sources */,
+				FC90052428E95F6C000B26E1 /* PreviewStream.swift in Sources */,
+				FC90042428E95F6C000B26E1 /* HorizonLevel.swift in Sources */,
 				2B11112728E95F6C000B26E1 /* PerformanceMonitor.swift in Sources */,
 				2B11112928E95F6C000B26E1 /* FrameProvider.swift in Sources */,
 				2B11112B28E95F6C000B26E1 /* Localization.swift in Sources */,

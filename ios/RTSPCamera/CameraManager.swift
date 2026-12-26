@@ -14,12 +14,19 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published var currentWBMode: String = "AUTO"
     @Published private(set) var activeLensID = ""
     @Published private(set) var changingLens = false
-    @Published private(set) var primaryLens = ""
+    @Published private(set) var primaryLens: LocalizedMessage?
     @Published private(set) var highPressure = false
     @Published private(set) var hdr = false
-    @Published private(set) var shutter = 0
-    @Published private(set) var lowLight = false
-    @Published private(set) var shutterOptions: [Int] = []
+    @Published private(set) var exposure = CameraExposure.auto
+    @Published private(set) var exposureLimits = ExposureLimits()
+    @Published private(set) var exposureNotice: LocalizedMessage?
+    // Only sessionQueue reads and writes the pending exposure.
+    private var selectedExposure = CameraExposure.auto
+    private var lockedISO: Float?
+    var shutter: Int {
+        if case let .fixed(speed) = exposure { return speed }
+        return 0
+    }
 
     static func isHLG(_ f: AVCaptureDevice.Format) -> Bool {
         CMFormatDescriptionGetMediaSubType(f.formatDescription) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange &&
@@ -48,7 +55,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private var previousLens: AVCaptureDeviceInput?
     private var firstFrame: ((AVCaptureConnection, CMSampleBuffer) -> Void)?
     var onLensFrame: (() -> Void)?
-    @Published private(set) var lensWarning = ""
+    @Published private(set) var lensWarning: LocalizedMessage?
     private var selectedID = UserDefaults.standard.string(forKey: "lensID") ?? ""
 
     // Preserve the original physical wide camera by default. Automatic switching
@@ -67,13 +74,13 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         return physical
     }()
 
-    func lensName(_ device: AVCaptureDevice) -> String {
-        if device.position == .front { return L.tr("lens_front") }
-        if device.isVirtualDevice { return L.tr("lens_auto") }
+    func lensName(_ device: AVCaptureDevice) -> LocalizedMessage {
+        if device.position == .front { return LocalizedMessage("lens_front") }
+        if device.isVirtualDevice { return LocalizedMessage("lens_auto") }
         switch device.deviceType {
-        case .builtInUltraWideCamera: return L.tr("lens_ultra")
-        case .builtInTelephotoCamera: return L.tr("lens_tele")
-        default: return L.tr("lens_wide")
+        case .builtInUltraWideCamera: return LocalizedMessage("lens_ultra")
+        case .builtInTelephotoCamera: return LocalizedMessage("lens_tele")
+        default: return LocalizedMessage("lens_wide")
         }
     }
 
@@ -92,12 +99,12 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             (pressure.level == .serious && pressure.factors != [.systemTemperature])
         if highPressure != high { highPressure = high }
     }
-    @Published var isOISEnabled = !SettingsManager.shared.recommended
+    @Published var isOISEnabled = SettingsManager.shared.streamMode == .manual
 
     // MARK: Diagnostics (shown on screen when the camera is not running)
 
     /// Short user-facing reason the camera is not running, or nil when everything is fine.
-    @Published var cameraError: String?
+    @Published private(set) var cameraError: LocalizedMessage?
     /// True when the error is a permission problem (the UI then offers "Open Settings").
     @Published var cameraErrorIsPermission = false
     /// Recent camera log lines, newest last.
@@ -121,7 +128,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     /// Read only on sessionQueue.
     private var position: AVCaptureDevice.Position = .back
 
-    var onVideoDrop: (() -> Void)?
+    var onVideoDrop: ((String?) -> Void)?
     var onVideoSampleBuffer: ((CMSampleBuffer) -> Void)?
     var onAudioSampleBuffer: ((CMSampleBuffer) -> Void)?
 
@@ -151,8 +158,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
     }
 
-    private func setError(_ message: String?, permission: Bool = false) {
-        if let message = message { log("ERROR: \(message)") }
+    private func setError(_ message: LocalizedMessage?, permission: Bool = false) {
+        if let message = message { log("ERROR: \(message.key) \(message.detail ?? "")") }
         DispatchQueue.main.async {
             self.cameraError = message
             self.cameraErrorIsPermission = permission
@@ -175,18 +182,18 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 if granted {
                     self.requestAudioIfNeeded(includeAudio) { DispatchQueue.main.async { completion(true) } }
                 } else {
-                    self.setError(L.tr("cam_err_denied"), permission: true)
+                    self.setError(LocalizedMessage("cam_err_denied"), permission: true)
                     DispatchQueue.main.async { completion(false) }
                 }
             }
         case .denied:
-            setError(L.tr("cam_err_denied"), permission: true)
+            setError(LocalizedMessage("cam_err_denied"), permission: true)
             completion(false)
         case .restricted:
-            setError(L.tr("cam_err_restricted"), permission: true)
+            setError(LocalizedMessage("cam_err_restricted"), permission: true)
             completion(false)
         @unknown default:
-            setError("Camera authorization status \(status.rawValue)")
+            setError(LocalizedMessage("cam_auth_status", detail: String(status.rawValue)))
             completion(false)
         }
     }
@@ -238,7 +245,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             // Find appropriate video device
             guard let videoDevice = self.findVideoDevice(for: self.position) else {
                 self.captureSession.commitConfiguration()
-                self.setError(L.tr("cam_err_no_device"))
+                self.setError(LocalizedMessage("cam_err_no_device"))
                 return
             }
             self.log("Using device: \(videoDevice.localizedName)")
@@ -296,7 +303,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                     self.position = previous.device.position
                 }
                 self.captureSession.commitConfiguration()
-                self.setError(L.tr("cam_err_input"))
+                self.setError(LocalizedMessage("cam_err_input"))
                 return
             }
 
@@ -308,7 +315,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             }
             guard self.configureFPS(device: videoDevice, width: targetW, height: targetH, fps: rate) else {
                 self.captureSession.commitConfiguration()
-                self.setError(L.tr("cam_err_input"))
+                self.setError(LocalizedMessage("cam_err_input"))
                 return
             }
 
@@ -355,7 +362,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             let pixelType = self.hdr ? hdrType : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             guard self.videoOutput.availableVideoPixelFormatTypes.contains(pixelType) else {
                 self.captureSession.commitConfiguration()
-                self.setError(L.tr("cam_err_input"))
+                self.setError(LocalizedMessage("cam_err_input"))
                 return
             }
             self.videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: Int(pixelType)]
@@ -407,9 +414,31 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
         let activeCaps = CameraCapabilities(device: videoDevice, formats: formats)
         let zoom = videoDevice.videoZoomFactor * activeCaps.zoomScale
+        let limits = Self.limits(videoDevice)
+        // Changing format resets the AE duration cap. Reapply only supported
+        // settings. Never carry a locked ISO across different physical cameras.
+        let settings = SettingsManager.shared
+        let restore = settings.streamMode.exposure(fps: settings.fps) ?? selectedExposure
+        if newLens || restore != .auto || selectedExposure != restore {
+            do {
+                try videoDevice.lockForConfiguration()
+                defer { videoDevice.unlockForConfiguration() }
+                let mode: CameraExposure = (newLens && lockedISO != nil && restore == selectedExposure) || !limits.allows(restore) ? .auto : restore
+                if limits.allows(mode) {
+                    applyExposureLocked(mode, to: videoDevice, restoring: true)
+                } else {
+                    selectedExposure = .auto
+                    lockedISO = nil
+                }
+            } catch {
+                log("Failed to restore exposure: \(error.localizedDescription)")
+                selectedExposure = .auto
+                lockedISO = nil
+            }
+        }
+        let applied = selectedExposure
         let ev = videoDevice.exposureTargetBias
         let focus = videoDevice.focusMode
-        let choices = Self.shutters(videoDevice)
         let torch = videoDevice.isTorchActive
         DispatchQueue.main.async {
             self.activeCameraPosition = videoDevice.position
@@ -423,12 +452,10 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             self.exposureBias = ev
             self.isTorchOn = torch
             self.focusMode = focus
-            self.shutterOptions = choices
-            if newLens {
-                self.currentWBMode = "AUTO"
-                self.shutter = 0
-                self.lowLight = false
-            }
+            self.exposureLimits = limits
+            self.exposure = applied
+            self.exposureNotice = applied == restore ? nil : LocalizedMessage("exposure_reset")
+            if newLens { self.currentWBMode = "AUTO" }
         }
     }
 
@@ -483,7 +510,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if device.activeVideoMaxFrameDuration != duration {
                 device.activeVideoMaxFrameDuration = duration
             }
-            DispatchQueue.main.async { self.shutter = 0 }
             return true
         } catch {
             log("Error locking device for FPS configuration: \(error.localizedDescription)")
@@ -504,13 +530,13 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private func startRunningLocked() {
         guard ProcessInfo.processInfo.thermalState != .critical else {
             if captureSession.isRunning { captureSession.stopRunning() }
-            setError(L.tr("critical"))
+            setError(LocalizedMessage("critical"))
             DispatchQueue.main.async { self.isRunning = false }
             return
         }
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
         guard videoDeviceInput != nil else {
-            setError(L.tr("cam_err_input"))
+            setError(LocalizedMessage("cam_err_input"))
             return
         }
         if !captureSession.isRunning {
@@ -525,14 +551,14 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         } else {
             log("Capture session did not start")
             DispatchQueue.main.async {
-                if self.cameraError == nil { self.cameraError = L.tr("cam_err_start") }
+                if self.cameraError == nil { self.cameraError = LocalizedMessage("cam_err_start") }
             }
         }
         DispatchQueue.main.async { self.isRunning = running }
     }
 
     func stopForHeat() {
-        setError(L.tr("critical"))
+        setError(LocalizedMessage("critical"))
         stop()
     }
 
@@ -565,7 +591,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         if hdr && !supportsHDR(device, fps: s.fps) { return }
         guard !streaming || supportsStream(device) else { return }
         changingLens = true
-        lensWarning = ""
+        lensWarning = nil
         if streaming {
             sessionQueue.async { self.switchLive(to: device) }
             return
@@ -648,7 +674,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             publishLens(old.device, newLens: false)
             onLensFrame?()
         } else {
-            setError(L.tr("cam_err_input"))
+            setError(LocalizedMessage("cam_err_input"))
         }
         finishSwitch(failed: true)
     }
@@ -658,7 +684,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         previousLens = nil
         DispatchQueue.main.async {
             self.changingLens = false
-            if failed { self.lensWarning = L.tr("lens_failed") }
+            if failed { self.lensWarning = LocalizedMessage("lens_failed") }
         }
     }
 
@@ -682,49 +708,69 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
     }
 
-    private static func shutters(_ device: AVCaptureDevice) -> [Int] {
-        guard device.isExposureModeSupported(.custom) else { return [] }
+    private static func limits(_ device: AVCaptureDevice) -> ExposureLimits {
         let f = device.activeFormat
-        let maxSeconds = min(f.maxExposureDuration.seconds, device.activeVideoMaxFrameDuration.seconds)
-        return [24, 25, 30, 50, 60, 100, 120, 125, 200, 250, 500, 1000, 2000].filter {
-            let seconds = 1 / Double($0)
-            return seconds >= f.minExposureDuration.seconds && seconds <= maxSeconds
-        }
+        return ExposureLimits(shortest: f.minExposureDuration.seconds,
+                              longest: min(f.maxExposureDuration.seconds, device.activeVideoMinFrameDuration.seconds),
+                              auto: device.isExposureModeSupported(.continuousAutoExposure),
+                              custom: device.isExposureModeSupported(.custom))
     }
 
-    // A fixed shutter also fixes ISO on AVFoundation. Preserve brightness at
-    // the transition, bounded by the sensor's sensitivity range.
-    func setExposure(shutter denominator: Int, lowLight: Bool = false) {
+    // Caller owns the configuration lock and has checked the current format.
+    private func applyExposureLocked(_ mode: CameraExposure, to d: AVCaptureDevice, restoring: Bool) {
+        if d.isLowLightBoostSupported {
+            d.automaticallyEnablesLowLightBoostWhenAvailable = mode == .lowLight
+        }
+        switch mode {
+        case let .fixed(speed):
+            let f = d.activeFormat
+            let duration = CMTime(value: 1, timescale: CMTimeScale(speed))
+            let current = d.iso * Float(d.exposureDuration.seconds / duration.seconds)
+            let target = restoring ? (lockedISO ?? current) : current
+            let iso = min(f.maxISO, max(f.minISO, target))
+            if case .motion = selectedExposure { d.activeMaxExposureDuration = .invalid }
+            d.setExposureModeCustom(duration: duration, iso: iso, completionHandler: nil)
+            lockedISO = iso
+        case .motion, .auto, .lowLight:
+            d.exposureMode = .continuousAutoExposure
+            if case let .motion(speed) = mode {
+                d.activeMaxExposureDuration = CMTime(value: 1, timescale: CMTimeScale(speed))
+            } else {
+                d.activeMaxExposureDuration = .invalid
+            }
+            let bias: Float = mode == .lowLight ? 0.5 : (restoring && selectedExposure == mode ? d.exposureTargetBias : 0)
+            d.setExposureTargetBias(min(d.maxExposureTargetBias, max(d.minExposureTargetBias, bias)), completionHandler: nil)
+            lockedISO = nil
+        }
+        selectedExposure = mode
+    }
+
+    func setExposure(_ mode: CameraExposure) {
         sessionQueue.async {
-            guard let d = self.videoDeviceInput?.device else { return }
+            guard let device = self.videoDeviceInput?.device else { return }
             do {
-                try d.lockForConfiguration()
-                defer { d.unlockForConfiguration() }
-                let f = d.activeFormat
-                if denominator == 0 {
-                    guard d.isExposureModeSupported(.continuousAutoExposure) else { return }
-                    d.exposureMode = .continuousAutoExposure
-                    if d.isLowLightBoostSupported { d.automaticallyEnablesLowLightBoostWhenAvailable = lowLight }
-                    let bias = lowLight ? min(d.maxExposureTargetBias, 0.5) : 0
-                    d.setExposureTargetBias(bias, completionHandler: nil)
-                    DispatchQueue.main.async { self.exposureBias = bias }
-                } else {
-                    guard Self.shutters(d).contains(denominator) else { return }
-                    if d.isLowLightBoostSupported { d.automaticallyEnablesLowLightBoostWhenAvailable = false }
-                    let duration = CMTime(value: 1, timescale: CMTimeScale(denominator))
-                    let iso = d.iso * Float(d.exposureDuration.seconds / duration.seconds)
-                    d.setExposureModeCustom(duration: duration, iso: min(f.maxISO, max(f.minISO, iso)), completionHandler: nil)
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                guard Self.limits(device).allows(mode) else {
+                    DispatchQueue.main.async { self.exposureNotice = LocalizedMessage("exposure_unavailable") }
+                    return
                 }
+                self.applyExposureLocked(mode, to: device, restoring: false)
+                let bias = device.exposureTargetBias
                 DispatchQueue.main.async {
-                    self.shutter = denominator
-                    self.lowLight = lowLight
+                    self.exposure = mode
+                    self.exposureBias = bias
+                    self.exposureNotice = nil
                 }
-            } catch { self.setError(error.localizedDescription) }
+            } catch {
+                self.log("Exposure change failed: \(error.localizedDescription)")
+                DispatchQueue.main.async { self.exposureNotice = LocalizedMessage("exposure_unavailable") }
+            }
         }
     }
 
     func setExposureBias(_ bias: Float) {
-        guard shutter == 0, !lowLight else { return }
+        guard exposure.supportsBias else { return }
         guard let input = videoDeviceInput else { return }
         let device = input.device
 
@@ -842,7 +888,10 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     // MARK: - AVCaptureDataOutput SampleBuffer Delegates
 
     func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        if output == videoOutput { onVideoDrop?() }
+        guard output == videoOutput else { return }
+        let reason = CMGetAttachment(sampleBuffer, key: kCMSampleBufferAttachmentKey_DroppedFrameReason,
+                                     attachmentModeOut: nil) as? String
+        onVideoDrop?(reason)
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
@@ -884,22 +933,20 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     }
 
     @objc private func sessionWasInterrupted(_ notification: Notification) {
-        var reasonText = "unknown"
-        if let value = notification.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int,
-           let reason = AVCaptureSession.InterruptionReason(rawValue: value) {
-            switch reason {
-            case .videoDeviceNotAvailableInBackground: reasonText = "app in background"
-            case .audioDeviceInUseByAnotherClient: reasonText = "microphone in use by another app"
-            case .videoDeviceInUseByAnotherClient: reasonText = "camera in use by another app"
-            case .videoDeviceNotAvailableWithMultipleForegroundApps: reasonText = "camera unavailable in Split View / Slide Over"
-            case .videoDeviceNotAvailableDueToSystemPressure: reasonText = "device too hot (system pressure)"
-            default: reasonText = "reason \(value)"
-            }
+        let value = notification.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int
+        let message: LocalizedMessage
+        switch value.flatMap(AVCaptureSession.InterruptionReason.init(rawValue:)) {
+        case .videoDeviceNotAvailableInBackground: message = LocalizedMessage("cam_background")
+        case .audioDeviceInUseByAnotherClient: message = LocalizedMessage("cam_mic_busy")
+        case .videoDeviceInUseByAnotherClient: message = LocalizedMessage("cam_busy")
+        case .videoDeviceNotAvailableWithMultipleForegroundApps: message = LocalizedMessage("cam_multitasking")
+        case .videoDeviceNotAvailableDueToSystemPressure: message = LocalizedMessage("cam_pressure")
+        default: message = LocalizedMessage("cam_err_interrupted", detail: value.map(String.init))
         }
-        log("Session interrupted: \(reasonText)")
+        log("Session interrupted: \(message.key)")
         DispatchQueue.main.async {
             self.isRunning = false
-            self.cameraError = L.tr("cam_err_interrupted") + " (\(reasonText))"
+            self.cameraError = message
             self.cameraErrorIsPermission = false
         }
     }
@@ -919,7 +966,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             if self.pendingLens != nil {
                 self.restoreLens()
             } else {
-                self.setError(L.tr("cam_err_runtime") + ": " + text + " (\(error?.code.rawValue ?? 0))")
+                self.setError(LocalizedMessage("cam_err_runtime", detail: error.map { "\($0.localizedDescription) (\($0.code.rawValue))" }))
             }
         }
         // Media services reset (or a transient failure): try to bring the session back once

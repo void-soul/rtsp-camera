@@ -48,7 +48,7 @@ A cross-platform native RTSP camera streaming app that turns your phone into a h
 
 - Full RTSP 1.0 state machine: `OPTIONS → DESCRIBE → SETUP → PLAY → TEARDOWN`
 - SDP generation with extracted SPS/PPS/VPS parameter sets
-- A second client gets 453 while the current player is active. Complete track setup before PLAY. Both platforms return 455 for SETUP during playback.
+- Each stream accepts one active player. A second player requesting the same stream gets 453. Complete track setup before PLAY. Both platforms return 455 for SETUP during playback.
 - Each TCP track uses adjacent RTP and RTCP channels. Before PLAY, a repeated SETUP without explicit channels keeps the previous pair. Overlapping pairs return 461.
 - A failed TCP write ends the affected session. Repeated UDP send failures have a two-second grace period. UDP delivery statistics describe local writes and cannot confirm receipt by the player.
 - Client IP display and disconnect alert with flashing red border
@@ -115,6 +115,16 @@ xcodebuild -project ios/RTSPCamera.xcodeproj \
 2. Tap the start button — the RTSP URL appears in the top bar
 3. Open the displayed URL in your player. The iOS default is `rtsp://<phone-ip>:9527/live`.
 
+### iOS preview stream and horizon level
+
+On iOS 17.4 or later, starting the server also makes `rtsp://<phone-ip>:9527/preview` available. Use **Network Settings** before starting to change either path or turn the preview stream off. While streaming, open the same panel to copy the two URLs and check whether the preview player is connected. Both paths use the same network interface and RTSP port.
+
+The original stream keeps its configured encoder and audio settings. The preview is video only, preserves the aspect ratio at up to 640 pixels wide, and targets 15 fps and 1 Mbps. It uses H.264 for SDR and HEVC Main 10 for HLG. The second hardware encoder starts on preview PLAY and is released on disconnect. Each path negotiates TCP or UDP separately. UDP video uses ports 50000–50001 for the original stream and 50004–50005 for the preview.
+
+If iOS reports serious heat, the camera is under high pressure, memory is low, or capture is persistently slow, the app closes the preview first. The preview path returns 503 until conditions have been stable for 15 seconds. Reconnect the preview player after recovery. Critical heat stops both streams.
+
+The **Horizon level** switch in **More → Display** controls the phone display only. The line turns green within 0.5° of level and hides when pointing nearly straight up or down. Hiding the local viewfinder also stops motion sampling. Neither stream includes the overlay.
+
 ### Android controls and diagnostics
 
 | Control | Behavior |
@@ -123,7 +133,7 @@ xcodebuild -project ios/RTSPCamera.xcodeproj \
 | Adaptive bitrate | More than 5% loss reduces the target by 25%, down to 20% of the setting. 15 seconds of clean reports raise it by 10%. Reports are read over UDP and TCP. |
 | Network | RTSP port, path, and listen address (all interfaces or one local IPv4). |
 | Thermal protection (Android 10+) | At severe heat with the frame rate below 90%, the target drops to 75% after 10 seconds and 50% after 45 seconds. Every 30 stable seconds restores 25 points. Streaming stops at the emergency level, where Android closes the camera. |
-| HUD | RTP is the video RTP rate. TX is capture to local socket write. Loss is shown once a receiver report arrives. |
+| HUD | More → Display → Performance shows the iOS thermal level even before streaming and during cooldown. A heat cap is a percentage of the configured bitrate, independent of network adaptation. RTP is the video RTP rate. TX is capture to local socket write. Loss is shown once a receiver report arrives. |
 | Warnings | Heat, low frame rate, low memory, battery saver, and battery at or below 20% while not charging. |
 | Recovery | When the foreground camera is expected to produce video, a stall triggers one encoder restart per outage. The timeout is ten seconds before the first frame and four seconds thereafter. A second timeout stops the stream and reports the failure. Reconnecting a player cannot reset an ongoing stall. Startup has a separate 25-second deadline. |
 
@@ -131,18 +141,24 @@ xcodebuild -project ios/RTSPCamera.xcodeproj \
 
 | Control | Behavior |
 |---|---|
-| Network | Auto listens on all interfaces. Choose a specific local IPv4 address before starting to restrict the listener. Tap an address to copy its URL. If the selected address disappears, choose another one and restart. |
+| Camera IP and Network | The top bar shows the camera IP and port above the transport and receiver. Tap it to open Network before starting or to copy the main URL during streaming. In Network, each interface has separate copy buttons for the original and preview URLs. Auto listens on all interfaces. Choose a specific IPv4 address to restrict the listener. |
+| More | Display includes the horizon and performance monitor. Audio and torch includes the microphone and light. Language and Help are also here. |
 | Lens | The default is the rear wide camera. Select Auto to let iOS switch physical cameras based on zoom, focus and light. While streaming, incompatible lenses are disabled. |
-| Auto / 推荐 | Optional bottom-bar switch. Sets HEVC, ABR, stabilization off, GOP of 30 frames (24 at 24 fps), and a target based on validated size and FPS. Examples include 1080p60 at 10 Mbps, 4K30 at 15 Mbps and 4K60 at 25 Mbps. HLG increases the target by 20%, rounded up. Editing a managed setting or turning Auto off keeps the current values in manual mode. Stop H.264 streaming before enabling. |
+| Auto setup / 推荐参数 | Choose Endurance, Balanced, Sports or Manual. The menu shows targets for the current resolution, FPS and HDR. Presets enable H.265 and adaptive bitrate, disable stabilization and keep thermal protection. Manual keeps current settings. Editing bitrate, codec, GOP, rate mode, stabilization or shutter switches to Manual. Stop H.264 streaming before selecting a preset. |
+| Endurance / 长效 | 4K60 uses 20 Mbps (24 Mbps HLG), GOP 60 and auto exposure. At lower frame rates the interval is one second. |
+| Balanced / 均衡 | 4K60 uses 25 Mbps (30 Mbps HLG), GOP 30 and auto exposure. Previous versions with recommendations enabled use this mode after upgrade. |
+| Sports / 高速运动 | 4K60 uses 40 Mbps (45 Mbps HLG) and GOP 5. Automatic exposure is capped at 1/500 s through 60 fps and 1/1000 s above 60 fps. Short exposures need more light. |
 | RES, FPS, GOP | Choose a resolution before connecting a player. FPS is filtered by exact lens format. FPS and GOP can change during playback. |
-| IMAGE → HDR | Before streaming, choose H.265 and a lens, resolution and FPS that expose 10-bit HLG. This session-only option uses HEVC Main 10, BT.2020 and HLG. Disable HDR before changing the codec or resolution. Use an HLG-aware player. This is not a Dolby Vision stream. |
-| IMAGE → Low light | Requests continuous auto exposure at +0.5 EV and native low-light boost where supported. The optional 30 FPS action gives the sensor more exposure time. At maximum ISO and shutter duration, EV alone cannot brighten the scene. |
-| IMAGE → Shutter | Physical cameras expose shutter presets bounded by the active format and frame period. Changing the shutter compensates ISO once, within sensor limits, then locks it. AUTO restores continuous exposure at zero bias. |
-| IMAGE → Anti-flicker | Select the local lighting frequency. 50 Hz uses 1/100 s, 60 Hz uses 1/120 s. LED dimmers using other frequencies may still flicker. |
+| Image → More → HDR | Before streaming, choose H.265 and a lens, resolution and FPS that expose 10-bit HLG. This session-only option uses HEVC Main 10, BT.2020 and HLG. Disable HDR before changing the codec or resolution. Use an HLG-aware player. This is not a Dolby Vision stream. |
+| Image → Sports | Limit automatic exposure to 1/250, 1/500, 1/1000 or 1/2000 s. The [iOS autoexposure limit](https://developer.apple.com/documentation/avfoundation/avcapturedevice/activemaxexposureduration) lets the camera use shorter exposures and adjust ISO. Start at 1/500 s for running and add light before trying faster speeds. |
+| Image → Fixed | Fast and Standard group the shutter presets. A selection compensates ISO once within sensor limits and then [locks exposure time and ISO](https://developer.apple.com/documentation/avfoundation/avcapturedevice/setexposuremodecustom(duration:iso:completionhandler:)). Check the measured duration and ISO in the header. Auto exposure clears the lock and the sports limit. |
+| Image → Flicker | The 50 and 60 Hz buttons apply fixed 1/100 and 1/120 s shutters. Speeds that exceed the frame period are unavailable. High-speed motion may blur at these settings. For dimmed LEDs, start near the measured flicker frequency, adjust the denominator and tap Apply while watching for bands. This is manual tuning. See [lighting and shutter guidance](https://www.sony.com/electronics/support/e-mount-body-ilce-5000-series/articles/00122281). |
+| Image → More → Low light | Requests continuous auto exposure at +0.5 EV and native low-light boost where supported. This can lengthen exposure. Change frame rate separately with FPS. |
 | Power | Toggle the eye icon to stop local preview without affecting the stream. Preview-only mode disables video data delivery to the encoder. The app requests power-efficient VideoToolbox encoding and lossless packed HDR buffers when the camera supports them. GOP is a frame-count limit. Encoders can insert earlier keyframes. |
-| RATE | ABR reduces the current target by 25% when a receiver reports more than 5% loss, with a floor of 20% of the user setting. After 15 seconds of clean reports it increases the network target by 10%. TARGET ignores network loss for bitrate control. |
+| STAB / 防抖 | Uses standard video stabilization to reduce camera shake. For subject motion, choose a shorter exposure under Image → Sports. |
+| Rate mode / 码率模式 | Adaptive (ABR) reduces the current target by 25% when a receiver reports more than 5% loss, with a floor of 20% of the user setting. After 15 seconds of clean reports it increases the network target by 10%. Target ignores network loss for bitrate control. |
 | Thermal protection | Both iOS modes keep the full user ceiling at nominal and fair. Serious heat pauses local preview. Sustained camera pressure beyond system temperature alone or slow encoding below 90% of requested FPS while serious caps the target at 75% after 10 seconds and 50% after 45 seconds. Every 30 stable seconds restores 25 percentage points. Cooling to fair or nominal restores the full ceiling. Critical heat stops streaming and capture. Retry after cooling. The encoder targets an average bitrate. It cannot guarantee constant output. |
-| HUD | RTP is the video RTP rate. TX measures capture to local send completion, excluding receiver buffering and display. LOSS is unavailable until an RTCP report arrives. DROP estimates upstream losses using the larger of camera and encoded timestamp gap counts, then adds queue drops. |
+| HUD | More → Display → Performance shows the iOS thermal level even before streaming and during cooldown. A heat cap is a percentage of the configured bitrate, independent of network adaptation. RTP is the video RTP rate. TX measures capture to local send completion, excluding receiver buffering and display. LOSS is unavailable until an RTCP report arrives. DROP estimates upstream losses using the larger of camera and encoded timestamp gap counts, then adds queue drops. |
 | Warnings | The app indicates thermal limits, camera pressure, sustained low FPS, memory warnings, low power mode and battery at or below 20%. Low FPS alone does not prove CPU throttling. |
 | Encoder recovery | Four silent checks trigger one restart if thermal conditions permit. At the fifteenth check a newly lifted restriction allows the first retry. If the restriction persists, or fifteen checks pass without output after a retry, streaming stops. Camera interruptions suspend the check. |
 | Controls | Use the button above the red start/stop button to collapse and restore controls. Tapping the image leaves the controls unchanged. |

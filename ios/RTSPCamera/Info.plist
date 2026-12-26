@@ -22,6 +22,8 @@
 	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>This app requires access to the camera to capture and stream live video over RTSP.</string>
+	<key>NSMotionUsageDescription</key>
+	<string>Use gravity to show a horizon level on the camera preview.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>This app requires access to the microphone to capture and stream live audio over RTSP.</string>
 	<key>UIApplicationSceneManifest</key>

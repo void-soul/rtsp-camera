@@ -7,6 +7,8 @@ final class SharedStreamState {
     let clock: CMClock
     let includeCaptureTime: Bool
     let cname = UUID().uuidString
+    // Interleave audio and video on this connection only.
+    let tcpWrites = DispatchQueue(label: "com.gld.rtsp_camera.tcpWriteQueue", qos: .userInteractive)
     private var startPts: Int64?
     private let lock = NSLock()
 
@@ -245,14 +247,6 @@ class RTPSender {
 
     
     private let queue = DispatchQueue(label: "com.gld.rtsp_camera.rtpSenderQueue", qos: .userInteractive)
-
-    /// Shared serial queue for all TCP writes to a given connection.
-    /// Video and audio RTPSenders share the same NWConnection in TCP interleaved mode;
-    /// without serialization, concurrent `NWConnection.send` calls from each sender's
-    /// queue can interleave the 4-byte `$|ch|len` interleaved headers, corrupting the
-    /// client's RTSP/RTP demuxer. Routing every actual socket write through this single
-    /// serial queue guarantees strict FIFO ordering on the byte stream.
-    static let sharedTcpWriteQueue = DispatchQueue(label: "com.gld.rtsp_camera.tcpWriteQueue", qos: .userInteractive)
 
     /// Set true when the sender is stopped or its connection is known to be dead.
     /// Checked before accepting each frame and after waiting for a slot.
@@ -497,7 +491,7 @@ class RTPSender {
         }
         let bytes = frame.bytes
         let data = frame.data
-        RTPSender.sharedTcpWriteQueue.async { [weak self, data] in
+        sharedState.tcpWrites.async { [weak self, data] in
             guard let self, !self.isStoppedFlag() else { return }
             connection.send(content: data, completion: .contentProcessed { [weak self] error in
                 guard let self else { return }

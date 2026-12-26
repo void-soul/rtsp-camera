@@ -1,0 +1,193 @@
+import Foundation
+import VideoToolbox
+import Network
+
+/// Sample by capture time so that 24, 30, 60 and 120 fps sources all stay
+/// close to 15 fps. Never try to make up missed frames after a camera switch.
+struct PreviewCadence {
+    private var next: Int64?
+    private let step: Int64 = 66_667
+
+    mutating func accept(_ pts: Int64) -> Bool {
+        if let next, abs(pts - next) < 2 * step {
+            guard pts + 2_000 >= next else { return false }
+            self.next = max(next + step, pts + 2_001)
+        } else {
+            next = pts + step
+        }
+        return true
+    }
+}
+
+/// One pipeline per preview PLAY. No scaling, pool or second encoder at DESCRIBE.
+@available(iOS 17.4, *)
+final class PreviewPipeline {
+    private let encoder = H264Encoder(requireHardware: true)
+    private let frames = FrameProvider<EncodedVideo>(capacity: 3, byteLimit: 512 * 1024)
+    private let work = DispatchQueue(label: "com.gld.rtsp_camera.preview", qos: .utility)
+    private let slot = DispatchSemaphore(value: 1)
+    private var cadence = PreviewCadence()
+    private var transfer: VTPixelTransferSession?
+    private var pool: CVPixelBufferPool?
+    private var failed = false
+    private let hdr: Bool
+    private let onFailure: () -> Void
+    private let limit = [kCVPixelBufferPoolAllocationThresholdKey: 4] as CFDictionary
+
+    init(hdr: Bool, onFailure: @escaping () -> Void, send: @escaping (EncodedVideo, Int64) -> Void) {
+        self.hdr = hdr
+        self.onFailure = onFailure
+        frames.keyframeRequester = { [weak encoder] in encoder?.requestKeyframe() }
+        frames.setConsumer { send($0.data, $0.timestampUs) }
+        encoder.setCallback { [weak frames] data, key, pts in
+            frames?.add(data, timestampUs: pts, isKeyFrame: key)
+        }
+    }
+
+    // Called on the serial camera queue, after submitting the main frame.
+    func offer(_ source: CVPixelBuffer, pts: Int64) {
+        guard cadence.accept(pts), slot.wait(timeout: .now()) == .success else { return }
+        work.async {
+            defer { self.slot.signal() }
+            guard !self.failed, self.frames.hasConsumer else { return }
+            autoreleasepool {
+                if !self.process(source, pts: pts) {
+                    self.failed = true
+                    self.onFailure()
+                }
+            }
+        }
+    }
+
+    private func process(_ source: CVPixelBuffer, pts: Int64) -> Bool {
+        if transfer == nil {
+            let w = CVPixelBufferGetWidth(source), h = CVPixelBufferGetHeight(source)
+            let width = min(w, 640)
+            let height = max(2, Int((Double(h * width) / Double(w * 2)).rounded()) * 2)
+            let format = hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            let attributes: [CFString: Any] = [
+                kCVPixelBufferWidthKey: width, kCVPixelBufferHeightKey: height,
+                kCVPixelBufferPixelFormatTypeKey: format, kCVPixelBufferIOSurfacePropertiesKey: [:] as NSDictionary
+            ]
+            guard VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &transfer) == noErr,
+                  CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &pool) == kCVReturnSuccess,
+                  encoder.configure(width: Int32(width), height: Int32(height), codec: hdr ? "h265" : "h264",
+                                    fps: 15, bitrateMbps: 1, gop: 15, hdr: hdr) else { return false }
+        }
+        guard let pool, let transfer else { return false }
+        var destination: CVPixelBuffer?
+        let status = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, limit, &destination)
+        if status == kCVReturnWouldExceedAllocationThreshold { return true }
+        guard status == kCVReturnSuccess, let destination,
+              VTPixelTransferSessionTransferImage(transfer, from: source, to: destination) == noErr else { return false }
+        encoder.encode(pixelBuffer: destination, timestampUs: pts)
+        return true
+    }
+
+    func stop() {
+        frames.setConsumer(nil)
+        work.async {
+            self.encoder.stop()
+            if let transfer = self.transfer { VTPixelTransferSessionInvalidate(transfer) }
+            self.transfer = nil
+            self.pool = nil
+        }
+    }
+}
+
+/// Control and telemetry run on main. The camera queue only takes a snapshot
+/// of the current input closure and never waits for a player or encoder.
+final class PreviewStream {
+    private let lock = NSLock()
+    private var input: ((CVPixelBuffer, Int64) -> Void)?
+    private var teardown: (() -> Void)?
+    private var sender: RTPSender?
+    private weak var server: SimpleRTSPServer?
+    private weak var connection: NWConnection?
+    private var lastFrames: Int64 = 0
+    private var stalledTicks = 0
+    private var resumeAfter = 0.0
+    private(set) var paused = false
+    var playing: Bool { sender != nil }
+    var sentFrames: Int64 { sender?.deliveryStats.frames ?? 0 }
+    var sentBytes: Int64 { sender?.deliveryStats.bytes ?? 0 }
+
+    func offer(_ buffer: CVPixelBuffer, pts: Int64) {
+        guard lock.try() else { return }
+        let current = input
+        lock.unlock()
+        current?(buffer, pts)
+    }
+
+    func play(server: SimpleRTSPServer, host: String, port: UInt16, tcp: Bool, connection: NWConnection,
+              channel: Int, state: SharedStreamState) {
+        guard #available(iOS 17.4, *), !paused, let mount = server.preview else {
+            server.failSession(connection, reason: "Preview unavailable")
+            return
+        }
+        stop()
+        self.server = server
+        self.connection = connection
+        let sender = RTPSender(clientHost: host, clientPort: port, localPort: tcp ? nil : mount.udpBasePort,
+                               codec: mount.videoCodec, isTcp: tcp, tcpConnection: connection,
+                               tcpChannel: channel, sharedState: state)
+        self.sender = sender
+        let fail: (String) -> Void = { [weak server, weak connection] reason in
+            if let connection { server?.failSession(connection, reason: reason) }
+        }
+        sender.onFailure = fail
+        let activity = { [weak server, weak connection] in
+            if let connection { server?.recordActivity(connection) }
+        }
+        sender.onDelivery = activity
+        sender.onPacketLoss = { _ in activity() }
+        sender.start()
+        let pipeline = PreviewPipeline(hdr: mount.videoCodec == "h265", onFailure: {
+            fail("Preview scaling or hardware encoder unavailable")
+        }) { [weak sender] frame, pts in
+            sender?.sendFrame(.video(frame), timestampUs: pts)
+        }
+        teardown = { pipeline.stop() }
+        lock.lock()
+        input = { pipeline.offer($0, pts: $1) }
+        lock.unlock()
+    }
+
+    func stop() {
+        lock.lock()
+        input = nil
+        lock.unlock()
+        sender?.stop()
+        sender = nil
+        teardown?()
+        teardown = nil
+        connection = nil
+        server = nil
+        lastFrames = 0
+        stalledTicks = 0
+    }
+
+    func protect(_ stressed: Bool, server: SimpleRTSPServer, now: Double) {
+        if stressed { resumeAfter = now + 15 }
+        let suspend = now < resumeAfter
+        guard suspend != paused else { return }
+        paused = suspend
+        if paused { stop() }
+        server.pausePreview(paused)
+    }
+
+    func checkProgress() {
+        guard let sender, let connection else { return }
+        let count = sender.deliveryStats.frames
+        stalledTicks = count == lastFrames ? stalledTicks + 1 : 0
+        lastFrames = count
+        if stalledTicks >= 5 { server?.failSession(connection, reason: "Preview stalled") }
+    }
+
+    func reset() {
+        stop()
+        paused = false
+        resumeAfter = 0
+    }
+}

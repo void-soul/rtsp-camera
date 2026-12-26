@@ -17,15 +17,24 @@ class SettingsManager {
         set { defaults.set(newValue, forKey: "fps") }
     }
     
-    var recommended: Bool {
-        get { defaults.bool(forKey: "recommended") }
-        set { defaults.set(newValue, forKey: "recommended") }
+    var streamMode: StreamMode {
+        get {
+            StreamMode.saved(defaults.string(forKey: "streamMode"),
+                             legacyRecommended: defaults.bool(forKey: "recommended"))
+        }
+        set {
+            defaults.set(newValue.rawValue, forKey: "streamMode")
+            defaults.set(newValue != .manual, forKey: "recommended")
+        }
+    }
+
+    func profile(for mode: StreamMode, hdr: Bool) -> StreamProfile? {
+        StreamProfile(mode: mode, width: getWidth(), height: getHeight(), fps: fps, hdr: hdr)
     }
 
     @discardableResult
     func applyRecommendation(hdr: Bool) -> Bool {
-        guard recommended else { return false }
-        let profile = StreamProfile(width: getWidth(), height: getHeight(), fps: fps, hdr: hdr)
+        guard let profile = profile(for: streamMode, hdr: hdr) else { return false }
         let reset = bitrate != profile.bitrate || adaptiveBitrate != profile.adaptive
         if bitrate != profile.bitrate { bitrate = profile.bitrate }
         if gop != profile.gop { gop = profile.gop }
@@ -78,6 +87,16 @@ class SettingsManager {
         get { defaults.object(forKey: "previewEnabled") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "previewEnabled") }
     }
+
+    var previewPath: String {
+        get { defaults.string(forKey: "previewPath") ?? (rtspPath == "/preview" ? "/live" : "/preview") }
+        set { defaults.set(newValue, forKey: "previewPath") }
+    }
+
+    var remotePreviewEnabled: Bool {
+        get { defaults.object(forKey: "remotePreviewEnabled") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "remotePreviewEnabled") }
+    }
     
     var perfMonitorEnabled: Bool {
         get { defaults.bool(forKey: "perfMonitorEnabled") }
@@ -111,5 +130,19 @@ class SettingsManager {
             return height
         }
         return 720
+    }
+}
+
+// MARK: - SettingsManager language support
+extension SettingsManager {
+    /// Stored language preference: "auto", "zh", or "en".
+    var language: String {
+        get { defaults.string(forKey: "language") ?? "auto" }
+        set { defaults.set(newValue, forKey: "language") }
+    }
+
+    /// Resolve the stored preference to a concrete language code ("zh"/"en").
+    var resolvedLanguage: String {
+        return AppLanguage(rawValue: language)?.resolved ?? "en"
     }
 }

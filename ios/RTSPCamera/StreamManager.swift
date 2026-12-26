@@ -17,7 +17,7 @@ class StreamManager: NSObject, ObservableObject {
     @Published var transportMode: String?
     @Published private(set) var memoryPressure = false
     private var lastMemoryWarning: TimeInterval = -.infinity
-    @Published var networkError = ""
+    @Published var networkError: LocalizedMessage?
     @Published private(set) var thermalState = ProcessInfo.processInfo.thermalState
     @Published private(set) var lowBattery = false
     @Published private(set) var lowPower = false
@@ -34,6 +34,7 @@ class StreamManager: NSObject, ObservableObject {
 
     @Published var totalSentFrames: Int64 = 0
     @Published var totalDroppedFrames: Int64 = 0
+    private var previousDrops: FrameProvider<EncodedVideo>.DropStats?
     @Published var currentLossPercent: Double = 0.0
     @Published var abrTargetBitrateMbps: Double = 0.0
     
@@ -45,6 +46,10 @@ class StreamManager: NSObject, ObservableObject {
     let cameraManager = CameraManager()
     private var rtspServer: SimpleRTSPServer?
 
+    let remotePreview = PreviewStream()
+    @Published private(set) var previewPlaying = false
+    @Published private(set) var previewPaused = false
+    @Published private(set) var previewUrl = ""
     private let videoEncoder = H264Encoder()
     private let audioEncoder = AudioEncoder()
 
@@ -61,6 +66,16 @@ class StreamManager: NSObject, ObservableObject {
         setupCallbacks()
         NotificationCenter.default.addObserver(self, selector: #selector(releaseQueuedFrames),
             name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        // Keep the HUD current during preview and while cooling after a thermal stop.
+        thermalObserver = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.applyThermalState(ProcessInfo.processInfo.thermalState)
+        }
+    }
+
+    deinit {
+        if let thermalObserver { NotificationCenter.default.removeObserver(thermalObserver) }
     }
     
     @objc private func releaseQueuedFrames() {
@@ -70,20 +85,26 @@ class StreamManager: NSObject, ObservableObject {
         audioFrameProvider.discardPending()
         lastMemoryWarning = CACurrentMediaTime()
         memoryPressure = true
+        protectPreview()
     }
 
     private func setupCallbacks() {
         cameraManager.onLensFrame = { [weak self] in self?.videoEncoder.requestKeyframe() }
-        cameraManager.onVideoDrop = { [weak self] in self?.videoFrameProvider.recordCaptureDrop() }
+        cameraManager.onVideoDrop = { [weak self] reason in
+            self?.videoFrameProvider.recordCaptureDrop(reason: reason)
+        }
         // Prime SDP once. A listener with no viewers does not need continuous encoding.
         cameraManager.onVideoSampleBuffer = { [weak self] sampleBuffer in
-            guard let self, self.videoFrameProvider.hasConsumer || self.videoEncoder.needsParameterSets else { return }
+            guard let self else { return }
 
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             let timestampUs = Int64(CMTimeGetSeconds(pts) * 1_000_000)
 
-            self.videoEncoder.encode(pixelBuffer: pixelBuffer, timestampUs: timestampUs)
+            if self.videoFrameProvider.hasConsumer || self.videoEncoder.needsParameterSets {
+                self.videoEncoder.encode(pixelBuffer: pixelBuffer, timestampUs: timestampUs)
+            }
+            self.remotePreview.offer(pixelBuffer, pts: timestampUs)
         }
 
         // Audio is only needed once the client has negotiated its track.
@@ -94,7 +115,7 @@ class StreamManager: NSObject, ObservableObject {
 
         // Queue immutable encoder output without copying the frame.
         videoEncoder.setCallback(onDrop: { [weak self] in
-            self?.videoFrameProvider.recordCaptureDrop()
+            self?.videoFrameProvider.recordEncoderDrop()
         }) { [weak self] data, isKeyFrame, timestampUs in
             self?.videoFrameProvider.add(data, timestampUs: timestampUs, isKeyFrame: isKeyFrame)
         }
@@ -128,7 +149,7 @@ class StreamManager: NSObject, ObservableObject {
         updateRecoveryWindow()
         guard videoEncoder.configure(width: Int32(s.getWidth()), height: Int32(s.getHeight()),
                                codec: s.videoCodec, fps: s.fps, bitrateMbps: s.bitrate, gop: s.gop, hdr: cameraManager.hdr) else {
-            networkError = L.tr("encode_config_error")
+            networkError = LocalizedMessage("encode_config_error")
             stopServer()
             return
         }
@@ -139,7 +160,7 @@ class StreamManager: NSObject, ObservableObject {
     func startServer() {
         guard !isServerRunning, !isStopping else { return }
         guard ProcessInfo.processInfo.thermalState != .critical else {
-            networkError = ""
+            networkError = nil
             cameraManager.stopForHeat()
             return
         }
@@ -159,20 +180,27 @@ class StreamManager: NSObject, ObservableObject {
         guard !caps.frameRates(for: settings.resolution).isEmpty else { return }
         settings.fps = caps.validatedFPS(settings.fps, for: settings.resolution)
         settings.applyRecommendation(hdr: cameraManager.hdr)
-        networkError = ""
+        networkError = nil
         let ip = settings.bindIP.isEmpty ? Utils.getIPAddress() : settings.bindIP
         guard settings.bindIP.isEmpty || Utils.addresses().contains(where: { $0.ip == ip }) else {
-            networkError = L.tr("no_interface") + ip
+            networkError = LocalizedMessage("no_interface", detail: ip)
             return
         }
         streamUrl = "rtsp://\(ip):\(settings.rtspPort)\(settings.rtspPath)"
         print("[RTSPCamera] startServer called, URL: \(streamUrl)")
 
+        var preview: RTSPMount?
+        if #available(iOS 17.4, *), settings.remotePreviewEnabled,
+           RTSPMount.distinct(settings.rtspPath, settings.previewPath) {
+            preview = RTSPMount(path: settings.previewPath, videoCodec: cameraManager.hdr ? "h265" : "h264",
+                                audioEnabled: false, udpBasePort: 50004)
+            previewUrl = "rtsp://\(ip):\(settings.rtspPort)\(settings.previewPath)"
+        }
         rtspServer = SimpleRTSPServer(
             port: UInt16(settings.rtspPort),
             path: settings.rtspPath,
             videoCodec: settings.videoCodec,
-            audioEnabled: settings.audioEnabled
+            audioEnabled: settings.audioEnabled, preview: preview
         )
 
         guard let server = rtspServer else { return }
@@ -181,7 +209,7 @@ class StreamManager: NSObject, ObservableObject {
         server.onFailure = { [weak self, weak server] message in
             DispatchQueue.main.async {
                 guard let self, let server, self.rtspServer === server else { return }
-                self.networkError = message
+                self.networkError = LocalizedMessage("rtsp_failure", detail: message)
                 self.stopServer()
             }
         }
@@ -193,17 +221,17 @@ class StreamManager: NSObject, ObservableObject {
             }
         }
         server.onTransportEvent = { [weak self] message in self?.cameraManager.log(message) }
-        server.onVideoLoss = { [weak self, weak server] lost in
+        server.main.onVideoLoss = { [weak self, weak server] lost in
             DispatchQueue.main.async {
                 guard let self, let server, self.rtspServer === server else { return }
                 self.handlePacketLoss(fractionLost: lost)
             }
         }
-        rtspServer?.getSps = { [weak self] in self?.videoEncoder.sps }
-        rtspServer?.getPps = { [weak self] in self?.videoEncoder.pps }
-        rtspServer?.getVps = { [weak self] in self?.videoEncoder.vps }
+        server.main.getSps = { [weak self] in self?.videoEncoder.sps }
+        server.main.getPps = { [weak self] in self?.videoEncoder.pps }
+        server.main.getVps = { [weak self] in self?.videoEncoder.vps }
 
-        rtspServer?.onClientChange = { [weak self, weak server] ip in
+        server.main.onClientChange = { [weak self, weak server] ip in
             DispatchQueue.main.async {
                 guard let server, self?.rtspServer === server else { return }
                 let wasConnected = self?.isClientConnected ?? false
@@ -222,7 +250,7 @@ class StreamManager: NSObject, ObservableObject {
             }
         }
 
-        server.onSessionPlay = { [weak self, weak server] host, video, audio, tcp, connection, vch, ach, captureTime in
+        server.main.onSessionPlay = { [weak self, weak server] host, video, audio, tcp, connection, vch, ach, captureTime in
             DispatchQueue.main.async {
                 guard let self, let server, self.rtspServer === server else { return }
                 self.startStreaming(clientHost: host, videoPort: video, audioPort: audio,
@@ -230,16 +258,34 @@ class StreamManager: NSObject, ObservableObject {
                                     captureTime: captureTime)
             }
         }
-        server.onSessionStop = { [weak self, weak server] in
+        server.main.onSessionStop = { [weak self, weak server] in
             DispatchQueue.main.async {
                 guard let self, let server, self.rtspServer === server else { return }
                 self.stopStreaming()
             }
         }
 
+        preview?.onSessionPlay = { [weak self, weak server] host, port, _, tcp, connection, channel, _, captureTime in
+            DispatchQueue.main.async {
+                guard let self, let server, self.rtspServer === server else { return }
+                self.remotePreview.play(server: server, host: host, port: port, tcp: tcp, connection: connection,
+                                        channel: channel, state: self.streamState(captureTime: captureTime))
+                self.previewPlaying = self.remotePreview.playing
+                if self.previewPlaying { SyncClock.shared.setLive(true) }
+            }
+        }
+        preview?.onSessionStop = { [weak self, weak server] in
+            DispatchQueue.main.async {
+                guard let self, let server, self.rtspServer === server else { return }
+                self.remotePreview.stop()
+                self.previewPlaying = false
+                SyncClock.shared.setLive(self.videoSender != nil)
+            }
+        }
+
         isServerRunning = true
         networkTarget = settings.bitrate * 1_000_000
-        startThermalMonitor()
+        applyThermalState(ProcessInfo.processInfo.thermalState)
         guard isServerRunning else { return }
         UIDevice.current.isBatteryMonitoringEnabled = true
         startFpsMonitor()
@@ -268,7 +314,12 @@ class StreamManager: NSObject, ObservableObject {
         let session = AVAudioSession.sharedInstance()
         do {
             // Configure for background audio playback
-            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
+            #if compiler(>=6.2)
+            let bluetooth: AVAudioSession.CategoryOptions = .allowBluetoothHFP
+            #else
+            let bluetooth: AVAudioSession.CategoryOptions = .allowBluetooth
+            #endif
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, bluetooth])
             try? session.setPreferredSampleRate(44100)
             try session.setActive(true)
         } catch {
@@ -290,11 +341,15 @@ class StreamManager: NSObject, ObservableObject {
         isClientConnected = false
         clientIp = nil
         transportMode = nil
+        remotePreview.reset()
+        previewUrl = ""
+        previewPlaying = false
+        previewPaused = false
         rtspServer?.stop()
         rtspServer = nil
         isStopping = true
         isServerRunning = false
-        stopThermalMonitor()
+        thermalPolicy = ThermalPolicy()
         stopFpsMonitor()
         UIDevice.current.isBatteryMonitoringEnabled = false
         clientDisconnected = false
@@ -331,8 +386,29 @@ class StreamManager: NSObject, ObservableObject {
     private var abrZeroLossDuration: TimeInterval = 0
     // Share of the user bitrate allowed at the current temperature (1.0 = no limit)
     private var thermalPolicy = ThermalPolicy()
+    var thermalLimitPercent: Int? { thermalPolicy.bitrateLimitPercent }
     var pausePreview: Bool { isServerRunning && thermalState == .serious }
     private var thermalObserver: NSObjectProtocol?
+
+    private func streamState(captureTime: Bool) -> SharedStreamState {
+        let session = cameraManager.captureSession
+        let clock: CMClock?
+        if #available(iOS 15.4, *) { clock = session.synchronizationClock }
+        else { clock = session.masterClock }
+        return SharedStreamState(clock: clock ?? CMClockGetHostTimeClock(), includeCaptureTime: captureTime)
+    }
+
+    private func protectPreview() {
+        guard let server = rtspServer, server.preview != nil else { return }
+        let stressed = thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue ||
+            cameraManager.highPressure || slowCapture || memoryPressure
+        remotePreview.protect(stressed, server: server, now: CACurrentMediaTime())
+        if previewPaused != remotePreview.paused { previewPaused = remotePreview.paused }
+        if previewPlaying && !remotePreview.playing {
+            previewPlaying = false
+            SyncClock.shared.setLive(videoSender != nil)
+        }
+    }
 
     private func startStreaming(
         clientHost: String,
@@ -353,15 +429,11 @@ class StreamManager: NSObject, ObservableObject {
         // Each PLAY owns a fresh clock shared by its video and audio senders.
         videoWatchdog = VideoWatchdog()
         SyncClock.shared.setLive(true)
-        let session = cameraManager.captureSession
-        let clock: CMClock?
-        if #available(iOS 15.4, *) { clock = session.synchronizationClock }
-        else { clock = session.masterClock }
-        let sharedStreamState = SharedStreamState(clock: clock ?? CMClockGetHostTimeClock(),
-                                                  includeCaptureTime: captureTime)
+        let sharedStreamState = streamState(captureTime: captureTime)
         let onFailure: (String) -> Void = { [weak server = rtspServer, weak connection] message in
             if let connection { server?.failSession(connection, reason: message) }
         }
+        previousDrops = nil
         previousSample = 0
         previousBytes = 0
 
@@ -447,27 +519,10 @@ class StreamManager: NSObject, ObservableObject {
         return max(user / 5, Int(Double(user) * thermalPolicy.factor))
     }
 
-    private func startThermalMonitor() {
-        guard thermalObserver == nil else { return }
-        thermalObserver = NotificationCenter.default.addObserver(
-            forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            self?.applyThermalState(ProcessInfo.processInfo.thermalState)
-        }
-        applyThermalState(ProcessInfo.processInfo.thermalState)
-    }
-
-    private func stopThermalMonitor() {
-        if let observer = thermalObserver {
-            NotificationCenter.default.removeObserver(observer)
-            thermalObserver = nil
-        }
-        thermalPolicy = ThermalPolicy()
-    }
-
     private func applyThermalState(_ state: ProcessInfo.ThermalState) {
-        guard isServerRunning else { return }
         if thermalState != state { thermalState = state }
+        guard isServerRunning else { return }
+        protectPreview()
         let previous = thermalPolicy.factor
         thermalPolicy.update(state, stressed: cameraManager.highPressure || slowCapture, now: CACurrentMediaTime())
         if thermalPolicy.factor == 0 {
@@ -511,7 +566,7 @@ class StreamManager: NSObject, ObservableObject {
     }
 
     private func stopStreaming() {
-        SyncClock.shared.setLive(false)
+        SyncClock.shared.setLive(remotePreview.playing)
         wantsRecoveryWindow = false
         updateRecoveryWindow()
         // Only stop senders — keep encoder running so SPS/PPS remain available
@@ -565,7 +620,7 @@ class StreamManager: NSObject, ObservableObject {
         case .wait:
             return
         case .stop:
-            networkError = L.tr("video_timeout")
+            networkError = LocalizedMessage("video_timeout")
             stopServer()
             return
         case .restart:
@@ -582,7 +637,15 @@ class StreamManager: NSObject, ObservableObject {
         let stats = videoSender?.deliveryStats
         totalSentFrames = stats?.frames ?? 0
         sendDelayMs = stats?.latencyMs ?? 0
-        totalDroppedFrames = Int64(videoFrameProvider.totalDroppedFrames) + (stats?.failedFrames ?? 0)
+        let drops = videoFrameProvider.dropStats
+        let failures = stats?.failedFrames ?? 0
+        let total = Int64(drops.total) + failures
+        if total > 0 && (drops != previousDrops || total != totalDroppedFrames) {
+            print("Video drops: camera=\(drops.camera) lastReason=\(drops.lastCameraReason ?? "-") " +
+                  "encoder=\(drops.encoder) ptsGaps=\(drops.gaps) queue=\(drops.queue) send=\(failures)")
+        }
+        previousDrops = drops
+        totalDroppedFrames = total
         let now = CACurrentMediaTime()
         if memoryPressure && now - lastMemoryWarning > 15 {
             memoryPressure = false
@@ -605,7 +668,7 @@ class StreamManager: NSObject, ObservableObject {
         guard isServerRunning else { return }
         let settings = SettingsManager.shared
         if !settings.bindIP.isEmpty && !Utils.addresses().contains(where: { $0.ip == settings.bindIP }) {
-            networkError = L.tr("no_interface") + settings.bindIP
+            networkError = LocalizedMessage("no_interface", detail: settings.bindIP)
             stopServer()
             return
         }
@@ -613,6 +676,12 @@ class StreamManager: NSObject, ObservableObject {
             let url = "rtsp://\(Utils.getIPAddress()):\(settings.rtspPort)\(settings.rtspPath)"
             if streamUrl != url { streamUrl = url }
         }
+        if let preview = rtspServer?.preview, let host = URLComponents(string: streamUrl)?.host {
+            let authority = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+            let url = "rtsp://\(authority):\(settings.rtspPort)\(preview.path)"
+            if previewUrl != url { previewUrl = url }
+        }
+        remotePreview.checkProgress()
         recoverSilentVideo()
         guard isServerRunning, settings.perfMonitorEnabled else { return }
         perfCpu = perfMonitor.getAppCpuUsage()
