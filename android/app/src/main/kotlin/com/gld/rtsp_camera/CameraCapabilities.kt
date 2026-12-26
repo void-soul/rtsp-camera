@@ -4,7 +4,11 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CameraCharacteristics
 import android.util.Log
-import android.util.Size
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.os.Build
+import androidx.camera.core.DynamicRange
 import androidx.camera.core.CameraInfo
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
@@ -30,8 +34,36 @@ data class CameraCapabilities(
     /** 支持的效果/滤镜列表 */
     val supportedEffects: List<Int> = listOf(CaptureRequest.CONTROL_EFFECT_MODE_OFF),
     /** 是否支持手动对焦 */
-    val supportsManualFocus: Boolean = false
+    val supportsManualFocus: Boolean = false,
+    val maxDiopters: Float = 0f,
+    val durations: Map<String, Long> = emptyMap(),
+    val antiBanding: List<Int> = emptyList(),
+    val ois: Boolean = false,
+    val eis: Boolean = false,
+    val sportsScene: Boolean = false,
+    val priority: Boolean = false,
+    val iso: IntRange? = null,
+    val minNs: Long = 0,
+    val maxNs: Long = 0,
+    val hlg: Boolean = false,
+    val boost: Boolean = false
 ) {
+    fun shutterAllowed(speed: Int, fps: Int) = (priority || iso != null) &&
+        CapturePolicy.validShutter(speed, fps, minNs, maxNs)
+
+    fun rates(size: String): List<Int> = CapturePolicy.rates(supportedFps,
+        durations[size] ?: if (durations.isEmpty()) 0L else -1L)
+
+    fun encoderSupports(size: String, fps: Int, hevc: Boolean, hdr: Boolean = false,
+                        hardwareOnly: Boolean = false): Boolean {
+        if (hdr && (!hlg || !hevc)) return false
+        val w = size.substringBefore('x').toIntOrNull() ?: return false
+        val h = size.substringAfter('x').toIntOrNull() ?: return false
+        return EncoderTuning.selectEncoder(
+            if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC,
+            MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface, w, h, fps, hdr, hardwareOnly) != null
+    }
+
     companion object {
         private const val TAG = "CameraCapabilities"
 
@@ -45,7 +77,24 @@ data class CameraCapabilities(
 
             val evRange = cameraInfo.exposureState.exposureCompensationRange
 
-            var fpsList = listOf(15, 24, 30, 60)
+            var fpsList = listOf(30)
+            val durations = mutableMapOf<String, Long>()
+            val info = Camera2CameraInfo.from(cameraInfo)
+            fun <T> get(key: CameraCharacteristics.Key<T>) = runCatching {
+                info.getCameraCharacteristic(key)
+            }.getOrNull()
+            val map = get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            if (map != null) {
+                runCatching { map.getOutputSizes(MediaCodec::class.java) }.getOrNull()?.forEach { size ->
+                    durations[size.toString()] = runCatching {
+                        map.getOutputMinFrameDuration(MediaCodec::class.java, size)
+                    }.getOrDefault(0L)
+                }
+            }
+            val manual = get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true
+            val exposure = get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            val sensitivity = get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
             var wbList = listOf(CaptureRequest.CONTROL_AWB_MODE_AUTO)
             var effectList = listOf(CaptureRequest.CONTROL_EFFECT_MODE_OFF)
             var supportsManualFocus = false
@@ -93,7 +142,24 @@ data class CameraCapabilities(
                 maxEv = evRange.upper,
                 supportedWb = wbList,
                 supportedEffects = effectList,
-                supportsManualFocus = supportsManualFocus
+                supportsManualFocus = supportsManualFocus,
+                maxDiopters = get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f,
+                durations = durations,
+                antiBanding = get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)?.toList().orEmpty(),
+                ois = get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                    ?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true,
+                eis = get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+                    ?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true,
+                sportsScene = get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)
+                    ?.contains(CaptureRequest.CONTROL_SCENE_MODE_SPORTS) == true,
+                priority = Build.VERSION.SDK_INT >= 36 && get(CameraCharacteristics.CONTROL_AE_AVAILABLE_PRIORITY_MODES)
+                    ?.contains(CaptureRequest.CONTROL_AE_PRIORITY_MODE_SENSOR_EXPOSURE_TIME_PRIORITY) == true,
+                minNs = exposure?.lower ?: 0L, maxNs = exposure?.upper ?: 0L,
+                iso = if (manual && sensitivity != null) sensitivity.lower..sensitivity.upper else null,
+                hlg = Build.VERSION.SDK_INT >= 33 && runCatching {
+                    DynamicRange.HLG_10_BIT in cameraInfo.querySupportedDynamicRanges(setOf(DynamicRange.HLG_10_BIT))
+                }.getOrDefault(false),
+                boost = Build.VERSION.SDK_INT >= 35 && cameraInfo.isLowLightBoostSupported
             )
         }
     }

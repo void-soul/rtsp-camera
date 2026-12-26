@@ -32,6 +32,9 @@ class StreamManager(
     // Microphone startup and teardown run on the serial camera executor.
     private var audioEncoder: AudioEncoder? = null
     private var audioActive = false
+    private var preview: RemotePreview? = null
+    val mainPlaying get() = videoSender != null
+    val previewPlaying get() = preview?.playing == true
 
     // Encoder target: user bitrate, lowered by packet loss and heat (used from several threads)
     private val bitrate = BitrateController()
@@ -53,6 +56,7 @@ class StreamManager(
     private var watchdog = VideoWatchdog()
 
     // The current session may buffer through network stalls (synchronized TCP recording)
+    @Volatile private var tcpPlayback = false
     @Volatile private var wantsRecoveryWindow = false
     @Volatile private var memoryPressureUntil = 0.0
 
@@ -93,6 +97,8 @@ class StreamManager(
     fun isStarting(): Boolean = isStreaming() && !listening
 
     fun getSentFrames(): Long = videoSender?.totalSentFrames ?: 0L
+    fun getMissingFrames() = videoProvider.missingFrames
+    fun getWriteFailures() = videoSender?.failedFrames ?: 0L
     fun getDroppedFrames(): Long = videoProvider.totalDroppedFrames + (videoSender?.failedFrames ?: 0L)
     fun getQueueSize(): Int = videoProvider.getFilledQueueSize()
     fun getQueueCapacity(): Int = videoProvider.effectiveCapacity()
@@ -144,6 +150,10 @@ class StreamManager(
             reportError(activity.getString(R.string.overheated))
             return
         }
+        if (cameraManager.getCameraCaps() == null || settingsManager.fps !in cameraManager.rates()) {
+            reportError(activity.getString(R.string.format_invalid))
+            return
+        }
         val bindAddress = settingsManager.bindAddress.ifEmpty { null }
         if (bindAddress != null && Utils.addresses().none { it.second == bindAddress }) {
             reportError(activity.getString(R.string.bind_missing, bindAddress))
@@ -177,6 +187,12 @@ class StreamManager(
         if (rtspserver != null || !isStreaming()) return
         val server = SimpleRTSPServer(settingsManager.rtspPort, settingsManager.rtspPath, videoProvider, audioProvider, audioActive, activeCodec,
             startingAddress, SyncService.cameraID)
+        if (settingsManager.previewStreamEnabled) {
+            preview = RemotePreview(cameraManager, settingsManager, audioProvider).also {
+                it.tick(currentHeat() != Heat.NORMAL)
+                server.addPreview(it.mount)
+            }
+        }
         server.onPacketLoss = { onReceiverReport(it) }
         server.setStreamingCallbacks(
             start = {},
@@ -244,7 +260,7 @@ class StreamManager(
             videoProvider.discardPending()
         }
         val started = startEncoder(activeCodec, width, height) ||
-            (rtspserver == null && activeCodec == "h265" && startEncoder("h264", width, height))
+            (rtspserver == null && !settingsManager.hdr && activeCodec == "h265" && startEncoder("h264", width, height))
         if (!started) return null
         encoderWidth = width
         encoderHeight = height
@@ -258,7 +274,7 @@ class StreamManager(
         val sm = settingsManager
         configuredGop = sm.gop
         val enc = if (codec == "h265") {
-            H265Encoder(width, height, sm.bitrate, sm.fps, configuredGop, videoProvider)
+            H265Encoder(width, height, sm.bitrate, sm.fps, configuredGop, videoProvider, sm.hdr)
         } else {
             H264Encoder(width, height, sm.bitrate, sm.fps, configuredGop, videoProvider)
         }
@@ -310,8 +326,10 @@ class StreamManager(
             stopAudio()
             // Start with a keyframe and no older audio: seconds of old audio would set the shared
             // start PTS and break A/V sync.
-            wantsRecoveryWindow = tcpOutput != null && server.captureTime
+            tcpPlayback = tcpOutput != null
+            wantsRecoveryWindow = tcpPlayback && server.captureTime
             updateRecoveryWindow()
+            videoProvider.setExpectedFps(settingsManager.fps)
             videoProvider.setConsumerActive(true)
             val streamStartPtsUs = java.util.concurrent.atomic.AtomicLong(-1L)
             val disconnect = server.currentSessionDisconnect()
@@ -405,6 +423,7 @@ class StreamManager(
         synchronized(senderLock) {
             videoSender?.stop(); videoSender = null
             stopAudio()
+            tcpPlayback = false
             wantsRecoveryWindow = false
             videoProvider.setConsumerActive(false)
             updateRecoveryWindow()
@@ -414,6 +433,8 @@ class StreamManager(
 
     fun stopAll() {
         val wasStreaming = cameraManager.isStreaming
+        preview?.close()
+        preview = null
         cameraManager.isStreaming = false
         cameraManager.encoderInputEnabled = false
         handler.removeCallbacks(startTimeout)
@@ -441,8 +462,10 @@ class StreamManager(
     }
 
     private fun updateRecoveryWindow() {
-        val recover = wantsRecoveryWindow && now() >= memoryPressureUntil
-        videoProvider.updateRecoveryWindow(recover, settingsManager.fps)
+        val healthy = now() >= memoryPressureUntil
+        val recover = wantsRecoveryWindow && healthy
+        videoProvider.updateRecoveryWindow(recover, settingsManager.fps,
+            sportsTcp = healthy && tcpPlayback && settingsManager.streamMode == StreamMode.SPORTS)
         audioProvider.limit = if (recover) 87 else 12
     }
 
@@ -450,6 +473,7 @@ class StreamManager(
     fun onMemoryPressure() {
         if (!cameraManager.isStreaming) return
         Log.w(tag, "Memory pressure: dropping queued frames")
+        preview?.suspendPreview()
         memoryPressureUntil = now() + 15
         updateRecoveryWindow()
         videoProvider.discardPending()
@@ -516,12 +540,13 @@ class StreamManager(
 
     private fun now(): Double = SystemClock.elapsedRealtime() / 1000.0
 
-    private fun currentHeat(): Heat {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return Heat.NORMAL
-        return try {
-            ThermalPolicy.heatFor((activity.getSystemService(Context.POWER_SERVICE) as PowerManager).currentThermalStatus)
-        } catch (e: Exception) { Heat.NORMAL }
-    }
+    fun thermalStatus(): Int = if (Build.VERSION.SDK_INT < 29) -1 else runCatching {
+        (activity.getSystemService(Context.POWER_SERVICE) as PowerManager).currentThermalStatus
+    }.getOrDefault(-1)
+
+    fun thermalPercent(): Int = if (isStreaming()) (thermal.factor * 100).toInt() else 100
+
+    private fun currentHeat() = ThermalPolicy.heatFor(thermalStatus())
 
     private fun startTicker() {
         thermal = ThermalPolicy()
@@ -547,11 +572,12 @@ class StreamManager(
 
         // CameraX stops the camera while the app is in the background; that is not a fault
         val foreground = (activity as? LifecycleOwner)?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) != false
-        val expectingVideo = foreground && cameraManager.encoderInputEnabled
+        val expectingVideo = foreground && cameraManager.encoderInputEnabled && (mainPlaying || !previewPlaying)
         slowSince = if (expectingVideo && videoSender != null && fps < settingsManager.fps * 0.9) slowSince ?: now else null
         val slow = slowSince?.let { now - it >= 4 } ?: false
 
         val heat = currentHeat()
+        preview?.tick(heat != Heat.NORMAL || slow || memoryPressureUntil > now)
         thermal.update(heat, slow, now)
         if (heat == Heat.CRITICAL) {
             stopAll()
@@ -560,15 +586,19 @@ class StreamManager(
         }
         bitrate.setThermal(thermal.factor)
         applyBitrate()
-        if (memoryPressureUntil > 0 && now >= memoryPressureUntil) {
-            memoryPressureUntil = 0.0
-            updateRecoveryWindow()
+        if (memoryPressureUntil > 0 && now >= memoryPressureUntil) memoryPressureUntil = 0.0
+        // Presets and manual queue overrides can change while PLAY is active.
+        if (tcpPlayback) updateRecoveryWindow()
+        if (delivered && mainPlaying && settingsManager.perfMonitorEnabled &&
+            activity.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+            Log.d(tag, "Video frames encoded=$encoded sent=${getSentFrames()} queue=${getQueueSize()}/${getQueueCapacity()} " +
+                "dropped=${getDroppedFrames()} writeFailures=${getWriteFailures()} ptsGaps=${getMissingFrames()}")
         }
 
         // Some encoders only emit parameter sets in-band.
         if (delivered && videoEncoder != null) startListener()
         handleVideoAction(watchdog.tick(expectingVideo, delivered, starting = encoded == 0L,
-            canDetach = primed && videoSender == null))
+            canDetach = primed && videoSender == null && !previewPlaying))
         if (isStreaming()) callback?.onWarning(warnings(heat, slow))
     }
 
@@ -604,6 +634,7 @@ class StreamManager(
         } else if (heat == Heat.SERIOUS) {
             list.add(activity.getString(R.string.warn_hot))
         }
+        if (preview?.mount?.available == false) list.add(activity.getString(R.string.busy_preview))
         if (slow) list.add(activity.getString(R.string.warn_low_fps))
         if (memoryPressureUntil > 0) list.add(activity.getString(R.string.warn_memory))
         try {
@@ -617,9 +648,11 @@ class StreamManager(
     }
 
     fun setFramerate(fps: Int) {
+        videoProvider.setExpectedFps(fps)
         videoSender?.setFramerate(fps)
         updateRecoveryWindow()
-        if (settingsManager.autoProfile) updateGop()
+        // Frame rate also determines the encoder operating rate, level and GOP duration.
+        if (isStreaming() && videoEncoder != null) restartEncoder()
     }
 
     @Suppress("DEPRECATION", "WakelockTimeout")

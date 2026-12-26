@@ -18,6 +18,7 @@ class MainEventHandlers(
             override fun onCameraBindingChanged() {
                 uiController.deactivateDial()
                 uiController.applyCapabilityUI()
+                uiController.updatePreviewState()
             }
 
             override fun onCameraControlFailed() {
@@ -133,7 +134,7 @@ class MainEventHandlers(
         uiController.btnFlash.setOnClickListener { uiController.callback?.onToggleFlash() }
         uiController.btnAudio.setOnClickListener { uiController.callback?.onToggleAudio() }
         uiController.btnPreview.setOnClickListener { uiController.callback?.onTogglePreview() }
-        uiController.btnSettings.setOnClickListener { if (streamManager.isStreaming()) return@setOnClickListener; uiController.showNetworkDialog() }
+        uiController.btnSettings.setOnClickListener { uiController.showSettings(it) }
         uiController.btnPerfToggle.setOnClickListener { uiController.togglePerfMonitor() }
         uiController.btnHelp.setOnClickListener { uiController.showHelpDialog() }
 

@@ -11,6 +11,13 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
+    <com.gld.rtsp_camera.HorizonView
+        android:id="@+id/horizon"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:importantForAccessibility="no"
+        android:visibility="gone" />
+
     <!-- 2. 预览关闭时的中心状态：RTSP 地址 + 客户端 IP + 推流时长 -->
     <LinearLayout
         android:id="@+id/layoutCenterStatus"
@@ -92,8 +99,8 @@
         <TextView android:id="@+id/tvBitrate" style="@style/TopChip" android:text="10 Mbps" />
         <TextView android:id="@+id/tvFps" style="@style/TopChip" android:text="30 FPS" android:textColor="@color/text_accent" />
         <TextView android:id="@+id/tvGop" style="@style/TopChip" android:text="K:60" />
-        <TextView android:id="@+id/tvQueue" style="@style/TopChip" android:text="Q:5" />
-        <TextView android:id="@+id/tvCodec" style="@style/TopChip" android:text="H.265" />
+        <TextView android:id="@+id/tvQueue" android:visibility="gone" style="@style/TopChip" android:text="Q:5" />
+        <TextView android:id="@+id/tvCodec" android:visibility="gone" style="@style/TopChip" android:text="H.265" />
 
         <!-- ====== 中间：RTSP 地址 (弹性空间 + 可点击复制) ====== -->
         <FrameLayout
@@ -170,7 +177,7 @@
         </FrameLayout>
 
         <!-- ====== 右侧：语言 / 预览 / 音频 / 闪光灯 / 翻转 / 网络 / 性能 / 帮助 ====== -->
-        <TextView android:id="@+id/tvLanguage" style="@style/TopChip" android:text="中"
+        <TextView android:id="@+id/tvLanguage" android:visibility="gone" style="@style/TopChip" android:text="中"
             android:textColor="@color/text_secondary" android:layout_marginEnd="2dp" />
 
         <ImageButton android:id="@+id/btnPreview" style="@style/TopIcon"
@@ -182,10 +189,10 @@
         <ImageButton android:id="@+id/btnFlip" style="@style/TopIcon"
             android:src="@drawable/ic_flip_camera" android:contentDescription="Flip" />
         <ImageButton android:id="@+id/btnSettings" style="@style/TopIcon"
-            android:src="@drawable/ic_network" android:contentDescription="Network" />
+            android:src="@android:drawable/ic_menu_manage" android:contentDescription="@string/settings_title" />
         <ImageButton android:id="@+id/btnPerfToggle" style="@style/TopIcon"
             android:src="@drawable/ic_perf" android:contentDescription="Performance Monitor" />
-        <ImageButton android:id="@+id/btnHelp" style="@style/TopIcon"
+        <ImageButton android:id="@+id/btnHelp" android:visibility="gone" style="@style/TopIcon"
             android:src="@drawable/ic_help" android:contentDescription="Help" />
     </LinearLayout>
 
@@ -206,6 +213,9 @@
         app:layout_constraintTop_toBottomOf="@id/layoutTopControls"
         app:layout_constraintStart_toStartOf="parent">
 
+        <TextView android:id="@+id/tvBatteryTemperature" style="@style/HudLine"
+            android:textColor="#FFFFFF" android:text="@string/battery_temperature_unavailable" />
+        <TextView android:id="@+id/tvThermal" style="@style/HudLine" />
         <TextView android:id="@+id/tvPerfNetwork" style="@style/HudLine"
             android:textColor="#30D158" android:text="NET: 0.00 MB/s" />
         <TextView android:id="@+id/tvPerfCpu" style="@style/HudLine"

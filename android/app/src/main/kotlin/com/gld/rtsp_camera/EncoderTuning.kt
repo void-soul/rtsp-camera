@@ -16,8 +16,13 @@ internal class GopPolicy(gop: Int, fps: Int, private val precise: Boolean) {
     val hardwareGop = if (precise) target else ((target - 1) / rate + 1) * rate
     val seconds = EncoderTuning.keyframeSeconds(hardwareGop, rate)
 
+    fun intervalMicros(): Long = hardwareGop * 1_000_000L / rate
+
     fun applyTo(format: MediaFormat) {
-        if (precise) format.setFloat(MediaFormat.KEY_I_FRAME_INTERVAL, seconds)
+        // On miro, rounding 5/30 to 166667 us makes the driver insert an IDR
+        // every SIX frames. Keep fractional requests below the next frame boundary.
+        if (precise) format.setFloat(MediaFormat.KEY_I_FRAME_INTERVAL,
+            if (Build.DEVICE == "miro") intervalMicros() / 1_000_000f else seconds)
         else format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, hardwareGop / rate)
     }
 
@@ -145,21 +150,32 @@ object EncoderTuning {
      * Picks the encoder for [mime]: a hardware codec that accepts [colorFormat] first, else a
      * software one. Returns the codec name and its capabilities, or null if none fits.
      */
-    fun selectEncoder(mime: String, colorFormat: Int): Pair<String, MediaCodecInfo.CodecCapabilities>? {
+    private val encoders by lazy {
+        runCatching { android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS)
+            .codecInfos.filter { it.isEncoder } }.getOrDefault(emptyList())
+    }
+
+    fun selectEncoder(mime: String, colorFormat: Int, width: Int = 0, height: Int = 0,
+                      fps: Int = 0, hdr: Boolean = false, hardwareOnly: Boolean = false):
+        Pair<String, MediaCodecInfo.CodecCapabilities>? {
         return try {
             var hw: Pair<String, MediaCodecInfo.CodecCapabilities>? = null
             var sw: Pair<String, MediaCodecInfo.CodecCapabilities>? = null
-            for (info in android.media.MediaCodecList(android.media.MediaCodecList.ALL_CODECS).codecInfos) {
+            for (info in encoders) {
                 if (!info.isEncoder || !info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) continue
-                val caps = info.getCapabilitiesForType(mime)
+                val caps = runCatching { info.getCapabilitiesForType(mime) }.getOrNull() ?: continue
                 if (!caps.colorFormats.contains(colorFormat)) continue
+                if (hdr && caps.profileLevels.none { it.profile == CodecProfileLevel.HEVCProfileMain10 }) continue
+                if (width > 0 && !runCatching {
+                        caps.videoCapabilities?.areSizeAndRateSupported(width, height, fps.toDouble()) == true
+                    }.getOrDefault(false)) continue
                 val software = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     info.isSoftwareOnly
                 } else {
                     val n = info.name.lowercase()
                     n.startsWith("omx.google") || n.startsWith("c2.android") || n.contains(".sw.")
                 }
-                if (software) { if (sw == null) sw = info.name to caps }
+                if (software) { if (!hardwareOnly && !hdr && sw == null) sw = info.name to caps }
                 else if (hw == null) hw = info.name to caps
             }
             hw ?: sw

@@ -8,7 +8,7 @@ A cross-platform native RTSP camera streaming app that turns your phone into a h
 ## Highlights
 
 - **Fully native** — Kotlin on Android and Swift on iOS, with reusable buffers for encoded media.
-- **Zero-copy pipeline** — `Camera → Surface → Hardware Encoder` on Android; `AVCaptureSession → CVPixelBuffer → VideoToolbox` on iOS. Pixel data stays in dedicated hardware buffers.
+- **Hardware video pipeline** — Android feeds MediaCodec directly or through an SDR GPU relay for shared preview and device compatibility. iOS uses `AVCaptureSession → CVPixelBuffer → VideoToolbox`. Pixel data stays in dedicated hardware buffers.
 - **H.264 & H.265** — Both codecs supported on both platforms with hardware acceleration.
 - **TCP & UDP** — Automatic mode selection via RTSP `Transport` negotiation. On iOS each frame is submitted as a single write containing individually framed RTP packets.
 - **Adaptive Bitrate** — RTCP receiver reports drive congestion control. See the iOS controls below for thresholds and thermal limits.
@@ -21,8 +21,8 @@ A cross-platform native RTSP camera streaming app that turns your phone into a h
 | Feature | Android | iOS |
 |---------|---------|-----|
 | Resolution | 4K / 1080p / 720p | 4K / 1080p / 720p |
-| Frame rate | Up to device max (120) | Up to device max |
-| Manual zoom | 1x–10x slider | Lens-dependent range |
+| Frame rate | Normal camera and encoder rates for the selected size | Up to device max |
+| Manual zoom | Lens-dependent range | Lens-dependent range |
 | Exposure bias | −3 to +3 EV | −3 to +3 EV |
 | Manual focus | Focus distance slider + AF toggle | Lens position slider + AF toggle |
 | Torch / Flash | Toggle during streaming | Toggle during streaming |
@@ -31,13 +31,13 @@ A cross-platform native RTSP camera streaming app that turns your phone into a h
 | Color filters | MONO, NEGATIVE, SOLARIZE, SEPIA, POSTERIZE | N/A |
 | Edge enhancement | Hardware sharpness control | N/A |
 | Distortion correction | Camera2 hardware mode | N/A |
-| Stabilization | OIS + EIS, one switch | Standard stabilization or off |
+| Stabilization | One switch, prefers OIS over EIS | Standard stabilization or off |
 
 ### Streaming Configuration
 
 - **GOP control** — Adjustable keyframe interval (1–120 frames)
 - **Dynamic bitrate** — 1–60 Mbps, adjustable mid-stream without restart
-- **Auto profile** — Optional. Picks codec, bitrate, GOP and queue for the chosen size and frame rate
+- **Recommended profiles** — Endurance, Balanced and Sports select codec, bitrate, GOP and queue for the chosen size and frame rate
 - **Clock interface for multi-camera setups** — A PC sets the time or NTP server of each phone over HTTP; frames then carry their capture time
 - **Codec selection** — H.264 or H.265, configurable before starting
 - **Audio** — AAC-LC 44.1 kHz (optional, disable before starting)
@@ -76,9 +76,9 @@ Settings UI                        Low-latency Queue
 - **Android frame pool** — The pool reuses the smallest free buffer that fits each frame. It retains at most 4 MiB in free buffers and releases those arrays on memory pressure or stop. A single frame may grow to 16 MiB.
 - **Android idle mode** — CameraX selects the encoder dimensions. After the encoder publishes its parameters and two idle health checks pass, the app detaches the encoder input. The drain thread sleeps once CameraX releases the surface and output drains. PLAY resumes it and requests a keyframe. Rebinding restores zoom, exposure and torch settings for the selected lens. Microphone capture starts only for clients that set up audio.
 - **iOS packetization** — The encoder checks NAL lengths before counting output. A damaged access unit triggers a keyframe request and dependent frames are skipped until recovery. The sender reuses the validated NAL slices and appends any sender report before handing the TCP buffer to the writer.
-- **Low-latency queue** — The default video queue holds five frames at 30 FPS. Overflow requests a keyframe. Synchronized TCP sessions can buffer up to two seconds of frames within the byte budget, recalculated on FPS changes.
+- **Low-latency queue** — The default video queue holds five frames at 30 FPS. Overflow requests a keyframe. During short socket stalls, Android Sports mode permits up to half a second of queued TCP video within the 8 MiB budget. Synchronized TCP sessions can buffer up to two seconds of frames within the byte budget, recalculated on FPS changes.
 - **Adaptive bitrate** — RTCP Receiver Reports lower the bitrate on packet loss and restore it once the network is clean
-- **Dynamic parameters** — Bitrate, FPS and GOP can change during playback. On Android, increasing the GOP beyond the hardware configuration restarts the encoder while keeping the RTSP connection open. This can briefly interrupt video.
+- **Dynamic parameters** — Bitrate, FPS and GOP can change during playback. On Android, changing FPS or increasing the GOP beyond the hardware configuration restarts the encoder while keeping the RTSP connection open. This can briefly interrupt video.
 - **Frame-level backpressure** — iOS limits frames in flight to four per sender. Android uses bounded queues with interruptible waits and synchronous socket writes.
 - **iOS memory bounds** — Immutable encoded frames share storage. The video queue holds up to five frames at 24–30 FPS or ten at 60–120 FPS, always capped at 8 MiB, the audio queue up to 12 packets or 64 KiB. Each sender permits four frames in flight until network completion.
 
@@ -88,12 +88,12 @@ For streaming from several phones (Android, iPhone or both), the PC client does 
 
 ### Android
 
-**Requirements:** Android Studio, JDK 17, Android 8.0+ (API 24) device
+Use JDK 17, Android SDK 36 and an Android 7.0+ (API 24) device. On macOS and Linux, run the Gradle wrapper with Bash. On Windows, use `gradlew.bat`.
 
 ```bash
 cd android
-./gradlew.bat assembleDebug          # Build debug APK
-./gradlew.bat :app:assembleRelease   # Build release APK (ProGuard + shrink)
+bash gradlew assembleDebug          # Build debug APK
+bash gradlew :app:assembleRelease   # Build release APK (ProGuard + shrink)
 ```
 
 Build output: `android/app/build/outputs/apk/`
@@ -129,11 +129,15 @@ The **Horizon level** switch in **More → Display** controls the phone display 
 
 | Control | Behavior |
 |---|---|
-| Bitrate chip | Choose a value, **Auto (recommended)** or **Adaptive bitrate**. Auto uses the same table as iOS with H.265, or H.264 at 1.5 times the bitrate when the phone has no hardware H.265 encoder, and turns stabilization off. Changing a managed setting turns Auto off and keeps the current values. |
+| Bitrate or Settings → Recommended | Endurance, Balanced and Sports target 20/25/40 Mbps at 4K60 HEVC SDR with GOP 60/30/5 respectively. The profiles enable network adaptation, turn off stabilization and select the queue depth. Editing a managed value retains the settings in manual mode. |
+| Capture | Each lens is checked against normal Camera2 output sizes, frame durations, AE ranges and the selected encoder. Constrained high-speed and vendor-only combinations are excluded. |
+| Image | Sports requests 1/500 s (1/1000 s above 60 FPS) with exposure-time priority where available. Other cameras use a sports scene if supported, otherwise automatic exposure. For fixed exposure without priority support, choose both shutter and ISO. Anti-flicker settings apply to automatic exposure. |
+| Image → HDR / Low light | HLG requires compatible camera output and a hardware HEVC Main 10 encoder. Low-light boost requires camera support, automatic exposure and SDR at 30 FPS or below. The level guide is a phone overlay only. |
 | Adaptive bitrate | More than 5% loss reduces the target by 25%, down to 20% of the setting. 15 seconds of clean reports raise it by 10%. Reports are read over UDP and TCP. |
-| Network | RTSP port, path, and listen address (all interfaces or one local IPv4). |
+| Network | Select the listening interface or all IPv4 addresses, port and paths. Open the address list during streaming to copy a full URL. |
+| Optional preview stream | Android 10+ SDR. Enable before starting and use `/live` and `/preview` on the same RTSP port. A GPU relay shares one camera input. Preview PLAY starts a video-only H.264 hardware encoder up to 640 pixels wide, 15 FPS and 1 Mbps. Disconnect releases it. Heat, memory pressure or sustained slow capture suspend preview first. The local preview switch is independent. |
 | Thermal protection (Android 10+) | At severe heat with the frame rate below 90%, the target drops to 75% after 10 seconds and 50% after 45 seconds. Every 30 stable seconds restores 25 points. Streaming stops at the emergency level, where Android closes the camera. |
-| HUD | More → Display → Performance shows the iOS thermal level even before streaming and during cooldown. A heat cap is a percentage of the configured bitrate, independent of network adaptation. RTP is the video RTP rate. TX is capture to local socket write. Loss is shown once a receiver report arrives. |
+| HUD | Performance shows battery temperature in °C from the latest Android battery broadcast alongside the system thermal state. The temperature may lag the battery sensor or show as unavailable. Thermal protection uses the system state and frame rate. Drop Q/TX counts queue discards and write failures separately. Gap estimates missing frames from encoder timestamps. P marks an active preview player. A heat cap is a percentage of the configured bitrate, independent of network adaptation. RTP is the video RTP rate. TX is capture to local socket write. Loss is shown once a receiver report arrives. |
 | Warnings | Heat, low frame rate, low memory, battery saver, and battery at or below 20% while not charging. |
 | Recovery | When the foreground camera is expected to produce video, a stall triggers one encoder restart per outage. The timeout is ten seconds before the first frame and four seconds thereafter. A second timeout stops the stream and reports the failure. Reconnecting a player cannot reset an ongoing stall. Startup has a separate 25-second deadline. |
 

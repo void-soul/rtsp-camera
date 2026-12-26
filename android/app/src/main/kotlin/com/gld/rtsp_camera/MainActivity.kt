@@ -1,9 +1,13 @@
 package com.gld.rtsp_camera
 
 import android.Manifest
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.hardware.camera2.CaptureRequest
+import android.os.BatteryManager
 import android.os.Bundle
 import android.util.Log
 import android.view.View
@@ -98,6 +102,7 @@ class MainActivity : AppCompatActivity() {
             currentLanguage = settingsManager.language
         }
         uiController.refreshSettingsUI()
+        uiController.sampleHorizon(true)
         uiController.updateRtspAddress()
         cameraManager.bindCameraUseCases()
         resetDimTimer()
@@ -145,7 +150,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
-        perfHandler.removeCallbacks(perfRunnable)
+        stopPerfMonitor()
+        uiController.sampleHorizon(false)
         super.onPause()
     }
 
@@ -153,7 +159,7 @@ class MainActivity : AppCompatActivity() {
         streamManager.stopAll()
         cameraManager.getCameraExecutor().shutdown()
         dimHandler.removeCallbacks(dimRunnable)
-        perfHandler.removeCallbacks(perfRunnable)
+        stopPerfMonitor()
         super.onDestroy()
     }
 
@@ -197,7 +203,7 @@ class MainActivity : AppCompatActivity() {
             tvSyncBadge = findViewById(R.id.tvSyncBadge)
             tvWarning = findViewById(R.id.tvWarning)
         }
-        findViewById<View>(R.id.btnRtspUrlLayout).setOnClickListener { uiController.copyRtspAddress() }
+        findViewById<View>(R.id.btnRtspUrlLayout).setOnClickListener { uiController.showAddresses() }
         uiController.tvResolution.text = settingsManager.resolution
         uiController.updatePreviewState()
         uiController.updateRtspAddress()
@@ -282,18 +288,69 @@ class MainActivity : AppCompatActivity() {
                 val loss = if (isStreaming) streamManager.getLossPercent() else -1.0
                 val (abr, target) = if (isStreaming) streamManager.getAbrBitrate() else Pair(0.0, 0)
 
+                val thermal = findViewById<android.widget.TextView>(R.id.tvThermal)
+                val status = streamManager.thermalStatus()
+                val label = when (status) {
+                    -1 -> R.string.temp_unknown
+                    0 -> R.string.heat_normal
+                    1, 2 -> R.string.heat_fair
+                    3 -> R.string.heat_high
+                    else -> R.string.heat_critical
+                }
+                val limit = streamManager.thermalPercent()
+                val ceiling = if (limit < 100) getString(R.string.temp_limit, limit) else getString(R.string.temp_free)
+                thermal.text = "${getString(R.string.thermal_title)} · ${getString(label)}  $ceiling"
+                thermal.setTextColor(android.graphics.Color.parseColor(when {
+                    status < 0 -> "#BBBBBB"
+                    status == 0 -> "#30D158"
+                    status >= 3 -> "#FF6961"
+                    else -> "#FFD60A"
+                }))
                 uiController.updatePerfData(
                     net, cpu, mem, isStreaming, sent, dropped, queueSize, queueCap, fps, loss, abr, target,
-                    streamManager.getSentMbps(), streamManager.getLatencyMs()
+                    streamManager.getSentMbps(), streamManager.getLatencyMs(),
+                    streamManager.getMissingFrames(), streamManager.getWriteFailures(), streamManager.previewPlaying
                 )
                 perfHandler.postDelayed(this, 1000L) // 1s
             }
         }
     }
 
-    fun updatePerfMonitorPolling() {
+    // ACTION_BATTERY_CHANGED supplies the latest reading on registration, then updates
+    // on system broadcasts. No extra per-second polling or thermal policy changes.
+    private var batteryListening = false
+    private val batteryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != Intent.ACTION_BATTERY_CHANGED) return
+            val raw = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+            val present = intent.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true)
+            val celsius = PerformanceMonitor.batteryCelsius(raw, present)
+            findViewById<android.widget.TextView>(R.id.tvBatteryTemperature).text =
+                if (celsius == null) getString(R.string.battery_temperature_unavailable)
+                else getString(R.string.battery_temperature, celsius)
+        }
+    }
+
+    private fun stopPerfMonitor() {
         perfHandler.removeCallbacks(perfRunnable)
+        if (batteryListening) {
+            unregisterReceiver(batteryReceiver)
+            batteryListening = false
+        }
+    }
+
+    fun updatePerfMonitorPolling() {
+        stopPerfMonitor()
         if (settingsManager.perfMonitorEnabled) {
+            val battery = findViewById<android.widget.TextView>(R.id.tvBatteryTemperature)
+            battery.setText(R.string.battery_temperature_unavailable)
+            try {
+                ContextCompat.registerReceiver(this, batteryReceiver,
+                    IntentFilter(Intent.ACTION_BATTERY_CHANGED), ContextCompat.RECEIVER_NOT_EXPORTED)
+                batteryListening = true
+            } catch (error: SecurityException) {
+                Log.w("MainActivity", "Battery data unavailable", error)
+            }
             perfMonitor = PerformanceMonitor()
             perfHandler.post(perfRunnable)
         }

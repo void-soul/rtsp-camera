@@ -31,8 +31,10 @@ internal class EncoderInputGate {
 }
 
 class H264Encoder(
-    width: Int, height: Int, bitrate: Int, framerate: Int, gop: Int, frameProvider: H264FrameProvider
-) : SurfaceVideoEncoder(MediaFormat.MIMETYPE_VIDEO_AVC, width, height, bitrate, framerate, gop, frameProvider)
+    width: Int, height: Int, bitrate: Int, framerate: Int, gop: Int, frameProvider: H264FrameProvider,
+    preview: Boolean = false
+) : SurfaceVideoEncoder(MediaFormat.MIMETYPE_VIDEO_AVC, width, height, bitrate, framerate, gop,
+    frameProvider, preview = preview)
 
 /** Both codecs take camera surfaces as input and produce Annex B access units. */
 abstract class SurfaceVideoEncoder internal constructor(
@@ -42,7 +44,9 @@ abstract class SurfaceVideoEncoder internal constructor(
     private val bitrate: Int,
     private val framerate: Int,
     private val gop: Int,
-    val frameProvider: H264FrameProvider
+    val frameProvider: H264FrameProvider,
+    private val hdr: Boolean = false,
+    private val preview: Boolean = false
 ) {
     private val hevc = mime == MediaFormat.MIMETYPE_VIDEO_HEVC
     private val tag = if (hevc) "H265Encoder" else "H264Encoder"
@@ -73,7 +77,10 @@ abstract class SurfaceVideoEncoder internal constructor(
     @Synchronized
     fun start(persistentSurface: Surface? = null): Boolean {
         session?.let { return !it.stopped }
-        val selected = EncoderTuning.selectEncoder(mime, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+        val selected = EncoderTuning.selectEncoder(mime, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+            width, height, framerate, hdr, hardwareOnly = preview)
+        if (preview && selected == null) return false
+        if (hdr && (!hevc || selected == null)) return false
         // Retry without optional keys for devices that reject the tuned format.
         for (tuned in listOf(true, false)) {
             var codec: MediaCodec? = null
@@ -117,10 +124,17 @@ abstract class SurfaceVideoEncoder internal constructor(
         format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate * 1_000_000)
         format.setInteger(MediaFormat.KEY_FRAME_RATE, framerate)
         policy.applyTo(format)
+        // Never remove the bit depth and transfer function on the compatibility retry.
+        if (hdr) {
+            format.setInteger(MediaFormat.KEY_PROFILE, CodecProfileLevel.HEVCProfileMain10)
+            format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+            format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
+            format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+        }
         if (!tuned) return format
 
         EncoderTuning.applyLowLatency(format, caps, framerate)
-        val profile = if (hevc) CodecProfileLevel.HEVCProfileMain else CodecProfileLevel.AVCProfileHigh
+        val profile = if (hdr) CodecProfileLevel.HEVCProfileMain10 else if (hevc) CodecProfileLevel.HEVCProfileMain else CodecProfileLevel.AVCProfileHigh
         val level = if (hevc) EncoderTuning.hevcLevelFor(width, height, framerate)
                     else EncoderTuning.avcLevelFor(width, height, framerate, bitrate * 1_000_000L)
         if (EncoderTuning.supportsProfileLevel(caps, profile, level)) {

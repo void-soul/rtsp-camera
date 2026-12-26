@@ -32,20 +32,8 @@ class SettingsManagerTest {
             return fpsStr?.toIntOrNull() ?: 30
         }
 
-        /**
-         * Parse bitrate with migration from old format (bps) to new format (Mbps).
-         * Old format: values >= 1000 (in bps, e.g. 10000000 for 10Mbps)
-         * New format: values < 1000 (in Mbps, e.g. 10 for 10Mbps)
-         * Replicates SettingsManager.bitrate getter logic exactly.
-         */
-        fun parseBitrate(value: String?, fallbackInt: Int = 10): Int {
-            return try {
-                val v = value?.toInt() ?: fallbackInt
-                if (v >= 1000) v / 1000 else v
-            } catch (e: Exception) {
-                fallbackInt
-            }
-        }
+        fun parseBitrate(value: String?, fallbackInt: Int = 10) =
+            SettingsManager.bitrateMbps(value, fallbackInt)
 
         /**
          * Parse GOP with migration from old format (seconds) to new format (frames).
@@ -183,11 +171,13 @@ class SettingsManagerTest {
     }
 
     @Test
-    fun `parseBitrate old format - large values divided by 1000`() {
-        assertEquals(10000, parseBitrate("10000000"))  // 10000000/1000 = 10000
-        assertEquals(5000, parseBitrate("5000000"))    // 5000000/1000 = 5000
-        assertEquals(20000, parseBitrate("20000000"))  // 20000000/1000 = 20000
-        assertEquals(1000, parseBitrate("1000000"))    // 1000000/1000 = 1000
+    fun `parseBitrate accepts old bps and kbps strings and integers`() {
+        assertEquals(10, parseBitrate("10000000"))
+        assertEquals(5, parseBitrate("5000000"))
+        assertEquals(20, parseBitrate("20000"))
+        assertEquals(1, parseBitrate("1000000"))
+        assertEquals(25, SettingsManager.bitrateMbps(25_000_000))
+        assertEquals(40, SettingsManager.bitrateMbps(40_000))
     }
 
     @Test

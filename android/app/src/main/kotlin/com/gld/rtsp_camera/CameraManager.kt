@@ -71,11 +71,37 @@ class CameraManager(
     @Volatile var isStreaming = false
     var encoderInputEnabled = false
     private var binding = 0L
+    private var optionsRevision = 0L
+    private var boostActive = false
+    var previewAvailable = true
+        private set
+
+    val usesSportsScene get() = settingsManager.streamMode == StreamMode.SPORTS &&
+        settingsManager.shutter == 0 && camCaps?.sportsScene == true && !settingsManager.lowLight &&
+        currentWbMode == CaptureRequest.CONTROL_AWB_MODE_AUTO && !isManualFocus
+
+    fun rates(size: String = settingsManager.resolution): List<Int> {
+        val caps = camCaps ?: return emptyList()
+        val hevc = settingsManager.videoCodec == "h265"
+        return caps.rates(size).filter { fps ->
+            caps.encoderSupports(size, fps, hevc, settingsManager.hdr) ||
+                (!isStreaming && settingsManager.autoProfile && !settingsManager.hdr &&
+                    caps.encoderSupports(size, fps, !hevc))
+        }
+    }
+
     // A surface can span several preview/encoder rebinds. Release only after the last use.
     private val users = mutableMapOf<Surface, Int>()
     private val retired = mutableSetOf<Surface>()
 
+    private var relay: VideoRelay? = null
+    private var remote: VideoRelay.Output? = null
+
     fun retire(surface: Surface) {
+        if (relay?.primary === surface) {
+            relay?.close()
+            relay = null
+        }
         if (surface in users) retired.add(surface) else surface.release()
     }
 
@@ -93,8 +119,39 @@ class CameraManager(
         }
         actualVideoWidth = size.width
         actualVideoHeight = size.height
+        // Direct SDR camera buffers at 720p / 1080p repeatedly stall the vendor
+        // codec on REDMI K80 Pro (miro). HLG and single-output 4K use direct surfaces.
+        val needsRelay = settingsManager.previewStreamEnabled ||
+            (!settingsManager.hdr && Build.DEVICE == "miro" && size.width <= 1920)
+        if (!needsRelay) {
+            provideInput(request, generation, surface, surface)
+            return
+        }
+        val executor = ContextCompat.getMainExecutor(activity)
+        val active = relay ?: VideoRelay(surface, size.width, size.height, { streamManager?.mainPlaying == true }) {
+            executor.execute {
+                if (isStreaming && relay?.primary === surface)
+                    callback?.onCameraError(activity.getString(R.string.encoder_failed))
+            }
+        }.also {
+            relay = it
+            it.setPreview(remote)
+        }
+        active.attach { input ->
+            executor.execute {
+                if (generation != binding || !isStreaming || !encoderInputEnabled || relay !== active) {
+                    request.willNotProvideSurface()
+                } else if (input == null) {
+                    request.willNotProvideSurface()
+                    callback?.onCameraError(activity.getString(R.string.encoder_failed))
+                } else provideInput(request, generation, surface, input)
+            }
+        }
+    }
+
+    private fun provideInput(request: SurfaceRequest, generation: Long, surface: Surface, input: Surface) {
         users[surface] = (users[surface] ?: 0) + 1
-        request.provideSurface(surface, ContextCompat.getMainExecutor(activity)) { result ->
+        request.provideSurface(input, ContextCompat.getMainExecutor(activity)) { result ->
             val remaining = users.getValue(surface) - 1
             if (remaining > 0) users[surface] = remaining
             else {
@@ -150,6 +207,14 @@ class CameraManager(
             try { provider.unbindAll() } catch (_: Exception) {}
             return
         }
+        boostActive = false
+        previewAvailable = true
+        if (camCaps == null) {
+            val info = runCatching { cameraSelector.filter(provider.availableCameraInfos).first() }.getOrNull()
+            if (info != null) camCaps = CameraCapabilities.fromCameraInfo(info)
+        }
+        // Metadata is available even with the display preview disabled.
+        if (!isStreaming && camCaps != null) callback?.onCameraBindingChanged()
         val rotation = surfaceView.display?.rotation ?: android.view.Surface.ROTATION_0
         val targetSize = android.util.Size(settingsManager.getWidth(), settingsManager.getHeight())
 
@@ -158,7 +223,7 @@ class CameraManager(
             AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
         else AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
         val resSel = ResolutionSelector.Builder().setAspectRatioStrategy(aspect).setResolutionStrategy(
-            ResolutionStrategy(targetSize, ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+            ResolutionStrategy(targetSize, ResolutionStrategy.FALLBACK_RULE_NONE)
         ).build()
 
         val useCases = mutableListOf<UseCase>()
@@ -179,7 +244,9 @@ class CameraManager(
                 ResolutionStrategy(previewTargetSize, ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
             ).build()
 
-            val preview = Preview.Builder().setResolutionSelector(previewResSel).setTargetRotation(rotation).build()
+            val preview = Preview.Builder().setResolutionSelector(previewResSel).setTargetRotation(rotation)
+                .apply { if (settingsManager.hdr && isStreaming) setDynamicRange(DynamicRange.HLG_10_BIT) }
+                .build()
             preview.setSurfaceProvider(ContextCompat.getMainExecutor(activity)) { request ->
                 request.provideSurface(surfaceView.holder.surface, ContextCompat.getMainExecutor(activity)) {}
             }
@@ -189,7 +256,9 @@ class CameraManager(
 
         var encoderPreview: Preview? = null
         if (isStreaming && encoderInputEnabled) {
-            val encPreview = Preview.Builder().setResolutionSelector(resSel).setTargetRotation(rotation).build()
+            val encPreview = Preview.Builder().setResolutionSelector(resSel).setTargetRotation(rotation)
+                .apply { if (settingsManager.hdr) setDynamicRange(DynamicRange.HLG_10_BIT) }
+                .build()
             encPreview.setSurfaceProvider(ContextCompat.getMainExecutor(activity)) { request ->
                 attachEncoder(request, generation)
             }
@@ -216,6 +285,7 @@ class CameraManager(
                 Log.w("CameraManager", "Retrying with a single use case as fallback: ${if (single === encoderPreview) "encoder" else "preview"}")
                 try {
                     provider.unbindAll()
+                    previewAvailable = single === screenPreview
                     onBound(provider.bindToLifecycle(activity, cameraSelector, single))
                 } catch (e2: Exception) {
                     camera = null
@@ -237,6 +307,28 @@ class CameraManager(
         try { cameraProvider?.unbindAll() } catch (e: Exception) { Log.w("CameraManager", "unbind failed", e) }
     }
 
+    fun addRemotePreview(provide: (Int, Int) -> Surface?, failed: () -> Unit) {
+        val w = settingsManager.getWidth()
+        val h = settingsManager.getHeight()
+        val width = minOf(640, w)
+        val height = ((width * h / w) and -2).coerceIn(2, 480)
+        val surface = provide(width, height) ?: return failed()
+        val output = VideoRelay.Output(surface, width, height) {
+            activity.runOnUiThread { if (remote?.surface === surface) failed() }
+        }
+        remote = output
+        relay?.setPreview(output)
+        if (!encoderInputEnabled) {
+            encoderInputEnabled = true
+            bindCameraUseCases()
+        }
+    }
+
+    fun removeRemotePreview() {
+        remote = null
+        relay?.setPreview(null)
+    }
+
     fun toggleCamera() {
         camCaps = null
         cameraSelector = if (cameraSelector == CameraSelector.DEFAULT_BACK_CAMERA) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
@@ -246,6 +338,8 @@ class CameraManager(
     private fun onBound(bound: Camera) {
         camera = bound
         val caps = CameraCapabilities.fromCameraInfo(bound.cameraInfo)
+        currentFocusDistance = currentFocusDistance.coerceIn(0f, caps.maxDiopters)
+        if (!caps.supportsManualFocus) isManualFocus = false
         camCaps = caps
         // CameraX resets these controls when the last use case is unbound.
         if (zoomRatio != 1f) setZoom(zoomRatio)
@@ -316,6 +410,40 @@ class CameraManager(
         try {
             val ctrl = Camera2CameraControl.from(cam.cameraControl)
             val b = CaptureRequestOptions.Builder()
+            val caps = camCaps ?: return
+            val sm = settingsManager
+            val speed = sm.shutter
+            if (sm.antiBanding in caps.antiBanding) {
+                b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, sm.antiBanding)
+            }
+            val boost = sm.lowLight && caps.boost && sm.fps <= 30 && !sm.hdr && speed == 0
+            if (boostActive != boost) {
+                boostActive = boost
+                val pending = cam.cameraControl.enableLowLightBoostAsync(boost)
+                pending.addListener({
+                    if (cam === camera && boostActive == boost) try { pending.get() } catch (e: Exception) {
+                        Log.w("CameraManager", "Low-light mode unavailable", e)
+                        boostActive = false
+                        sm.lowLight = false
+                        callback?.onCameraControlFailed()
+                    }
+                }, ContextCompat.getMainExecutor(activity))
+            }
+            if (caps.shutterAllowed(speed, sm.fps)) {
+                b.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, 1_000_000_000L / speed)
+                if (Build.VERSION.SDK_INT >= 36 && caps.priority) {
+                    b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                    b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_PRIORITY_MODE,
+                        CaptureRequest.CONTROL_AE_PRIORITY_MODE_SENSOR_EXPOSURE_TIME_PRIORITY)
+                } else if (caps.iso != null) {
+                    b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                    b.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, sm.sensorIso.coerceIn(caps.iso))
+                    b.setCaptureRequestOption(CaptureRequest.SENSOR_FRAME_DURATION, 1_000_000_000L / sm.fps)
+                }
+            } else if (usesSportsScene) {
+                b.setCaptureRequestOption(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_USE_SCENE_MODE)
+                b.setCaptureRequestOption(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_SPORTS)
+            }
             if (isManualFocus) {
                 b.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                 b.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, currentFocusDistance)
@@ -323,19 +451,20 @@ class CameraManager(
             b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, currentWbMode)
             b.setCaptureRequestOption(CaptureRequest.CONTROL_EFFECT_MODE, currentEffectMode)
 
-            val oisMode = if (settingsManager.stabilization && settingsManager.useOIS) {
+            val optical = settingsManager.stabilization && settingsManager.useOIS && caps.ois
+            val oisMode = if (optical) {
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
             } else {
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
             }
-            b.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, oisMode)
+            if (caps.ois) b.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, oisMode)
 
-            val eisMode = if (settingsManager.stabilization && settingsManager.useEIS) {
+            val eisMode = if (!optical && settingsManager.stabilization && settingsManager.useEIS) {
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
             } else {
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
             }
-            b.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, eisMode)
+            if (caps.eis) b.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, eisMode)
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val dcMode = if (settingsManager.useDistortionCorrection) {
@@ -355,21 +484,19 @@ class CameraManager(
                 cam2Info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             } catch (e: Exception) { null }
             
-            var selectedRange: Range<Int>? = null
-            if (fpsRanges != null) {
-                selectedRange = fpsRanges.minWithOrNull(
-                    compareBy<Range<Int>> { kotlin.math.abs(it.upper - fps) }
-                        .thenBy { it.upper - it.lower }.thenBy { it.upper }
-                )
-            }
-            if (selectedRange != null) {
-                b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, selectedRange)
-                Log.d("CameraManager", "Selected camera FPS range: ${selectedRange.lower}-${selectedRange.upper} (target: $fps)")
-            } else {
-                b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps, fps))
-                Log.d("CameraManager", "Requested fallback camera FPS range: ${fps}-${fps}")
-            }
-            ctrl.setCaptureRequestOptions(b.build())
+            val range = fpsRanges?.filter { it.upper == fps }?.maxByOrNull { it.lower }
+            if (range != null) b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
+            val revision = ++optionsRevision
+            val generation = binding
+            val pending = ctrl.setCaptureRequestOptions(b.build())
+            pending.addListener({
+                if (generation == binding && revision == optionsRevision && cam === camera) {
+                    try { pending.get() } catch (e: Exception) {
+                        Log.w("CameraManager", "Camera2 options rejected", e)
+                        callback?.onCameraControlFailed()
+                    }
+                }
+            }, ContextCompat.getMainExecutor(activity))
         } catch (e: Exception) { Log.e("CameraManager", "Failed to apply Camera2 options", e) }
     }
 

@@ -5,6 +5,11 @@ import android.os.SystemClock
 import java.io.File
 
 class PerformanceMonitor {
+    companion object {
+        internal fun batteryCelsius(tenths: Int, present: Boolean): Double? =
+            if (present && tenths != Int.MIN_VALUE) tenths / 10.0 else null
+    }
+
     private var lastTxBytes = 0L
     private var lastTimeMs = 0L
 
@@ -41,26 +46,24 @@ class PerformanceMonitor {
 
     fun getAppCpuUsage(): String {
         val nowMs = SystemClock.elapsedRealtime()
-        val appCpuTimeTicks = readAppCpuTimeTicks()
-        if (appCpuTimeTicks < 0) return "CPU: 0.0%"
+        val appCpuTimeMs = android.os.Process.getElapsedCpuTime()
+        if (appCpuTimeMs < 0) return "CPU: 0.0%"
 
         if (lastCpuTimeMs == 0L) {
-            lastAppCpuTime = appCpuTimeTicks
+            lastAppCpuTime = appCpuTimeMs
             lastCpuTimeMs = nowMs
             return "CPU: 0.0%"
         }
 
         val timeDiffMs = nowMs - lastCpuTimeMs
-        val cpuDiffTicks = appCpuTimeTicks - lastAppCpuTime
+        val cpuDiffMs = appCpuTimeMs - lastAppCpuTime
 
-        lastAppCpuTime = appCpuTimeTicks
+        lastAppCpuTime = appCpuTimeMs
         lastCpuTimeMs = nowMs
 
-        if (timeDiffMs <= 0 || cpuDiffTicks < 0) return "CPU: 0.0%"
+        if (timeDiffMs <= 0 || cpuDiffMs < 0) return "CPU: 0.0%"
 
-        // CPU time in ms = ticks * 10 (assuming 100Hz clock tick frequency)
-        val cpuDiffMs = cpuDiffTicks * 10.0
-        val percent = (cpuDiffMs / (timeDiffMs * numCores)) * 100.0
+        val percent = (cpuDiffMs.toDouble() / (timeDiffMs * numCores)) * 100.0
         val clampedPercent = percent.coerceIn(0.0, 100.0)
         return String.format(java.util.Locale.US, "CPU: %.1f%%", clampedPercent)
     }
@@ -68,32 +71,6 @@ class PerformanceMonitor {
     fun getMemoryUsage(): String {
         val rssMb = readProcessMemoryMb()
         return String.format(java.util.Locale.US, "MEM: %.1f MB", rssMb)
-    }
-
-    private fun readAppCpuTimeTicks(): Long {
-        try {
-            val statFile = File("/proc/self/stat")
-            if (statFile.exists()) {
-                val statStr = statFile.readText().trim()
-                val lastParen = statStr.lastIndexOf(')')
-                if (lastParen != -1 && lastParen + 2 < statStr.length) {
-                    val sub = statStr.substring(lastParen + 2).trim()
-                    val restParts = sub.split(Regex("\\s+"))
-                    // restParts indices:
-                    // 0: state (Field 3)
-                    // 1: ppid (Field 4)
-                    // ...
-                    // 11: utime (Field 14)
-                    // 12: stime (Field 15)
-                    if (restParts.size >= 13) {
-                        val utime = restParts[11].toLongOrNull() ?: 0L
-                        val stime = restParts[12].toLongOrNull() ?: 0L
-                        return utime + stime
-                    }
-                }
-            }
-        } catch (_: Exception) {}
-        return -1L
     }
 
     private fun readProcessMemoryMb(): Double {

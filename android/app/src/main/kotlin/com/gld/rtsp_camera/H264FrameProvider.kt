@@ -79,6 +79,16 @@ class H264FrameProvider {
     var totalEncodedFrames = 0L
         private set
 
+    private var expectedFps = 0
+    private var previousPts = 0L
+    @Volatile var missingFrames = 0L
+        private set
+
+    fun setExpectedFps(fps: Int) = lock.withLock {
+        expectedFps = fps
+        previousPts = 0L
+    }
+
     @Volatile
     var totalDroppedFrames = 0L
         private set
@@ -119,14 +129,21 @@ class H264FrameProvider {
      */
     fun setRecoveryWindow(frames: Int) {
         val request = lock.withLock {
+            if (burstCapacity == frames) return
             burstCapacity = frames.coerceIn(0, 240)
             enforceCapacityLocked()
         }
         request?.invoke()
     }
 
-    fun updateRecoveryWindow(enabled: Boolean, fps: Int) {
-        setRecoveryWindow(if (enabled) fps.coerceIn(1, 120) * 2 else 0)
+    fun updateRecoveryWindow(enabled: Boolean, fps: Int, sportsTcp: Boolean = false) {
+        val rate = fps.coerceIn(1, 120)
+        // Grow only while the socket is blocked. No prebuffer or delay in the healthy path.
+        setRecoveryWindow(when {
+            enabled -> rate * 2
+            sportsTcp -> (rate + 1) / 2
+            else -> 0
+        })
     }
 
     private fun enforceCapacityLocked(): (() -> Unit)? {
@@ -146,6 +163,7 @@ class H264FrameProvider {
     /** Called after stopping the previous producer, before starting its replacement. */
     fun resetEncoder() = lock.withLock {
         clock.reset()
+        previousPts = 0L
         parameters = CodecParameters()
         lastKeyframeRequestTime = 0L
     }
@@ -154,6 +172,7 @@ class H264FrameProvider {
         val request = lock.withLock {
             if (!consumerActive) return
             totalDroppedFrames++
+            previousPts = 0L
             discardLocked()
         }
         request?.invoke()
@@ -162,6 +181,8 @@ class H264FrameProvider {
     fun resetStats() {
         lock.withLock {
             totalDroppedFrames = 0L
+            previousPts = 0L
+            missingFrames = 0L
             totalEncodedFrames = 0L
         }
     }
@@ -224,6 +245,8 @@ class H264FrameProvider {
         lock.withLock {
             drainLocked()
             consumerActive = active
+            previousPts = 0L
+            missingFrames = 0L
             waitingForKeyframe = keyframeRequester != null
             started = false
             totalDroppedFrames = 0L
@@ -243,7 +266,33 @@ class H264FrameProvider {
                 recycleFrame(frame)
                 return
             }
+            // Keep PTS gaps separate from actual queue evictions and failed writes.
+            val pts = frame.presentationTimeUs
+            if (started && previousPts > 0 && pts > previousPts && expectedFps > 0) {
+                val periods = (pts - previousPts) * expectedFps / 1_000_000.0
+                if (periods >= 1.5) missingFrames += Math.round(periods) - 1
+            }
+            previousPts = pts
             val limit = maxOf(queueCapacity, burstCapacity)
+            // Preserve a decodable suffix after a short TCP stall.
+            // Evict whole GOPs, never keep a delta frame whose reference is gone.
+            if (burstCapacity > 0 && keyframeRequester != null &&
+                (filled.size >= limit || filledBytes + frame.length > BYTE_LIMIT)) {
+                var bytesAfter = filledBytes
+                var trim = 0
+                for (candidate in filled) {
+                    if (candidate.isKeyFrame && filled.size - trim < limit &&
+                        bytesAfter + frame.length <= BYTE_LIMIT) break
+                    bytesAfter -= candidate.length
+                    trim++
+                }
+                if (trim < filled.size) repeat(trim) {
+                    val old = filled.removeFirst()
+                    filledBytes -= old.length
+                    totalDroppedFrames++
+                    recycleFrame(old)
+                }
+            }
             val full = filled.size >= limit || (filled.isNotEmpty() && filledBytes + frame.length > BYTE_LIMIT)
             val requester = keyframeRequester
             if (full && requester != null) {

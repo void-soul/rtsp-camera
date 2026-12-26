@@ -27,7 +27,7 @@ class SimpleRTSPServerTest {
     private val plays = LinkedBlockingQueue<Triple<Boolean, Int, Int>>() // TCP, video channel, audio channel
     private val losses = LinkedBlockingQueue<Int>()
 
-    private inner class Client {
+    private inner class Client(private val route: String = "/live") {
         val socket = Socket().also { sockets.add(it) }
         val input: BufferedInputStream
         private var cseq = 0
@@ -52,7 +52,7 @@ class SimpleRTSPServerTest {
 
         fun request(method: String, path: String = "", vararg headers: String): Pair<String, Map<String, String>> {
             cseq++
-            val text = "$method rtsp://127.0.0.1:$port/live$path RTSP/1.0\r\nCSeq: $cseq\r\n" +
+            val text = "$method rtsp://127.0.0.1:$port$route$path RTSP/1.0\r\nCSeq: $cseq\r\n" +
                 headers.joinToString("") { "$it\r\n" } + "\r\n"
             socket.getOutputStream().write(text.toByteArray())
             return response().also { assertEquals("$cseq", it.second["cseq"]) }
@@ -365,5 +365,33 @@ class SimpleRTSPServerTest {
         assertTrue(status, status.startsWith("453"))
         assertEquals("close", headers["connection"])
         assertEquals("200 OK", first.request("GET_PARAMETER").first)
+    }
+
+    @Test
+    fun independentMountsKeepPrimaryPlaying() {
+        server.stop()
+        val preview = SimpleRTSPServer(port, "/small", H264FrameProvider(), AudioFrameProvider(), false)
+        server.addPreview(preview)
+        startAndWait()
+        val tcp = "Transport: RTP/AVP/TCP;unicast;interleaved=0-1"
+        fun play(client: Client) {
+            assertEquals("200 OK", client.request("SETUP", "/track0", tcp).first)
+            assertEquals("200 OK", client.request("PLAY").first)
+        }
+        val main = Client()
+        play(main)
+        val second = Client("/small")
+        play(second)
+        assertTrue(Client("/unknown").request("OPTIONS").first.startsWith("404"))
+        assertTrue(Client().request("OPTIONS").first.startsWith("453"))
+        assertTrue(Client("/small").request("OPTIONS").first.startsWith("453"))
+        assertEquals("200 OK", second.request("GET_PARAMETER").first)
+        preview.available = false
+        preview.disconnectCurrentClient()
+        assertTrue(Client("/small").request("OPTIONS").first.startsWith("503"))
+        assertEquals("200 OK", main.request("GET_PARAMETER").first)
+        preview.available = true
+        play(Client("/small"))
+        assertEquals("200 OK", main.request("TEARDOWN").first)
     }
 }

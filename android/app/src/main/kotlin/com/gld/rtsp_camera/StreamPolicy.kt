@@ -4,10 +4,25 @@ import android.os.PowerManager
 import kotlin.math.max
 import kotlin.math.min
 
-/** Recommended settings for sustained streaming, in Mbps. The same table as iOS. */
-class StreamProfile(width: Int, height: Int, fps: Int, hevc: Boolean = true) {
+enum class StreamMode {
+    MANUAL, ENDURANCE, BALANCED, SPORTS;
+
+    companion object {
+        fun saved(name: String?, legacy: Boolean): StreamMode =
+            entries.firstOrNull { it.name == name } ?: if (name == null && legacy) BALANCED else MANUAL
+    }
+}
+
+/** Recommended settings in Mbps. H.264 fallback has extra headroom. */
+class StreamProfile(width: Int, height: Int, fps: Int, hevc: Boolean = true,
+                    mode: StreamMode = StreamMode.BALANCED, hdr: Boolean = false) {
     val bitrate: Int
-    val gop: Int = min(fps, 30)
+    val gop = when (mode) {
+        StreamMode.ENDURANCE -> min(fps, 60)
+        StreamMode.SPORTS -> 5
+        else -> min(fps, 30)
+    }
+    val shutter = if (mode == StreamMode.SPORTS) (if (fps > 60) 1000 else 500) else 0
     val codec: String = if (hevc) "h265" else "h264"
     /** Send queue in frames: five slots up to 30 fps, and about the same time at higher rates. */
     val queue: Int = (fps / 6).coerceIn(5, 10)
@@ -24,8 +39,17 @@ class StreamProfile(width: Int, height: Int, fps: Int, hevc: Boolean = true) {
             else -> intArrayOf(15, 25, 50)
         }
         val base = if (fps <= 30) rates[0] else if (fps <= 60) rates[1] else rates[2]
-        // Phones without an HEVC encoder need about half as much again for the same quality
-        bitrate = if (hevc) base else (base * 3 + 1) / 2
+        val target = when (mode) {
+            StreamMode.ENDURANCE -> (base * 4 + 2) / 5
+            StreamMode.SPORTS -> (base * 8 + 2) / 5
+            StreamMode.BALANCED -> base
+            StreamMode.MANUAL -> error("Manual mode keeps the selected settings")
+        }
+        bitrate = when {
+            !hevc -> min(60, (target * 3 + 1) / 2)
+            hdr -> min(if (mode == StreamMode.SPORTS && fps <= 60) 45 else 60, (target * 6 + 4) / 5)
+            else -> min(60, target)
+        }
     }
 }
 

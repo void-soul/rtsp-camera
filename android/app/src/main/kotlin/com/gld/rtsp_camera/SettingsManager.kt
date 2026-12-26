@@ -9,7 +9,7 @@ class SettingsManager(context: Context) {
 
     var resolution: String
         get() = prefs.getString("resolution", "1280x720") ?: "1280x720"
-        set(value) { prefs.edit().putString("resolution", value).apply(); cachedWidth = -1 }
+        set(value) { prefs.edit().putString("resolution", value).apply(); cachedWidth = -1; cachedHeight = -1 }
 
     @Volatile private var cachedWidth = -1
     @Volatile private var cachedHeight = -1
@@ -23,7 +23,7 @@ class SettingsManager(context: Context) {
     }
 
     var fps: Int
-        get() = prefs.getString("fps", "30")?.toInt() ?: 30
+        get() = prefs.getString("fps", "30")?.toIntOrNull() ?: 30
         set(value) = prefs.edit().putString("fps", value.toString()).apply()
 
     var language: String
@@ -31,14 +31,8 @@ class SettingsManager(context: Context) {
         set(value) = prefs.edit().putString("language", value).apply()
 
     var bitrate: Int
-        get() = try {
-            val v = prefs.getString("bitrate", "10")?.toInt() ?: 10
-            // 兼容旧版本：旧版以bps存储(如10000000)，新版以Mbps存储(如10)
-            if (v >= 1000) v / 1000 else v
-        } catch (e: Exception) {
-            // 回退到int类型读取（兼容旧格式）
-            prefs.getInt("bitrate", 10)
-        }
+        get() = try { bitrateMbps(prefs.getString("bitrate", null)) }
+        catch (_: ClassCastException) { bitrateMbps(prefs.getInt("bitrate", 10)) }
         set(value) = prefs.edit().putString("bitrate", value.toString()).apply()
 
     var gop: Int
@@ -87,6 +81,17 @@ class SettingsManager(context: Context) {
         get() = prefs.getBoolean("preview_enabled", true)
         set(value) = prefs.edit().putBoolean("preview_enabled", value).apply()
 
+    var remotePreview: Boolean
+        get() = prefs.getBoolean("remote_preview", false)
+        set(value) = prefs.edit().putBoolean("remote_preview", value).apply()
+
+    val previewStreamEnabled: Boolean get() = android.os.Build.VERSION.SDK_INT >= 29 &&
+        remotePreview && !hdr && StreamPaths.distinct(rtspPath, previewPath)
+
+    var previewPath: String
+        get() = prefs.getString("preview_path", "/preview") ?: "/preview"
+        set(value) = prefs.edit().putString("preview_path", value).apply()
+
     var perfMonitorEnabled: Boolean
         get() = prefs.getBoolean("perf_monitor_enabled", false)
         set(value) = prefs.edit().putBoolean("perf_monitor_enabled", value).apply()
@@ -97,9 +102,36 @@ class SettingsManager(context: Context) {
         set(value) = prefs.edit().putBoolean("adaptive_bitrate", value).apply()
 
     /** Pick codec, bitrate, GOP and queue from [StreamProfile] whenever size or frame rate change. */
-    var autoProfile: Boolean
-        get() = prefs.getBoolean("auto_profile", false)
-        set(value) = prefs.edit().putBoolean("auto_profile", value).apply()
+    var streamMode: StreamMode
+        get() = StreamMode.saved(prefs.getString("stream_mode", null), prefs.getBoolean("auto_profile", false))
+        set(value) = prefs.edit().putString("stream_mode", value.name)
+            .putBoolean("auto_profile", value != StreamMode.MANUAL).apply()
+
+    val autoProfile get() = streamMode != StreamMode.MANUAL
+
+    var shutter: Int
+        get() = prefs.getInt("shutter", 0)
+        set(value) = prefs.edit().putInt("shutter", value).apply()
+
+    var sensorIso: Int
+        get() = prefs.getInt("sensor_iso", 800)
+        set(value) = prefs.edit().putInt("sensor_iso", value).apply()
+
+    var antiBanding: Int
+        get() = prefs.getInt("anti_banding", android.hardware.camera2.CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
+        set(value) = prefs.edit().putInt("anti_banding", value).apply()
+
+    var lowLight: Boolean
+        get() = prefs.getBoolean("low_light", false)
+        set(value) = prefs.edit().putBoolean("low_light", value).apply()
+
+    var hdr: Boolean
+        get() = prefs.getBoolean("hlg10", false)
+        set(value) = prefs.edit().putBoolean("hlg10", value).apply()
+
+    var horizon: Boolean
+        get() = prefs.getBoolean("horizon", false)
+        set(value) = prefs.edit().putBoolean("horizon", value).apply()
 
     /** Master switch for optical and electronic stabilization. */
     var stabilization: Boolean
@@ -119,6 +151,16 @@ class SettingsManager(context: Context) {
     } catch(e: Exception) { 1 }
 
     companion object {
+        internal fun bitrateMbps(saved: Any?, fallback: Int = 10): Int {
+            val rate = saved?.toString()?.toIntOrNull() ?: return fallback
+            return when {
+                rate >= 1_000_000 -> rate / 1_000_000
+                rate >= 1_000 -> rate / 1_000
+                rate > 0 -> rate
+                else -> fallback
+            }
+        }
+
         @Volatile
         private var instance: SettingsManager? = null
         fun getInstance(context: Context): SettingsManager {

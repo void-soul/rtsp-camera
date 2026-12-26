@@ -466,4 +466,54 @@ class H264FrameProviderTest {
         assertEquals(id, id!!.uppercase())
         assertEquals(6, id.length)
     }
+
+    @Test
+    fun recoveryKeepsTheNextCompleteGop() {
+        provider.keyframeRequester = {}
+        provider.setQueueCapacity(5)
+        provider.setRecoveryWindow(5)
+        provider.setConsumerActive(true)
+        add(1, true)
+        add(2)
+        add(3, true)
+        add(4)
+        add(5)
+        add(6)
+        assertEquals(listOf(3, 4, 5, 6), drain())
+        assertEquals(2L, provider.totalDroppedFrames)
+    }
+
+    @Test
+    fun upstreamGapsAreSeparateFromDropsAndResetOnReconnect() {
+        provider.setExpectedFps(60)
+        provider.setConsumerActive(true)
+        fun send(pts: Long) = provider.addFrame(NativeFrame(ByteArray(3)).apply {
+            length = 1
+            isKeyFrame = true
+            presentationTimeUs = pts
+        })
+        send(1_000_000)
+        send(1_033_333)
+        assertEquals(1L, provider.missingFrames)
+        assertEquals(0L, provider.totalDroppedFrames)
+        provider.setConsumerActive(false)
+        provider.setConsumerActive(true)
+        send(5_000_000)
+        assertEquals(0L, provider.missingFrames)
+    }
+
+    @Test
+    fun sportsTcpAbsorbsShortBurstsWithoutHoldingBackFrames() {
+        provider.setQueueCapacity(10)
+        provider.updateRecoveryWindow(enabled = false, fps = 60, sportsTcp = true)
+        assertEquals(30, provider.effectiveCapacity())
+        add(1, true)
+        assertEquals(listOf(1), drain())
+        for (i in 1..24) add(i, i % 5 == 1)
+        assertEquals((1..24).toList(), drain())
+        provider.updateRecoveryWindow(enabled = true, fps = 60, sportsTcp = true)
+        assertEquals(120, provider.effectiveCapacity())
+        provider.updateRecoveryWindow(enabled = false, fps = 60)
+        assertEquals(10, provider.effectiveCapacity())
+    }
 }
