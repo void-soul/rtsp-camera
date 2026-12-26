@@ -6,7 +6,7 @@ DispatchQueue.global().asyncAfter(deadline: .now() + 45) { fatalError("Test time
 
 func checkUploadMeter() {
     var meter = UploadMeter()
-    precondition(meter.sample(["en0": .max - 2_000_000, "en8": 100], at: 1) == 0)
+    precondition(meter.sample(["en0": UInt32.max - 2_000_000, "en8": 100], at: 1) == 0)
     // Both counters advance, but only Wi-Fi wraps. A new interface has no baseline.
     precondition(meter.sample(["en0": 2_999_999, "en8": 120, "en1": 500], at: 2) == 5_000_020)
     // Wi-Fi resets, Ethernet disappears, and en1 uploads 500 bytes in half a second.
