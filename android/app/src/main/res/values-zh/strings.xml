@@ -114,4 +114,10 @@
     <string name="preview_path">预览路径</string>
     <string name="busy_preview">预览流不可用，请检查相机输出和温度</string>
     <string name="auto_sports">运动场景自动曝光</string>
+    <string name="lens_auto">自动多摄</string>
+    <string name="lens_wide">主摄</string>
+    <string name="lens_ultra">超广角</string>
+    <string name="lens_tele">长焦</string>
+    <string name="lens_restore">切换失败，正在恢复原镜头</string>
+    <string name="lens_incompatible">不支持当前 %1$s · %2$d FPS</string>
 </resources>

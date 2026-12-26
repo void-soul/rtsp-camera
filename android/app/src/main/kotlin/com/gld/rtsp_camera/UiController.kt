@@ -47,7 +47,7 @@ class UiController(
     lateinit var tvFilterValue: TextView
     lateinit var fabAction: ImageButton
     lateinit var btnSettings: ImageButton
-    lateinit var btnFlip: ImageButton
+    lateinit var btnFlip: TextView
     lateinit var btnFlash: ImageButton
     lateinit var btnAudio: ImageButton
     lateinit var btnPreview: ImageButton
@@ -85,7 +85,6 @@ class UiController(
     interface Callback {
         fun onStartStreaming()
         fun onStopStreaming()
-        fun onToggleCamera()
         fun onToggleFlash()
         fun onToggleAudio()
         fun onTogglePreview()
@@ -112,6 +111,7 @@ class UiController(
         override fun run() {
             if (callback?.isStreaming() == true) {
                 tvWifi.text = StreamService.getWifiInfo(activity)
+                tvWifi.visibility = if (tvWifi.text.isNullOrBlank()) View.GONE else View.VISIBLE
                 val bitrateText = bitrateLabel()
                 val fpsText = "${settingsManager.fps} FPS"
                 val gopText = "K:${settingsManager.gop}"
@@ -142,6 +142,7 @@ class UiController(
     }
 
     fun stopStatusUpdater() {
+        tvWifi.visibility = View.GONE
         uiHandler.removeCallbacks(statusUpdater)
         tvStreamDuration.visibility = View.GONE
     }
@@ -657,10 +658,10 @@ class UiController(
         val cam = cameraManager.getCamera()
         val data: DialData? = when (type) {
             "zoom" -> {
-                val state = cam?.cameraInfo?.zoomState?.value ?: run { deactivateDial(); return }
+                val state = cameraManager.getCameraCaps() ?: run { deactivateDial(); return }
                 val list = mutableListOf<Float>()
-                var v = state.minZoomRatio
-                while (v <= state.maxZoomRatio + 0.001f) { list.add(v); v += 0.05f }
+                var v = state.minZoom
+                while (v <= state.maxZoom + 0.001f) { list.add(v); v += 0.05f }
                 val idx = list.indexOfFirst { (it - cameraManager.zoomRatio).absoluteValue < 0.03f }.coerceIn(0, list.size - 1)
                 DialData(list.map { "%.2fx".format(it) }, list, idx)
             }
@@ -691,7 +692,7 @@ class UiController(
                 val realVal = d.realValues[index]
                 when (type) {
                     "zoom" -> {
-                        cameraManager.setZoom(realVal)
+                        cameraManager.dialZoom(realVal)
                         tvZoomValue.text = "%.2fx".format(cameraManager.zoomRatio)
                     }
                     "ev" -> {
@@ -837,7 +838,45 @@ class UiController(
         updateTogglesUI()
     }
 
+    fun updateLensLabel() {
+        val current = cameraManager.selectedLens
+        val name = activity.getString(current?.kind?.label ?: R.string.camera_label)
+        val active = cameraManager.activePhysical
+        val label = when {
+            cameraManager.changingLens -> "…"
+            current?.kind == LensKind.AUTO && active != null -> "A · " + activity.getString(active.kind.label)
+            current?.logicalZoom != null && active != null -> activity.getString(active.kind.label)
+            else -> name
+        }
+        btnFlip.text = "$label ▾"
+        btnFlip.contentDescription = activity.getString(R.string.camera_label) + " · " + label
+        btnFlip.isEnabled = cameraManager.lensOptions.size > 1 && !cameraManager.changingLens
+        btnFlip.alpha = if (btnFlip.isEnabled) 1f else 0.45f
+    }
+
+    fun showLensMenu() {
+        deactivateDial()
+        val popup = PopupMenu(activity, btnFlip)
+        val options = cameraManager.lensOptions
+        options.forEach { lens ->
+            val name = activity.getString(lens.kind.label)
+            val focal = lens.mm?.takeIf { lens.kind != LensKind.AUTO }?.let { " · ${Math.round(it)} mm" }.orEmpty()
+            val suffix = if (options.count { it.kind == lens.kind } > 1) " #${lens.physicalId ?: lens.logicalId}" else ""
+            val enabled = cameraManager.canSelect(lens)
+            val details = if (enabled) focal + lens.logicalZoom?.let { " · ${it}×" }.orEmpty()
+                else " · " + activity.getString(R.string.lens_incompatible, settingsManager.resolution, settingsManager.fps)
+            popup.menu.add(name + suffix + details).apply {
+                isCheckable = true
+                isChecked = lens == cameraManager.selectedLens
+                isEnabled = enabled
+                setOnMenuItemClickListener { cameraManager.selectLens(lens); true }
+            }
+        }
+        popup.show()
+    }
+
     fun applyCapabilityUI() {
+        updateLensLabel()
         updateCameraControls()
         val caps = cameraManager.getCameraCaps()
         btnFlash.isEnabled = caps?.hasFlash == true
@@ -939,8 +978,7 @@ class UiController(
         btnSettings.isEnabled = true
         btnAudio.isEnabled = !isStreaming
         btnAudio.alpha = if (isStreaming) disabledAlpha else 1f
-        btnFlip.alpha = if (isStreaming) disabledAlpha else 1f
-        btnFlip.isEnabled = !isStreaming
+        updateLensLabel()
         tvLanguage.alpha = if (isStreaming) disabledAlpha else 1f
         tvLanguage.isEnabled = !isStreaming
         tvCodec.alpha = if (isStreaming) disabledAlpha else 1f
@@ -1095,7 +1133,7 @@ class UiController(
         fabAction.setImageDrawable(null)
         fabAction.setBackgroundResource(if (streaming) R.drawable.ic_shutter_stop else R.drawable.ic_shutter_pro)
         fabAction.contentDescription = activity.getString(if (streaming) R.string.action_stop_stream else R.string.action_start_stream)
-        btnFlip.isEnabled = !streaming
+        updateLensLabel()
         tvResolution.isEnabled = !streaming; tvBitrate.isEnabled = true; tvFps.isEnabled = true; tvGop.isEnabled = true
         updateTogglesUI()
     }

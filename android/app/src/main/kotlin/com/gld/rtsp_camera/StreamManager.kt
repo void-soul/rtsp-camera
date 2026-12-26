@@ -97,6 +97,7 @@ class StreamManager(
     fun isStarting(): Boolean = isStreaming() && !listening
 
     fun getSentFrames(): Long = videoSender?.totalSentFrames ?: 0L
+    internal val encodedFrames get() = videoProvider.totalEncodedFrames
     fun getMissingFrames() = videoProvider.missingFrames
     fun getWriteFailures() = videoSender?.failedFrames ?: 0L
     fun getDroppedFrames(): Long = videoProvider.totalDroppedFrames + (videoSender?.failedFrames ?: 0L)
@@ -231,6 +232,17 @@ class StreamManager(
                 callback?.onStreamingChanged(true)
             }
         }
+    }
+
+    // Keep the codec, audio, RTSP sessions, RTP clocks and sequence numbers intact.
+    internal fun prepareLensChange() {
+        watchdog.resetTimers()
+        slowSince = null
+    }
+
+    internal fun lensFrameReady() {
+        videoProvider.requestKeyframe()
+        preview?.requestKeyframe()
     }
 
     fun onCameraFailure(message: String) {

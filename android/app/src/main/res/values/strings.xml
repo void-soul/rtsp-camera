@@ -114,4 +114,10 @@
     <string name="preview_path">Preview path</string>
     <string name="busy_preview">Preview unavailable. Check camera output and temperature.</string>
     <string name="auto_sports">Sports AE</string>
+    <string name="lens_auto">Auto</string>
+    <string name="lens_wide">Wide</string>
+    <string name="lens_ultra">Ultra</string>
+    <string name="lens_tele">Tele</string>
+    <string name="lens_restore">Camera change failed. Restoring the previous camera.</string>
+    <string name="lens_incompatible">Unavailable at %1$s · %2$d FPS</string>
 </resources>

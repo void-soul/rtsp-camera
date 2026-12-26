@@ -31,7 +31,6 @@ class MainActivity : AppCompatActivity() {
     private var currentLanguage: String? = null
 
     companion object {
-        private const val STATE_CAMERA_SELECTOR = "camera_selector"
         private const val STATE_LANGUAGE = "current_language"
         private const val STATE_WB_MODE = "wb_mode"
         private const val STATE_EFFECT_MODE = "effect_mode"
@@ -68,10 +67,6 @@ class MainActivity : AppCompatActivity() {
         eventHandlers = MainEventHandlers(this, cameraManager, streamManager, uiController, settingsManager, videoProvider)
 
         if (savedInstanceState != null) {
-            cameraManager.cameraSelector = if (savedInstanceState.getInt(STATE_CAMERA_SELECTOR, 0) == 0)
-                androidx.camera.core.CameraSelector.DEFAULT_BACK_CAMERA
-            else
-                androidx.camera.core.CameraSelector.DEFAULT_FRONT_CAMERA
             currentLanguage = savedInstanceState.getString(STATE_LANGUAGE, currentLanguage)
             cameraManager.currentWbMode = savedInstanceState.getInt(STATE_WB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
             cameraManager.currentEffectMode = savedInstanceState.getInt(STATE_EFFECT_MODE, CaptureRequest.CONTROL_EFFECT_MODE_OFF)
@@ -88,7 +83,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(out: Bundle) {
         super.onSaveInstanceState(out)
-        out.putInt(STATE_CAMERA_SELECTOR, if (cameraManager.cameraSelector == androidx.camera.core.CameraSelector.DEFAULT_BACK_CAMERA) 0 else 1)
         out.putString(STATE_LANGUAGE, currentLanguage ?: settingsManager.language)
         out.putInt(STATE_WB_MODE, cameraManager.currentWbMode)
         out.putInt(STATE_EFFECT_MODE, cameraManager.currentEffectMode)

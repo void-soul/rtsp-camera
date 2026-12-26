@@ -1,6 +1,13 @@
 package com.gld.rtsp_camera
 
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.CaptureRequest
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
+import androidx.camera.camera2.interop.Camera2Interop
 import android.hardware.camera2.CameraCharacteristics
 import android.os.Build
 import android.util.Log
@@ -57,9 +64,22 @@ class CameraManager(
     var actualVideoHeight = 0
         private set
 
-    var cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
-    private val lenses = mutableMapOf<CameraSelector, LensControls>()
-    private val controls get() = lenses.getOrPut(cameraSelector) { LensControls() }
+    internal var lensOptions = emptyList<CameraLens>()
+        private set
+    internal var selectedLens: CameraLens? = null
+        private set
+    internal var activePhysical: CameraLens? = null
+        private set
+    private val cameraSelector get() = selectedLens?.selector ?: CameraSelector.DEFAULT_BACK_CAMERA
+    private val lenses = mutableMapOf<String, LensControls>()
+    private val controls get() = lenses.getOrPut(selectedLens?.key.orEmpty()) { LensControls() }
+    private val debug = activity.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+    private val main = Handler(Looper.getMainLooper())
+    private var previousLens: CameraLens? = null
+    val changingLens get() = previousLens != null
+    private val switchTimeout = Runnable {
+        if (changingLens && !activity.isDestroyed && !activity.isFinishing) restoreLens()
+    }
     val zoomRatio get() = controls.zoom.value
     val exposureIndex get() = controls.exposure.value
     val isTorchOn get() = camera != null && controls.torch.value
@@ -82,7 +102,8 @@ class CameraManager(
 
     fun rates(size: String = settingsManager.resolution): List<Int> {
         val caps = camCaps ?: return emptyList()
-        val hevc = settingsManager.videoCodec == "h265"
+        val hevc = if (isStreaming) streamManager?.getActiveCodecName() == "H.265"
+            else settingsManager.videoCodec == "h265"
         return caps.rates(size).filter { fps ->
             caps.encoderSupports(size, fps, hevc, settingsManager.hdr) ||
                 (!isStreaming && settingsManager.autoProfile && !settingsManager.hdr &&
@@ -111,10 +132,16 @@ class CameraManager(
             return
         }
         val size = request.resolution
+        if (changingLens && actualVideoWidth > 0 &&
+            (size.width != actualVideoWidth || size.height != actualVideoHeight)) {
+            request.willNotProvideSurface()
+            restoreLens()
+            return
+        }
         val surface = streamManager?.surfaceFor(size.width, size.height)
         if (surface == null) {
             request.willNotProvideSurface()
-            if (generation == binding) callback?.onCameraError(activity.getString(R.string.encoder_failed))
+            if (generation == binding) bindingError(activity.getString(R.string.encoder_failed))
             return
         }
         actualVideoWidth = size.width
@@ -131,7 +158,7 @@ class CameraManager(
         val active = relay ?: VideoRelay(surface, size.width, size.height, { streamManager?.mainPlaying == true }) {
             executor.execute {
                 if (isStreaming && relay?.primary === surface)
-                    callback?.onCameraError(activity.getString(R.string.encoder_failed))
+                    bindingError(activity.getString(R.string.encoder_failed))
             }
         }.also {
             relay = it
@@ -143,7 +170,7 @@ class CameraManager(
                     request.willNotProvideSurface()
                 } else if (input == null) {
                     request.willNotProvideSurface()
-                    callback?.onCameraError(activity.getString(R.string.encoder_failed))
+                    bindingError(activity.getString(R.string.encoder_failed))
                 } else provideInput(request, generation, surface, input)
             }
         }
@@ -161,7 +188,7 @@ class CameraManager(
             }
             if (generation == binding && isStreaming && encoderInputEnabled &&
                 result.resultCode == SurfaceRequest.Result.RESULT_INVALID_SURFACE) {
-                callback?.onCameraError(activity.getString(R.string.encoder_failed))
+                bindingError(activity.getString(R.string.encoder_failed))
             }
         }
     }
@@ -170,6 +197,7 @@ class CameraManager(
 
     interface Callback {
         fun onCameraBindingChanged()
+        fun onLensChanged()
         fun onCameraControlFailed()
         /** Camera could not be opened/bound; shown to the user. Called on the main thread. */
         fun onCameraError(message: String)
@@ -180,7 +208,20 @@ class CameraManager(
         future.addListener({
             if (activity.isFinishing || activity.isDestroyed) return@addListener
             try {
-                cameraProvider = future.get()
+                val provider = future.get()
+                cameraProvider = provider
+                lensOptions = CameraLens.discover(activity, provider.availableCameraInfos)
+                val saved = settingsManager.selectedLens
+                val lens = lensOptions.firstOrNull { it.key == saved }
+                    ?: lensOptions.firstOrNull() ?: error("No available camera")
+                useLens(lens)
+                if (debug) {
+                    val sizes = activity.resources.getStringArray(R.array.resolution_values)
+                    for (option in lensOptions) {
+                        Log.d("CameraLens", "${option.key} ${option.kind} mm=${option.mm} " +
+                            sizes.joinToString { "$it=${option.caps.rates(it)}" })
+                    }
+                }
                 bindCameraUseCases()
             } catch (e: Exception) {
                 Log.e("CameraManager", "Cannot open camera", e)
@@ -204,15 +245,13 @@ class CameraManager(
         }
         // A destroyed activity can no longer own the camera
         if (activity.isDestroyed || activity.isFinishing) {
+            main.removeCallbacks(switchTimeout)
+            previousLens = null
             try { provider.unbindAll() } catch (_: Exception) {}
             return
         }
         boostActive = false
         previewAvailable = true
-        if (camCaps == null) {
-            val info = runCatching { cameraSelector.filter(provider.availableCameraInfos).first() }.getOrNull()
-            if (info != null) camCaps = CameraCapabilities.fromCameraInfo(info)
-        }
         // Metadata is available even with the display preview disabled.
         if (!isStreaming && camCaps != null) callback?.onCameraBindingChanged()
         val rotation = surfaceView.display?.rotation ?: android.view.Surface.ROTATION_0
@@ -245,6 +284,7 @@ class CameraManager(
             ).build()
 
             val preview = Preview.Builder().setResolutionSelector(previewResSel).setTargetRotation(rotation)
+                .forLens(generation, observe = !isStreaming || !encoderInputEnabled)
                 .apply { if (settingsManager.hdr && isStreaming) setDynamicRange(DynamicRange.HLG_10_BIT) }
                 .build()
             preview.setSurfaceProvider(ContextCompat.getMainExecutor(activity)) { request ->
@@ -257,6 +297,7 @@ class CameraManager(
         var encoderPreview: Preview? = null
         if (isStreaming && encoderInputEnabled) {
             val encPreview = Preview.Builder().setResolutionSelector(resSel).setTargetRotation(rotation)
+                .forLens(generation, observe = true)
                 .apply { if (settingsManager.hdr) setDynamicRange(DynamicRange.HLG_10_BIT) }
                 .build()
             encPreview.setSurfaceProvider(ContextCompat.getMainExecutor(activity)) { request ->
@@ -272,6 +313,7 @@ class CameraManager(
                 val boundCases = useCases.toTypedArray()
                 onBound(provider.bindToLifecycle(activity, cameraSelector, *boundCases))
             } else {
+                finishLens()
                 callback?.onCameraBindingChanged()
             }
         } catch (e: Exception) {
@@ -291,11 +333,11 @@ class CameraManager(
                     camera = null
                     callback?.onCameraBindingChanged()
                     Log.e("CameraManager", "Fallback binding also failed", e2)
-                    callback?.onCameraError("Camera: ${e2.message ?: e2.javaClass.simpleName}")
+                    bindingError("Camera: ${e2.message ?: e2.javaClass.simpleName}")
                 }
             } else {
                 callback?.onCameraBindingChanged()
-                callback?.onCameraError("Camera: ${e.message ?: e.javaClass.simpleName}")
+                bindingError("Camera: ${e.message ?: e.javaClass.simpleName}")
             }
         }
     }
@@ -329,15 +371,134 @@ class CameraManager(
         relay?.setPreview(null)
     }
 
-    fun toggleCamera() {
-        camCaps = null
-        cameraSelector = if (cameraSelector == CameraSelector.DEFAULT_BACK_CAMERA) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
-        bindCameraUseCases()
+    private fun useLens(lens: CameraLens) {
+        selectedLens = lens
+        activePhysical = null
+        camCaps = lens.caps
+        lens.logicalZoom?.let { controls.zoom.replace(it) }
+    }
+
+    internal fun canSelect(lens: CameraLens): Boolean {
+        if (lens == selectedLens || !isStreaming) return true
+        val s = settingsManager
+        val size = if (actualVideoWidth > 0) "${actualVideoWidth}x$actualVideoHeight" else s.resolution
+        val hevc = streamManager?.getActiveCodecName() == "H.265"
+        return s.fps in lens.caps.rates(size) && lens.caps.encoderSupports(size, s.fps, hevc, s.hdr)
+    }
+
+    internal fun selectLens(lens: CameraLens) {
+        if (changingLens || lens !in lensOptions || !canSelect(lens)) return
+        if (selectedLens == lens) {
+            if (lens.logicalZoom != null && activePhysical != lens) setZoom(lens.logicalZoom)
+            return
+        }
+        val old = selectedLens ?: return
+        val bound = camera
+        previousLens = old
+        main.postDelayed(switchTimeout, 2800)
+        if (isStreaming) streamManager?.prepareLensChange()
+        val sameSession = bound != null && old.logicalId == lens.logicalId &&
+            !old.pinned && !lens.pinned && settingsManager.fps in lens.caps.rates(settingsManager.resolution)
+        val active = activePhysical
+        useLens(lens)
+        if (sameSession) {
+            activePhysical = active
+            applyLensControls()
+            // A preset may already be active, in which case the HAL sends no ID change.
+            if (lens.logicalZoom == null || lens == active) finishLens()
+        } else {
+            callback?.onLensChanged()
+            bindCameraUseCases()
+        }
+    }
+
+    private fun applyLensControls() {
+        setZoom(zoomRatio)
+        setExposure(exposureIndex)
+        if (camCaps?.hasFlash == true) setTorch(controls.torch.value)
+        callback?.onCameraBindingChanged()
+        applyCamera2Options()
+    }
+
+    private fun finishLens() {
+        if (!changingLens) return
+        main.removeCallbacks(switchTimeout)
+        previousLens = null
+        settingsManager.selectedLens = selectedLens?.key.orEmpty()
+        callback?.onLensChanged()
+    }
+
+    private fun restoreLens() {
+        val old = previousLens ?: return
+        main.removeCallbacks(switchTimeout)
+        previousLens = null
+        Log.w("CameraLens", "Restoring ${old.key} after failed switch to ${selectedLens?.key}")
+        val failed = selectedLens
+        useLens(old)
+        Toast.makeText(activity, R.string.lens_restore, Toast.LENGTH_LONG).show()
+        if (isStreaming) streamManager?.prepareLensChange()
+        if (camera != null && failed?.logicalId == old.logicalId && !failed.pinned && !old.pinned)
+            applyLensControls()
+        else bindCameraUseCases()
+    }
+
+    private fun bindingError(message: String) {
+        if (changingLens) restoreLens() else callback?.onCameraError(message)
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun Preview.Builder.forLens(generation: Long, observe: Boolean): Preview.Builder {
+        val lens = selectedLens ?: return this
+        val ext = Camera2Interop.Extender(this)
+        if (Build.VERSION.SDK_INT >= 28 && lens.pinned) lens.physicalId?.let { ext.setPhysicalCameraId(it) }
+        if (!observe) return this
+        // Only cross to the UI thread on the first capture or an optical switch.
+        ext.setSessionCaptureCallback(object : CameraCaptureSession.CaptureCallback() {
+            private var first = true
+            private var lastId: String? = null
+            override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                val active = if (Build.VERSION.SDK_INT >= 29 && (lens.kind == LensKind.AUTO || lens.logicalZoom != null))
+                    result[CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID] else null
+                if (!first && lastId == active) return
+                first = false
+                lastId = active
+                main.post {
+                    if (generation != binding || activity.isDestroyed) return@post
+                    if (debug) {
+                        val zoom = if (Build.VERSION.SDK_INT >= 30) result[CaptureResult.CONTROL_ZOOM_RATIO] else null
+                        Log.d("CameraLens", "Capture ${selectedLens?.key} active=$active zoom=$zoom " +
+                            "focal=${result[CaptureResult.LENS_FOCAL_LENGTH]} fps=${result[CaptureResult.CONTROL_AE_TARGET_FPS_RANGE]}")
+                    }
+                    activePhysical = if (active == null) null else lensOptions.firstOrNull {
+                        it.logicalId == lens.logicalId && it.physicalId == active
+                    }
+                    if (isStreaming) streamManager?.lensFrameReady()
+                    if (changingLens && (selectedLens?.logicalZoom == null || selectedLens == activePhysical)) {
+                        val count = streamManager?.encodedFrames
+                        if (isStreaming && encoderInputEnabled && count != null && streamManager?.mainPlaying == true)
+                            awaitEncodedFrame(generation, count)
+                        else finishLens()
+                    } else callback?.onLensChanged()
+                }
+            }
+        })
+        return this
+    }
+
+    // A capture result alone does not prove the negotiated encoder resumed.
+    // Stop polling on rollback, superseding bind, stream stop or activity teardown.
+    private fun awaitEncodedFrame(generation: Long, before: Long) {
+        main.postDelayed({
+            if (generation != binding || !changingLens || activity.isDestroyed) return@postDelayed
+            if (!isStreaming || streamManager?.mainPlaying != true || streamManager?.encodedFrames != before)
+                finishLens()
+            else awaitEncodedFrame(generation, before)
+        }, 80)
     }
 
     private fun onBound(bound: Camera) {
         camera = bound
-        val caps = CameraCapabilities.fromCameraInfo(bound.cameraInfo)
+        val caps = selectedLens?.caps ?: CameraCapabilities.fromCameraInfo(bound.cameraInfo)
         currentFocusDistance = currentFocusDistance.coerceIn(0f, caps.maxDiopters)
         if (!caps.supportsManualFocus) isManualFocus = false
         camCaps = caps
@@ -350,7 +511,26 @@ class CameraManager(
         applyCamera2Options()
     }
 
-    fun setZoom(ratio: Float) {
+    // A free zoom gesture leaves the optical preset on devices using a logical stream.
+    fun dialZoom(ratio: Float) {
+        if (changingLens) return
+        val lens = selectedLens ?: return
+        if (lens.logicalZoom != null && ratio != zoomRatio) {
+            val auto = lensOptions.firstOrNull { it.logicalId == lens.logicalId && it.physicalId == null } ?: return
+            val active = activePhysical
+            val ev = exposureIndex
+            val light = isTorchOn
+            useLens(auto)
+            activePhysical = active
+            controls.exposure.replace(ev)
+            controls.torch.replace(light)
+            settingsManager.selectedLens = auto.key
+            callback?.onLensChanged()
+        }
+        setZoom(ratio)
+    }
+
+    private fun setZoom(ratio: Float) {
         val caps = camCaps ?: return
         val value = ratio.coerceIn(caps.minZoom, caps.maxZoom)
         submit(controls.zoom, value, { it.setZoomRatio(value) }, { it.zoomState.value?.zoomRatio ?: 1f })

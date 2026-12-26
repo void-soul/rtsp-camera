@@ -7,6 +7,10 @@ import androidx.preference.PreferenceManager
 class SettingsManager(context: Context) {
     private val prefs: SharedPreferences = PreferenceManager.getDefaultSharedPreferences(context)
 
+    var selectedLens: String
+        get() = prefs.getString("selected_lens", "") ?: ""
+        set(value) = prefs.edit().putString("selected_lens", value).apply()
+
     var resolution: String
         get() = prefs.getString("resolution", "1280x720") ?: "1280x720"
         set(value) { prefs.edit().putString("resolution", value).apply(); cachedWidth = -1; cachedHeight = -1 }

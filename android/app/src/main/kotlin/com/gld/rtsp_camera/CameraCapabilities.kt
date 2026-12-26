@@ -64,16 +64,34 @@ data class CameraCapabilities(
             MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface, w, h, fps, hdr, hardwareOnly) != null
     }
 
+    // CameraX negotiates streams and AE through the logical device even for
+    // a physical output. Neither side can increase the other's frame rate.
+    internal fun restrictTo(logical: CameraCapabilities): CameraCapabilities {
+        val sizes = durations.filterKeys { it in logical.durations }.mapValues { (size, time) ->
+            val other = logical.durations.getValue(size)
+            if (time <= 0L || other <= 0L) 0L else maxOf(time, other)
+        }
+        return copy(
+            durations = sizes,
+            supportedFps = if (sizes.isEmpty()) emptyList() else supportedFps.filter { it in logical.supportedFps },
+            hlg = hlg && logical.hlg
+        )
+    }
+
     companion object {
         private const val TAG = "CameraCapabilities"
 
         @OptIn(ExperimentalCamera2Interop::class)
-        fun fromCameraInfo(cameraInfo: CameraInfo): CameraCapabilities {
-            val hasFlash = cameraInfo.hasFlashUnit()
+        fun fromCameraInfo(
+            cameraInfo: CameraInfo,
+            physical: CameraCharacteristics? = null,
+            logical: CameraCapabilities? = null
+        ): CameraCapabilities {
+            val hasFlash = cameraInfo.hasFlashUnit() && physical?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) != false
 
             val zoomState = cameraInfo.zoomState.value
-            val zMin = zoomState?.minZoomRatio ?: 1.0f
-            val zMax = zoomState?.maxZoomRatio ?: 1.0f
+            val zMin = if (physical == null) zoomState?.minZoomRatio ?: 1f else 1f
+            val zMax = minOf(zoomState?.maxZoomRatio ?: 1f, physical?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: Float.MAX_VALUE)
 
             val evRange = cameraInfo.exposureState.exposureCompensationRange
 
@@ -81,7 +99,7 @@ data class CameraCapabilities(
             val durations = mutableMapOf<String, Long>()
             val info = Camera2CameraInfo.from(cameraInfo)
             fun <T> get(key: CameraCharacteristics.Key<T>) = runCatching {
-                info.getCameraCharacteristic(key)
+                if (physical != null) physical[key] else info.getCameraCharacteristic(key)
             }.getOrNull()
             val map = get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             if (map != null) {
@@ -100,10 +118,10 @@ data class CameraCapabilities(
             var supportsManualFocus = false
 
             try {
-                val cam2Info = Camera2CameraInfo.from(cameraInfo)
+
                 
                 // 1. 获取支持的帧率上限列表
-                val fpsRanges = cam2Info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                val fpsRanges = get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
                 if (fpsRanges != null) {
                     val uppers = fpsRanges.map { it.upper }.distinct().sorted()
                     if (uppers.isNotEmpty()) {
@@ -112,20 +130,20 @@ data class CameraCapabilities(
                 }
 
                 // 2. 获取支持的白平衡模式
-                val awbModes = cam2Info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES)
+                val awbModes = get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES)
                 if (awbModes != null) {
                     wbList = awbModes.toList()
                 }
 
                 // 3. 获取支持的效果模式
-                val effects = cam2Info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AVAILABLE_EFFECTS)
+                val effects = get(CameraCharacteristics.CONTROL_AVAILABLE_EFFECTS)
                 if (effects != null) {
                     effectList = effects.toList()
                 }
 
                 // 4. 判断是否支持手动对焦
-                val minFocusDist = cam2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
-                val afModes = cam2Info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+                val minFocusDist = get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
+                val afModes = get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
                 val hasManualAFMode = afModes?.contains(CaptureRequest.CONTROL_AF_MODE_OFF) ?: false
                 // 最小焦距 > 0 (如果是0表示固定焦点镜头) 且 支持 CONTROL_AF_MODE_OFF
                 supportsManualFocus = (minFocusDist != null && minFocusDist > 0.0f) && hasManualAFMode
@@ -157,10 +175,12 @@ data class CameraCapabilities(
                 minNs = exposure?.lower ?: 0L, maxNs = exposure?.upper ?: 0L,
                 iso = if (manual && sensitivity != null) sensitivity.lower..sensitivity.upper else null,
                 hlg = Build.VERSION.SDK_INT >= 33 && runCatching {
-                    DynamicRange.HLG_10_BIT in cameraInfo.querySupportedDynamicRanges(setOf(DynamicRange.HLG_10_BIT))
+                    DynamicRange.HLG_10_BIT in cameraInfo.querySupportedDynamicRanges(setOf(DynamicRange.HLG_10_BIT)) &&
+                        (physical == null || physical[CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES]
+                            ?.supportedProfiles?.contains(android.hardware.camera2.params.DynamicRangeProfiles.HLG10) == true)
                 }.getOrDefault(false),
                 boost = Build.VERSION.SDK_INT >= 35 && cameraInfo.isLowLightBoostSupported
-            )
+            ).let { if (logical == null) it else it.restrictTo(logical) }
         }
     }
 }

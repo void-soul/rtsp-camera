@@ -21,6 +21,8 @@ class MainEventHandlers(
                 uiController.updatePreviewState()
             }
 
+            override fun onLensChanged() = uiController.updateLensLabel()
+
             override fun onCameraControlFailed() {
                 uiController.deactivateDial()
                 uiController.updateCameraControls()
@@ -40,6 +42,7 @@ class MainEventHandlers(
 
             override fun onClientIpChanged(ip: String?) {
                 uiController.tvClientIp.text = if (ip != null) "● $ip" else ""
+                uiController.tvClientIp.visibility = if (ip == null) View.GONE else View.VISIBLE
                 if (ip == null) uiController.updateTransportLabel(null)
                 // Flash red border when client disconnects while streaming is active
                 if (ip == null && streamManager.isStreaming()) {
@@ -55,6 +58,7 @@ class MainEventHandlers(
                 } else {
                     uiController.stopStatusUpdater()
                     uiController.tvClientIp.text = ""
+                    uiController.tvClientIp.visibility = View.GONE
                     uiController.stopAlertBorder()
                 }
                 (activity as? MainActivity)?.updateSyncService()
@@ -79,7 +83,6 @@ class MainEventHandlers(
         uiController.callback = object : UiController.Callback {
             override fun onStartStreaming() { streamManager.startAll() }
             override fun onStopStreaming() { streamManager.stopAll() }
-            override fun onToggleCamera() { cameraManager.toggleCamera() }
             override fun onToggleFlash() {
                 cameraManager.setTorch(!cameraManager.isTorchOn)
                 uiController.updateTogglesUI()
@@ -127,7 +130,7 @@ class MainEventHandlers(
     fun setupListeners() {
         uiController.apply {
             fabAction.setOnClickListener { if (!streamManager.isStreaming()) callback?.onStartStreaming() else callback?.onStopStreaming() }
-            btnFlip.setOnClickListener { if (streamManager.isStreaming()) return@setOnClickListener; callback?.onToggleCamera() }
+            btnFlip.setOnClickListener { showLensMenu() }
         }
         activity.findViewById<View>(android.R.id.content).setOnClickListener { uiController.toggleUI() }
         uiController.surfaceView.setOnClickListener { uiController.toggleUI() }

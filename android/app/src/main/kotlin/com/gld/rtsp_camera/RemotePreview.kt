@@ -59,6 +59,8 @@ internal class RemotePreview(
         mount.setStreamingCallbacks({}, { main.post { release() } }, {})
     }
 
+    fun requestKeyframe() = frames.requestKeyframe()
+
     fun tick(stressed: Boolean) {
         val now = SystemClock.elapsedRealtime()
         if (stressed) {
