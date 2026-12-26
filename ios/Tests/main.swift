@@ -5,7 +5,7 @@ import VideoToolbox
 DispatchQueue.global().asyncAfter(deadline: .now() + 45) { fatalError("Test timeout") }
 
 func checkSlowReader() {
-    let queue = FrameProvider(capacity: 2, byteLimit: 8)
+    let queue = FrameProvider<Data>(capacity: 2, byteLimit: 8)
     let blocked = DispatchSemaphore(value: 0)
     let resume = DispatchSemaphore(value: 0)
     let recovered = DispatchSemaphore(value: 0)
@@ -34,7 +34,7 @@ func checkSlowReader() {
 }
 
 func checkTimestampGaps() {
-    let provider = FrameProvider(capacity: 10, byteLimit: 128)
+    let provider = FrameProvider<Data>(capacity: 10, byteLimit: 128)
     provider.setExpectedFPS(60)
     provider.setConsumer { _ in }
     let data = Data([1])
@@ -61,8 +61,10 @@ func checkVideo() {
     precondition(CVPixelBufferCreate(nil, 1280, 720, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                                      attributes, &pixelBuffer) == kCVReturnSuccess)
     var frames = 0
-    encoder.setCallback { data, _, _ in
-        precondition(!data.isEmpty)
+    encoder.setCallback { video, _, _ in
+        var frame = RTPFrame(sequence: 0, timestamp: 0, ssrc: 1, tcpChannel: 0, stamp: nil)
+        frame.video(video) { _, _ in fatalError() }
+        precondition(frame.packets > 0)
         frames += 1
     }
     for i in 0..<40 {
@@ -82,8 +84,8 @@ func checkHDRTransition() {
     guard VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) else { return }
     let encoder = H264Encoder()
     var frames = 0
-    encoder.setCallback { data, _, _ in
-        precondition(!data.isEmpty)
+    encoder.setCallback { video, _, _ in
+        precondition(!video.units.isEmpty && video.hevc)
         frames += 1
     }
     for hdr in [false, true, false] {
@@ -170,6 +172,167 @@ func checkThermalPolicy() {
 }
 checkThermalPolicy()
 
+func checkWatchdog() {
+    var watchdog = VideoWatchdog()
+    for _ in 1...14 { precondition(watchdog.tick(silent: true, canRestart: false) == .wait) }
+    precondition(watchdog.tick(silent: true, canRestart: false) == .stop)
+    var recovered = VideoWatchdog()
+    for _ in 1...14 { precondition(recovered.tick(silent: true, canRestart: false) == .wait) }
+    precondition(recovered.tick(silent: true, canRestart: true) == .restart)
+    for _ in 1...14 { precondition(recovered.tick(silent: true, canRestart: true) == .wait) }
+    precondition(recovered.tick(silent: true, canRestart: true) == .stop)
+    precondition(watchdog.tick(silent: false, canRestart: false) == .wait)
+    for _ in 1...3 { precondition(watchdog.tick(silent: true, canRestart: true) == .wait) }
+    precondition(watchdog.tick(silent: true, canRestart: true) == .restart)
+    for _ in 1...14 { precondition(watchdog.tick(silent: true, canRestart: true) == .wait) }
+    precondition(watchdog.tick(silent: true, canRestart: true) == .stop)
+}
+checkWatchdog()
+
+func checkRTSPFraming() {
+    let body = Data([0x24, 0x01, 0, 2, 0xff, 7, 13, 10, 13, 10])
+    let header = "SET_PARAMETER rtsp://camera/live RTSP/1.0\r\nCSeq: 7\r\ncontent-Length: 10\r\n\r\n"
+    let next = "GET_PARAMETER rtsp://camera/live RTSP/1.0\r\nCSeq: 8\r\n\r\n"
+    let request = Data(header.utf8) + body
+    for i in 0..<request.count {
+        precondition(RTSPRequest.parse(request.prefix(i)) == .incomplete)
+    }
+    let both = request + Data(next.utf8)
+    precondition(RTSPRequest.parse(both) == .complete(header: header, bytes: request.count))
+    precondition(RTSPRequest.parse(both.dropFirst(request.count)) == .complete(header: next, bytes: next.utf8.count))
+    for length in ["-1", "65537", "x", "0\r\nContent-Length: 1"] {
+        let bad = header.replacingOccurrences(of: "Length: 10", with: "Length: " + length)
+        precondition(RTSPRequest.parse(Data(bad.utf8)) == .invalid)
+    }
+}
+checkRTSPFraming()
+
+func checkChannelSetup() {
+    let tcp = "Transport: RTP/AVP/TCP;unicast"
+    var channels = InterleavedChannels()
+    precondition(channels.setup(isAudio: false, transport: tcp + ";interleaved=2-3"))
+    precondition(channels.setup(isAudio: true, transport: tcp + ";interleaved=4-5"))
+    precondition(channels.setup(isAudio: true, transport: tcp))
+    precondition(channels.video == 2 && channels.audio == 4)
+    for pair in ["1-2", "2-3", "3-4", "8-10", "255-256", "-1", ""] {
+        precondition(!channels.setup(isAudio: true, transport: tcp + ";interleaved=" + pair))
+        precondition(channels.video == 2 && channels.audio == 4)
+    }
+    precondition(channels.setup(isAudio: true, transport: tcp + ";Interleaved=254-255;mode=play"))
+    precondition(channels.audio == 254)
+    var odd = InterleavedChannels()
+    precondition(odd.setup(isAudio: true, transport: tcp + ";interleaved=1-2"))
+    precondition(odd.setup(isAudio: false, transport: tcp))
+    precondition(odd.video == 4 && odd.audio == 1)
+}
+checkChannelSetup()
+
+func checkInvalidVideoRecovery() {
+    let encoder = H264Encoder()
+    let bad = EncodedVideo(Data([0, 0, 0, 8, 0x65, 0x80]), hevc: false)
+    precondition(bad == nil)
+    precondition(EncodedVideo(Data([0, 0, 0, 1, 0x26]), hevc: true) == nil)
+    precondition(EncodedVideo(Data([0, 0, 0, 0]), hevc: false) == nil)
+    let idr = EncodedVideo(Data([2, 0x65, 0x80]), hevc: false, lengthBytes: 1,
+                           parameters: [Data([0x67, 9]), Data([0x68, 1])])!
+    let delta = EncodedVideo(Data([0, 2, 0x41, 0x80]), hevc: false, lengthBytes: 2)!
+    precondition(idr.units == [Data([0x67, 9]), Data([0x68, 1]), Data([0x65, 0x80])])
+    precondition(delta.units == [Data([0x41, 0x80])])
+    var delivered: [Int64] = []
+    var dropped = 0
+    encoder.setCallback(onDrop: { dropped += 1 }) { _, _, timestamp in delivered.append(timestamp) }
+    var watchdog = VideoWatchdog()
+    for i in 1...4 {
+        encoder.publish(bad, isKeyFrame: true, timestampUs: Int64(i), now: Double(i))
+        encoder.publish(delta, isKeyFrame: false, timestampUs: Int64(i), now: Double(i) + 0.1)
+        precondition(delivered.isEmpty && encoder.frameCount == 0)
+        let action = watchdog.tick(silent: encoder.currentFps == 0, canRestart: true)
+        precondition(action == (i == 4 ? .restart : .wait))
+    }
+    precondition(dropped == 8)
+    encoder.publish(idr, isKeyFrame: true, timestampUs: 5, now: 5)
+    encoder.publish(delta, isKeyFrame: false, timestampUs: 6, now: 5.1)
+    precondition(delivered == [5, 6] && encoder.frameCount == 2)
+    encoder.recordSkippedInput()
+    encoder.publish(delta, isKeyFrame: false, timestampUs: 8, now: 5.2)
+    precondition(dropped == 9 && delivered == [5, 6, 8] && encoder.frameCount == 3)
+}
+checkInvalidVideoRecovery()
+
+func checkPacketizer(hevc: Bool) {
+    let stamp: UInt64 = 0x0102030405060708
+    let config = hevc ? Data([0x40, 1, 9]) : Data([0x67, 9])
+    let header = hevc ? Data([0x26, 1]) : Data([0x65])
+    let payload = Data(repeating: 0x53, count: 3000)
+    let nalu = header + payload
+    var encoded = NetworkTime.bytes(UInt32(config.count)) + config
+    encoded.append(NetworkTime.bytes(UInt32(nalu.count)))
+    encoded.append(nalu)
+    var udp = RTPFrame(sequence: .max, timestamp: 125, ssrc: 7, tcpChannel: nil, stamp: stamp)
+    var packets: [Data] = []
+    let video = EncodedVideo(encoded, hevc: hevc)!
+    udp.video(video) { packet, _ in packets.append(packet) }
+    precondition(packets.count == 4 && udp.sequence == 3)
+    precondition(packets[0][0] == 0x90 && packets[0][1] == 96)
+    precondition(NetworkTime.read(packets[0], at: 17) == stamp)
+    precondition(packets[0].dropFirst(28) == config)
+    var restored = Data()
+    let overhead = hevc ? 3 : 2
+    for i in 1..<packets.count {
+        let p = packets[i]
+        precondition(p.count <= 1412 && p[0] == 0x80 && p[1] == (i == 3 ? 0xe0 : 96))
+        precondition(p[2] == 0 && Int(p[3]) == i - 1 && p[7] == 125 && p[11] == 7)
+        precondition(p[12] == (hevc ? 0x62 : 0x7c))
+        if hevc { precondition(p[13] == 1) }
+        let flags: UInt8 = i == 1 ? 0x80 : (i == 3 ? 0x40 : 0)
+        precondition(p[11 + overhead] == (flags | (hevc ? 19 : 5)))
+        restored.append(p.dropFirst(12 + overhead))
+    }
+    precondition(restored == payload)
+    precondition(udp.payloadBytes == config.count + payload.count + 3 * overhead)
+    precondition(udp.bytes == udp.payloadBytes + 4 * 12 + 16)
+    var tcp = RTPFrame(sequence: .max, timestamp: 125, ssrc: 7, tcpChannel: 4, stamp: stamp)
+    tcp.video(video) { _, _ in fatalError() }
+    var wire = Data()
+    for packet in packets {
+        wire.append(contentsOf: [0x24, 4])
+        wire.append(NetworkTime.bytes(UInt16(packet.count)))
+        wire.append(packet)
+    }
+    precondition(tcp.data == wire && tcp.bytes == udp.bytes)
+    let report = Data([0x80, 0xc8, 0, 6])
+    tcp.appendReport(report)
+    wire.append(contentsOf: [0x24, 5, 0, 4])
+    wire.append(report)
+    precondition(tcp.data == wire && tcp.bytes == udp.bytes && tcp.packets == udp.packets)
+    precondition(EncodedVideo(encoded.dropLast(), hevc: hevc) == nil)
+}
+checkPacketizer(hevc: false)
+checkPacketizer(hevc: true)
+
+func checkAudioPacket() {
+    var frame = RTPFrame(sequence: 1, timestamp: 2, ssrc: 3, tcpChannel: 2, stamp: nil)
+    frame.audio(Data([7, 8])) { _, _ in fatalError() }
+    precondition(frame.data == Data([0x24, 2, 0, 18, 0x80, 0xe1, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3,
+                                      0, 16, 0, 16, 7, 8]))
+}
+checkAudioPacket()
+
+func checkUDPFailures() {
+    let batch = UDPFrame()
+    batch.record(success: false, size: 128, payload: 116)
+    batch.record(success: true, size: 1400, payload: 1388)
+    precondition(batch.errors == 1 && batch.sent == 1 && batch.bytes == 1400 && batch.payloadBytes == 1388)
+    var failures = UDPFailurePolicy()
+    precondition(!failures.shouldDisconnect(failed: true, now: 0))
+    precondition(!failures.shouldDisconnect(failed: false, now: 1))
+    precondition(!failures.shouldDisconnect(failed: true, now: 2))
+    precondition(!failures.shouldDisconnect(failed: true, now: 3))
+    precondition(failures.shouldDisconnect(failed: true, now: 4))
+}
+checkUDPFailures()
+print("RTSP framing, H.264/HEVC/AAC RTP packetization, transport failures and video watchdog passed")
+
 func checkStreamProfiles() {
     for (width, height, fps, hdr, expected) in [
         (640, 480, 24, false, 1), (1280, 720, 30, false, 3),
@@ -187,9 +350,10 @@ func checkStreamProfiles() {
 }
 checkStreamProfiles()
 
-func checkVideoBurst(fps: Int, byteLimit: Int, count: Int) {
-    let q = FrameProvider(capacity: 10, byteLimit: byteLimit)
-    q.setExpectedFPS(fps)
+func checkVideoBurst(fps: Int, byteLimit: Int, count: Int, previousFPS: Int? = nil) {
+    let q = FrameProvider<Data>(capacity: 10, byteLimit: byteLimit)
+    if let previousFPS { q.setExpectedFPS(previousFPS, recover: true) }
+    q.setExpectedFPS(fps, recover: previousFPS != nil)
     let entered = DispatchSemaphore(value: 0)
     let resume = DispatchSemaphore(value: 0)
     let done = DispatchSemaphore(value: 0)
@@ -224,6 +388,8 @@ checkVideoBurst(fps: 30, byteLimit: 100, count: 5)
 checkVideoBurst(fps: 60, byteLimit: 100, count: 10)
 checkVideoBurst(fps: 120, byteLimit: 100, count: 10)
 checkVideoBurst(fps: 60, byteLimit: 6, count: 3)
+checkVideoBurst(fps: 60, byteLimit: 512, count: 120, previousFPS: 30)
+checkVideoBurst(fps: 30, byteLimit: 512, count: 60, previousFPS: 60)
 print("Burst limits and recovery passed")
 
 func checkSync() {
@@ -308,7 +474,7 @@ checkLongRun()
 // Simulate the frame reader blocked for 1.62 s, independently of the TCP
 // socket buffer size. The old ten-frame queue loses reference frames here.
 func checkTransportStall(recover: Bool) {
-    let q = FrameProvider(capacity: 10, byteLimit: 8 * 1024 * 1024)
+    let q = FrameProvider<Data>(capacity: 10, byteLimit: 8 * 1024 * 1024)
     q.setExpectedFPS(60)
     if recover { q.setRecoveryWindow(frames: 120) }
     let blocked = DispatchSemaphore(value: 0)

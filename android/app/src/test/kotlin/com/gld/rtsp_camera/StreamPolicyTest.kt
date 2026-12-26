@@ -5,6 +5,71 @@ import org.junit.Test
 
 class StreamPolicyTest {
     @Test
+    fun `automatic reconnects cannot postpone a stalled encoder indefinitely`() {
+        for (period in 1..3) {
+            val watchdog = VideoWatchdog()
+            watchdog.tick(true, true, false, false)
+            for (second in 1..8) {
+                if ((second - 1) % period == 0) watchdog.onPlay(resumingInput = false)
+                val expected = when (second) {
+                    4 -> VideoWatchdog.Action.RESTART
+                    8 -> VideoWatchdog.Action.STOP
+                    else -> VideoWatchdog.Action.WAIT
+                }
+                assertEquals(expected, watchdog.tick(true, false, false, false))
+            }
+        }
+    }
+
+    @Test
+    fun `play cancels idle countdown and a real input resume starts a fresh timeout`() {
+        val watchdog = VideoWatchdog()
+        watchdog.tick(true, true, false, true)
+        watchdog.onPlay(resumingInput = false)
+        assertEquals(VideoWatchdog.Action.WAIT, watchdog.tick(true, true, false, true))
+        repeat(3) { watchdog.tick(true, false, false, false) }
+        watchdog.onPlay(resumingInput = true)
+        repeat(3) { assertEquals(VideoWatchdog.Action.WAIT, watchdog.tick(true, false, false, false)) }
+        assertEquals(VideoWatchdog.Action.RESTART, watchdog.tick(true, false, false, false))
+    }
+
+    @Test
+    fun `startup allows ten checks and one retry before failing visibly`() {
+        val watchdog = VideoWatchdog()
+        fun silent() = watchdog.tick(expecting = true, delivered = false, starting = true, canDetach = false)
+        repeat(9) { assertEquals(VideoWatchdog.Action.WAIT, silent()) }
+        assertEquals(VideoWatchdog.Action.RESTART, silent())
+        repeat(9) { assertEquals(VideoWatchdog.Action.WAIT, silent()) }
+        assertEquals(VideoWatchdog.Action.STOP, silent())
+    }
+
+    @Test
+    fun `stalls and codec errors share one retry until output resumes`() {
+        val watchdog = VideoWatchdog()
+        fun tick(produced: Boolean) = watchdog.tick(true, produced, starting = false, canDetach = false)
+        repeat(3) { assertEquals(VideoWatchdog.Action.WAIT, tick(false)) }
+        assertEquals(VideoWatchdog.Action.RESTART, tick(false))
+        watchdog.resetTimers()
+        assertEquals(VideoWatchdog.Action.STOP, watchdog.failure())
+        assertEquals(VideoWatchdog.Action.WAIT, tick(true))
+        assertEquals(VideoWatchdog.Action.RESTART, watchdog.failure())
+    }
+
+    @Test
+    fun `idle pause needs two primed checks and never triggers a stall`() {
+        val watchdog = VideoWatchdog()
+        fun active(idle: Boolean) = watchdog.tick(true, true, starting = false, canDetach = idle)
+        repeat(5) { assertEquals(VideoWatchdog.Action.WAIT, active(false)) }
+        assertEquals(VideoWatchdog.Action.WAIT, active(true))
+        assertEquals(VideoWatchdog.Action.WAIT, active(false))
+        assertEquals(VideoWatchdog.Action.WAIT, active(true))
+        assertEquals(VideoWatchdog.Action.DETACH_INPUT, active(true))
+        repeat(30) {
+            assertEquals(VideoWatchdog.Action.WAIT, watchdog.tick(false, false, false, true))
+        }
+    }
+
+    @Test
     fun `profile follows size, frame rate and codec`() {
         assertEquals(6, StreamProfile(1920, 1080, 30).bitrate)
         assertEquals(10, StreamProfile(1920, 1080, 60).bitrate)

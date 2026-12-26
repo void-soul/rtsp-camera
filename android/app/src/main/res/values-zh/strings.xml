@@ -47,6 +47,11 @@
     <string name="pref_eis_title">电子防抖 (EIS)</string>
     <string name="pref_sys_title">系统设置</string>
     <string name="pref_lang_title">界面语言 (Language)</string>
+    <string name="camera_unavailable">相机尚未就绪，请检查相机权限后重试</string>
+    <string name="audio_failed">无法启动麦克风，继续发送视频</string>
+    <string name="video_stalled">重试后仍无视频输出，推流已停止</string>
+    <string name="stream_starting">正在启动 RTSP 服务…</string>
+    <string name="stream_start_timeout">RTSP 服务启动超时，请重试</string>
     <string name="encoder_failed">编码器初始化失败，请尝试降低分辨率或码率</string>
     <string name="server_failed">RTSP 服务启动失败（%1$s），请更换端口</string>
     <string name="thermal_throttle">手机温度过高：码率已限制为 %1$d Mbps，以免卡顿</string>

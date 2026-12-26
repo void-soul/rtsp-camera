@@ -31,6 +31,45 @@ class StreamProfile(width: Int, height: Int, fps: Int, hevc: Boolean = true) {
 
 enum class Heat { NORMAL, SERIOUS, CRITICAL }
 
+/** One sample per second on the main thread. An intentionally paused input cannot stall. */
+internal class VideoWatchdog {
+    enum class Action { WAIT, DETACH_INPUT, RESTART, STOP }
+
+    private var idleTicks = 0
+    private var silentTicks = 0
+    private var attemptedRecovery = false
+
+    fun resetTimers() {
+        silentTicks = 0
+        idleTicks = 0
+    }
+
+    /** A reconnect alone says nothing about the health of the running encoder. */
+    fun onPlay(resumingInput: Boolean) {
+        idleTicks = 0
+        if (resumingInput) silentTicks = 0
+    }
+
+    fun failure(): Action {
+        if (attemptedRecovery) return Action.STOP
+        attemptedRecovery = true
+        resetTimers()
+        return Action.RESTART
+    }
+
+    fun tick(expecting: Boolean, delivered: Boolean, starting: Boolean, canDetach: Boolean): Action {
+        if (delivered) attemptedRecovery = false
+        silentTicks = if (expecting && !delivered) silentTicks + 1 else 0
+        if (silentTicks >= (if (starting) 10 else 4)) return failure()
+
+        // Keep SDP available during idle periods and avoid rebinding on a quick reconnect.
+        idleTicks = if (expecting && delivered && canDetach) idleTicks + 1 else 0
+        if (idleTicks < 2) return Action.WAIT
+        idleTicks = 0
+        return Action.DETACH_INPUT
+    }
+}
+
 /**
  * Bitrate share allowed at the current temperature. Heat alone changes nothing; heat plus missed
  * frames lowers the ceiling in steps, and it is restored step by step. 0 means stop.

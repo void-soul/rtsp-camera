@@ -17,7 +17,6 @@ import android.view.WindowManager
 import android.widget.*
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.camera.core.Camera
 import kotlin.math.absoluteValue
 
 class UiController(
@@ -76,7 +75,6 @@ class UiController(
     lateinit var tvSyncBadge: TextView
     lateinit var tvWarning: TextView
 
-    var isTorchOn = false
     var isUiVisible = true
     private var activeDialType: String? = null
     private var streamStartTime = 0L
@@ -100,9 +98,10 @@ class UiController(
         fun onCodecChanged(codec: String)
         fun getActiveCodec(): String
         fun isStreaming(): Boolean
+        fun isStarting(): Boolean
         fun updateEncoderBitrate()
         fun onStabilizationChanged()
-        fun requestEncoderKeyFrame()
+        fun onGopChanged()
         fun onQueueCapacityChanged(capacity: Int)
     }
 
@@ -117,7 +116,7 @@ class UiController(
                 val gopText = "K:${settingsManager.gop}"
                 val codecText = callback?.getActiveCodec() ?: settingsManager.videoCodec.uppercase()
                 val (w, h) = cameraManager.getActualVideoDimensions()
-                val resText = "${w}x${h}"
+                val resText = if (w > 0) "${w}x${h}" else settingsManager.resolution
                 tvBitrate.text = bitrateText; tvFps.text = fpsText; tvGop.text = gopText
                 tvCodec.text = codecText
                 tvResolution.text = resText
@@ -321,20 +320,14 @@ class UiController(
 
     fun showFpsPopup(anchor: View) {
         val popup = PopupMenu(activity, anchor)
-        val candidateFps = listOf(10, 15, 20, 24, 25, 30, 50, 60, 120)
-        val caps = cameraManager.getCameraCaps()
-        candidateFps.forEach { fps ->
+        val standardRates = listOf(10, 15, 20, 24, 25, 30, 50, 60, 120)
+        val rates = cameraManager.getCameraCaps()?.supportedFps
+        (standardRates + rates.orEmpty()).distinct().sorted().forEach { fps ->
             val item = popup.menu.add("$fps FPS")
-            if (caps != null) {
-                val isSupported = caps.supportedFps.any { Math.abs(it - fps) <= 2 }
-                if (!isSupported) {
-                    item.isEnabled = false
-                }
-            }
+            item.isEnabled = rates == null || fps in rates
         }
         popup.setOnMenuItemClickListener { item ->
-            val v = item.title.toString().replace(" FPS", "").toIntOrNull()
-            if (v == null || v !in 10..120) return@setOnMenuItemClickListener false
+            val v = item.title.toString().removeSuffix(" FPS").toIntOrNull() ?: return@setOnMenuItemClickListener false
             settingsManager.fps = v; tvFps.text = "$v FPS"
             applyAutoProfile()
             callback?.onFpsChanged(v)
@@ -353,7 +346,7 @@ class UiController(
             leaveAutoProfile()
             settingsManager.gop = v; tvGop.text = "K:$v"
             if (callback?.isStreaming() == true) {
-                callback?.requestEncoderKeyFrame()
+                callback?.onGopChanged()
             }
             true
         }
@@ -488,14 +481,14 @@ class UiController(
                 val list = mutableListOf<Float>()
                 var v = state.minZoomRatio
                 while (v <= state.maxZoomRatio + 0.001f) { list.add(v); v += 0.05f }
-                val idx = list.indexOfFirst { (it - state.zoomRatio).absoluteValue < 0.03f }.coerceIn(0, list.size - 1)
+                val idx = list.indexOfFirst { (it - cameraManager.zoomRatio).absoluteValue < 0.03f }.coerceIn(0, list.size - 1)
                 DialData(list.map { "%.2fx".format(it) }, list, idx)
             }
             "ev" -> {
                 val evState = cam?.cameraInfo?.exposureState ?: run { deactivateDial(); return }
                 val r = evState.exposureCompensationRange
                 if (r.lower >= r.upper) { deactivateDial(); return }
-                val curIdx = evState.exposureCompensationIndex?.let { it - r.lower } ?: 0
+                val curIdx = cameraManager.exposureIndex - r.lower
                 val labels = (r.lower..r.upper).map { if (it > 0) "+$it" else "$it" }
                 val vals = (r.lower..r.upper).map { it.toFloat() }
                 DialData(labels, vals, curIdx.coerceIn(0, vals.size - 1))
@@ -513,19 +506,26 @@ class UiController(
         val d = data!!
         rulerWheel.visibility = View.VISIBLE
         rulerWheel.setData(d.labels, d.initIdx)
-        rulerWheel.onItemSelectedListener = { index, label ->
+        rulerWheel.onItemSelectedListener = { index, _ ->
             if (index in d.realValues.indices) {
                 val realVal = d.realValues[index]
                 when (type) {
-                "zoom" -> try { cam?.cameraControl?.setZoomRatio(realVal); tvZoomValue.text = String.format("%.2fx", realVal) } catch (_: Exception) {}
-                "ev"   -> try { cam?.cameraControl?.setExposureCompensationIndex(realVal.toInt()); tvExpValue.text = "${if (realVal > 0) "+" else ""}${realVal.toInt()}" } catch (_: Exception) {}
-                "focus" -> { cameraManager.currentFocusDistance = realVal; cameraManager.isManualFocus = true; tvFocusValue.text = "MF ${String.format("%.1f", realVal)}"; callback?.onFocusDialChanged(realVal) }
-            }
+                    "zoom" -> {
+                        cameraManager.setZoom(realVal)
+                        tvZoomValue.text = "%.2fx".format(cameraManager.zoomRatio)
+                    }
+                    "ev" -> {
+                        cameraManager.setExposure(realVal.toInt())
+                        tvExpValue.text = exposureLabel()
+                    }
+                    "focus" -> { cameraManager.currentFocusDistance = realVal; cameraManager.isManualFocus = true; tvFocusValue.text = "MF ${String.format("%.1f", realVal)}"; callback?.onFocusDialChanged(realVal) }
+                }
             }
         }
     }
 
     fun deactivateDial() {
+        rulerWheel.onItemSelectedListener = null
         activeDialType = null; rulerWheel.visibility = View.GONE
         tvParamZoom.setTextColor(Color.WHITE); tvParamExp.setTextColor(Color.WHITE); tvParamFocus.setTextColor(Color.WHITE)
     }
@@ -633,7 +633,7 @@ class UiController(
 
     fun refreshSettingsUI() {
         val (w, h) = cameraManager.getActualVideoDimensions()
-        tvResolution.text = if (callback?.isStreaming() == true) "${w}x${h}" else settingsManager.resolution
+        tvResolution.text = if (w > 0 && callback?.isStreaming() == true) "${w}x${h}" else settingsManager.resolution
         tvBitrate.text = bitrateLabel()
         updateStabilizationLabel()
         tvFps.text = "${settingsManager.fps} FPS"
@@ -647,16 +647,24 @@ class UiController(
         tvLanguage.text = when (settingsManager.language) { "zh" -> "中"; "en" -> "EN"; else -> "A" }
     }
 
+    private fun exposureLabel() = cameraManager.exposureIndex.let { if (it > 0) "+$it" else "$it" }
+
+    fun updateCameraControls() {
+        tvZoomValue.text = "%.2fx".format(cameraManager.zoomRatio)
+        tvExpValue.text = exposureLabel()
+        updateTogglesUI()
+    }
+
     fun applyCapabilityUI() {
-        val caps = cameraManager.getCameraCaps() ?: return
-        btnFlash.alpha = if (caps.hasFlash) 1.0f else 0.3f
-        btnFlash.isEnabled = caps.hasFlash
-        if (!caps.hasFlash && isTorchOn) { isTorchOn = false; updateTogglesUI() }
+        updateCameraControls()
+        val caps = cameraManager.getCameraCaps()?.takeIf { cameraManager.getCamera() != null }
+        btnFlash.isEnabled = caps?.hasFlash == true
+        btnFlash.alpha = if (btnFlash.isEnabled) 1.0f else 0.3f
 
         // EV Button
         val evLayout = activity.findViewById<View>(R.id.btnParamExpLayout)
         if (evLayout != null) {
-            val supportsEv = caps.minEv < caps.maxEv
+            val supportsEv = caps != null && caps.minEv < caps.maxEv
             evLayout.alpha = if (supportsEv) 1.0f else 0.35f
             evLayout.isEnabled = supportsEv
         }
@@ -664,7 +672,7 @@ class UiController(
         // Zoom Button
         val zoomLayout = activity.findViewById<View>(R.id.btnParamZoomLayout)
         if (zoomLayout != null) {
-            val supportsZoom = caps.minZoom < caps.maxZoom
+            val supportsZoom = caps != null && caps.minZoom < caps.maxZoom
             zoomLayout.alpha = if (supportsZoom) 1.0f else 0.35f
             zoomLayout.isEnabled = supportsZoom
         }
@@ -672,15 +680,16 @@ class UiController(
         // Focus Button
         val focusLayout = activity.findViewById<View>(R.id.btnParamFocusLayout)
         if (focusLayout != null) {
-            focusLayout.alpha = if (caps.supportsManualFocus) 1.0f else 0.35f
-            focusLayout.isEnabled = caps.supportsManualFocus
+            focusLayout.isEnabled = caps?.supportsManualFocus == true
+            focusLayout.alpha = if (focusLayout.isEnabled) 1.0f else 0.35f
         }
 
+        if (caps == null) return
         // Validate and downgrade setting selections based on new camera capabilities
         val currentFps = settingsManager.fps
-        val isFpsSupported = caps.supportedFps.any { Math.abs(it - currentFps) <= 2 }
+        val isFpsSupported = currentFps in caps.supportedFps
         if (!isFpsSupported) {
-            val fallbackFps = if (caps.supportedFps.contains(30)) 30 else if (caps.supportedFps.isNotEmpty()) caps.supportedFps.first() else 30
+            val fallbackFps = caps.supportedFps.minByOrNull { kotlin.math.abs(it - currentFps) } ?: 30
             settingsManager.fps = fallbackFps
             tvFps.text = "$fallbackFps FPS"
             applyAutoProfile()
@@ -724,11 +733,13 @@ class UiController(
         btnAudio.setColorFilter(if (settingsManager.audioEnabled) activeColor else inactiveColor)
         btnPreview.setImageResource(if (settingsManager.previewEnabled) R.drawable.ic_eye else R.drawable.ic_eye_off)
         btnPreview.setColorFilter(if (settingsManager.previewEnabled) activeColor else inactiveColor)
-        btnFlash.setImageResource(if (isTorchOn) R.drawable.ic_flash_on else R.drawable.ic_flash_off)
-        btnFlash.setColorFilter(if (isTorchOn) activeColor else inactiveColor)
+        btnFlash.setImageResource(if (cameraManager.isTorchOn) R.drawable.ic_flash_on else R.drawable.ic_flash_off)
+        btnFlash.setColorFilter(if (cameraManager.isTorchOn) activeColor else inactiveColor)
         val isStreaming = callback?.isStreaming() == true
         btnSettings.alpha = if (isStreaming) disabledAlpha else 1f
         btnSettings.isEnabled = !isStreaming
+        btnAudio.isEnabled = !isStreaming
+        btnAudio.alpha = if (isStreaming) disabledAlpha else 1f
         btnFlip.alpha = if (isStreaming) disabledAlpha else 1f
         btnFlip.isEnabled = !isStreaming
         tvLanguage.alpha = if (isStreaming) disabledAlpha else 1f
@@ -803,7 +814,8 @@ class UiController(
     }
 
     fun updateRtspAddress() {
-        tvStreamUrl.text = "rtsp://${com.gld.rtsp_camera.Utils.getIPAddress(activity)}:${settingsManager.rtspPort}${settingsManager.rtspPath}"
+        tvStreamUrl.text = if (callback?.isStarting() == true) activity.getString(R.string.stream_starting)
+        else "rtsp://${com.gld.rtsp_camera.Utils.getIPAddress(activity)}:${settingsManager.rtspPort}${settingsManager.rtspPath}"
     }
 
     /** The client picks the transport: null shows "Auto" until it has, then "UDP" or "TCP". */
@@ -821,6 +833,7 @@ class UiController(
     }
 
     fun copyRtspAddress() {
+        if (callback?.isStarting() == true) return
         val url = tvStreamUrl.text.toString()
         if (url.isBlank()) return
         val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager

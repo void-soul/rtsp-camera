@@ -5,11 +5,19 @@ import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
 import java.io.BufferedInputStream
+import java.io.DataInputStream
+import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 /** Drives the real server over a loopback socket. */
 class SimpleRTSPServerTest {
@@ -60,12 +68,13 @@ class SimpleRTSPServerTest {
             listOf(vS, aS, vR, aR).forEach { it?.close() }
             plays.add(Triple(out != null, vCh, aCh))
         }
-        server.start()
-        // The accept thread binds asynchronously
-        for (i in 0 until 100) {
-            try { Socket("127.0.0.1", port).close(); break } catch (e: java.io.IOException) { Thread.sleep(50) }
-        }
-        Thread.sleep(200)
+        startAndWait()
+    }
+
+    private fun startAndWait() {
+        val bound = LinkedBlockingQueue<Int>()
+        server.start { bound.add(it) }
+        assertEquals(port, bound.poll(5, TimeUnit.SECONDS))
     }
 
     @After
@@ -73,6 +82,65 @@ class SimpleRTSPServerTest {
         SyncClock.synced = false
         sockets.forEach { it.close() }
         server.stop()
+    }
+
+    @Test
+    fun `a failed bind never signals readiness`() {
+        val events = LinkedBlockingQueue<String>()
+        ServerSocket().use { occupied ->
+            occupied.reuseAddress = false
+            occupied.bind(InetSocketAddress("127.0.0.1", 0))
+            val contender = SimpleRTSPServer(occupied.localPort, "/live", H264FrameProvider(),
+                AudioFrameProvider(), false, bindAddress = "127.0.0.1")
+            try {
+                contender.setErrorCallback { events.add("failed") }
+                contender.start { events.add("ready") }
+                assertEquals("failed", events.poll(5, TimeUnit.SECONDS))
+                assertTrue(events.isEmpty())
+            } finally {
+                contender.stop()
+            }
+        }
+    }
+
+    @Test
+    fun `setup retries keep negotiated channels and reject overlapping pairs`() {
+        val client = Client()
+        val tcp = "Transport: RTP/AVP/TCP;unicast"
+        assertEquals("200 OK", client.request("SETUP", "/track0", "$tcp;interleaved=2-3").first)
+        assertEquals("200 OK", client.request("SETUP", "/track1", "$tcp;interleaved=4-5").first)
+        for (pair in listOf("1-2", "2-3", "3-4", "4-6")) {
+            assertTrue(client.request("SETUP", "/track1", "$tcp;interleaved=$pair").first.startsWith("461"))
+        }
+        val retry = client.request("SETUP", "/track1", tcp)
+        assertEquals("200 OK", retry.first)
+        assertTrue(retry.second.getValue("transport").contains("interleaved=4-5"))
+        assertEquals("200 OK", client.request("PLAY").first)
+        assertEquals(Triple(true, 2, 4), plays.poll(3, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun `implicit audio channels avoid the negotiated video pair`() {
+        val client = Client()
+        val tcp = "Transport: RTP/AVP/TCP;unicast"
+        assertEquals("200 OK", client.request("SETUP", "/track0", "$tcp;Interleaved=2-3").first)
+        assertEquals("200 OK", client.request("SETUP", "/track1", tcp).first)
+        assertEquals("200 OK", client.request("PLAY").first)
+        assertEquals(Triple(true, 2, 0), plays.poll(3, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun `rapid restart cancels listeners that have not bound yet`() {
+        val errors = LinkedBlockingQueue<String>()
+        server.setErrorCallback { errors.add(it) }
+        server.stop()
+        repeat(10) {
+            server.start()
+            server.stop()
+        }
+        startAndWait()
+        assertEquals("200 OK", Client().request("OPTIONS").first)
+        assertTrue(errors.toString(), errors.isEmpty())
     }
 
     @Test
@@ -121,6 +189,171 @@ class SimpleRTSPServerTest {
         assertEquals("200 OK", client.request("SETUP", "/track1", "Transport: RTP/AVP/TCP;interleaved=2-3").first)
         assertEquals("200 OK", client.request("PLAY").first)
         assertEquals(Triple(true, 0, 2), plays.poll(3, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun `one large keyframe crosses TCP batches with one timestamp extension and sender report`() {
+        val frames = H264FrameProvider()
+        val senders = LinkedBlockingQueue<RTPSender>()
+        server.setSessionCallback { host, _, _, _, _, _, _, output, channel, _ ->
+            senders.add(RTPSender(host, 0, frames, tcpOutputStream = output, tcpChannel = channel, captureTime = true))
+        }
+        val client = Client()
+        client.request("SETUP", "/track0", "Transport: RTP/AVP/TCP;interleaved=4-5")
+        assertEquals("200 OK", client.request("PLAY").first)
+        val sender = senders.poll(3, TimeUnit.SECONDS) ?: error("PLAY did not start")
+        val worker = thread(isDaemon = true) { sender.start() }
+        val data = ByteArray(90_000) { 7 }.apply {
+            this[0] = 0; this[1] = 0; this[2] = 1; this[3] = 0x65
+        }
+        val input = DataInputStream(client.input)
+        fun packet(channel: Int): ByteArray {
+            assertEquals('$'.code, input.readUnsignedByte())
+            assertEquals(channel, input.readUnsignedByte())
+            return ByteArray(input.readUnsignedShort()).also { input.readFully(it) }
+        }
+        try {
+            frames.addFrame(NativeFrame(data, data.size, System.nanoTime() / 1000).apply { isKeyFrame = true })
+            var received = 0
+            do {
+                val rtp = packet(4)
+                val first = received == 0
+                assertEquals(if (first) 0x90 else 0x80, rtp[0].toInt() and 255)
+                val header = 12 + if (first) NetworkTime.EXTENSION_BYTES else 0
+                assertEquals(28, rtp[header].toInt() and 31) // FU-A
+                received += rtp.size - header - 2
+            } while (rtp[1].toInt() and 0x80 == 0)
+            assertEquals(data.size - 4, received)
+            assertEquals(200, packet(5)[1].toInt() and 255)
+            assertEquals("200 OK", client.request("GET_PARAMETER").first)
+        } finally {
+            sender.stop()
+            worker.join(2000)
+        }
+        assertFalse(worker.isAlive)
+        assertEquals(1L, sender.totalSentFrames)
+        assertEquals(0L, sender.failedFrames)
+    }
+
+    @Test
+    fun `playing UDP tracks keep their negotiated sockets until teardown`() {
+        val client = Client()
+        assertEquals("200 OK", client.request("SETUP", "/track0", "Transport: RTP/AVP;client_port=6000-6001").first)
+        assertEquals("200 OK", client.request("SETUP", "/track1", "Transport: RTP/AVP;client_port=6002-6003").first)
+        assertEquals("200 OK", client.request("PLAY").first)
+        assertEquals(Triple(false, 0, -1), plays.poll(3, TimeUnit.SECONDS))
+        assertTrue(client.request("SETUP", "/track0", "Transport: RTP/AVP;client_port=6100-6101").first.startsWith("455"))
+        assertEquals("200 OK", client.request("PLAY").first)
+        assertEquals("200 OK", client.request("GET_PARAMETER").first)
+        assertTrue("No second socket handoff", plays.isEmpty())
+    }
+
+    @Test
+    fun `a delayed sender failure cannot close the next PLAY`() {
+        val first = Client()
+        val transport = "Transport: RTP/AVP/TCP;interleaved=0-1"
+        first.request("SETUP", "/track0", transport)
+        assertEquals("200 OK", first.request("PLAY").first)
+        assertNotNull(plays.poll(3, TimeUnit.SECONDS))
+        val failed = server.currentSessionDisconnect()
+        failed()
+
+        val next = Client()
+        assertEquals("200 OK", next.request("SETUP", "/track0", transport).first)
+        assertEquals("200 OK", next.request("PLAY").first)
+        assertNotNull(plays.poll(3, TimeUnit.SECONDS))
+        failed()
+        assertEquals("200 OK", next.request("GET_PARAMETER").first)
+    }
+
+    @Test
+    fun `UDP sender reports and bitrate include accepted fragments of a failed frame`() {
+        val host = InetAddress.getByName("127.0.0.1")
+        val frames = H264FrameProvider()
+        val udp = object : DatagramSocket(0, host) {
+            var writes = 0
+            override fun send(p: DatagramPacket) {
+                if (++writes == 2) throw IOException("Drop second FU-A fragment")
+            }
+        }
+        DatagramSocket(0, host).use { reports ->
+            reports.soTimeout = 2000
+            val sender = RTPSender(host, reports.localPort - 1, frames, preCreatedSocket = udp)
+            val worker = thread(isDaemon = true) { sender.start() }
+            fun push(size: Int) {
+                val data = ByteArray(size) { 7 }.apply {
+                    this[0] = 0; this[1] = 0; this[2] = 0; this[3] = 1; this[4] = 0x65
+                }
+                frames.addFrame(NativeFrame(data, size, System.nanoTime() / 1000).apply { isKeyFrame = true })
+            }
+            try {
+                push(5000)
+                val deadline = System.nanoTime() + 2_000_000_000L
+                while (sender.failedFrames == 0L && System.nanoTime() < deadline) Thread.sleep(5)
+                assertEquals(1L, sender.failedFrames)
+                assertEquals(0L, sender.totalSentFrames)
+                Thread.sleep(1050) // cross the sender's one-second throughput window
+                push(8)
+                val report = DatagramPacket(ByteArray(512), 512)
+                reports.receive(report)
+                val sr = ByteBuffer.wrap(report.data)
+                assertEquals(200, sr.get(1).toInt() and 255)
+                assertEquals(2, sr.getInt(20))
+                assertEquals(1400 + 4, sr.getInt(24)) // FU-A payload + complete single NAL
+            } finally {
+                sender.stop()
+                worker.join(2000)
+            }
+            assertFalse(worker.isAlive)
+            assertEquals(1L, sender.totalSentFrames)
+            assertEquals(1L, sender.failedFrames)
+            assertTrue("Must exceed the 16-byte complete packet alone", sender.currentBitrateBps > 16 * 8L)
+        }
+    }
+
+    @Test
+    fun `UDP fragment errors fail whole frames and persistent failure disconnects only the player`() {
+        val client = Client()
+        client.request("SETUP", "/track0", "Transport: RTP/AVP;client_port=6000-6001")
+        assertEquals("200 OK", client.request("PLAY").first)
+        assertNotNull(plays.poll(3, TimeUnit.SECONDS))
+
+        val host = InetAddress.getByName("127.0.0.1")
+        val failed = CountDownLatch(1)
+        val udp = object : DatagramSocket(0, host) {
+            var writes = 0
+            override fun send(p: DatagramPacket) {
+                if (++writes > 1) throw IOException("Simulated UDP fragment failure")
+            }
+        }
+        val frames = H264FrameProvider()
+        val sender = RTPSender(host, 6000, frames, preCreatedSocket = udp)
+        val disconnect = server.currentSessionDisconnect()
+        sender.onTransportError = { disconnect(); failed.countDown() }
+        val worker = thread(isDaemon = true) { sender.start() }
+        fun push() {
+            val data = ByteArray(3500) { 7 }.apply {
+                this[0] = 0; this[1] = 0; this[2] = 1; this[3] = 0x65
+            }
+            frames.addFrame(NativeFrame(data, data.size, System.nanoTime() / 1000).apply { isKeyFrame = true })
+        }
+        try {
+            push()
+            val deadline = System.nanoTime() + 2_000_000_000L
+            while (sender.failedFrames == 0L && System.nanoTime() < deadline) Thread.sleep(5)
+            assertEquals(1L, sender.failedFrames)
+            assertEquals(0L, sender.totalSentFrames)
+            assertFalse("Allow brief outages", failed.await(2100, TimeUnit.MILLISECONDS))
+            push()
+            assertTrue("Close after sustained send errors", failed.await(2, TimeUnit.SECONDS))
+            assertEquals(2L, sender.failedFrames)
+            assertEquals(0L, sender.totalSentFrames)
+            assertTrue(udp.isClosed)
+            assertEquals("200 OK", Client().request("OPTIONS").first)
+        } finally {
+            sender.stop()
+            worker.join(2000)
+        }
     }
 
     @Test

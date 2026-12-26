@@ -47,6 +47,11 @@
     <string name="pref_eis_title">Electronic Stabilization (EIS)</string>
     <string name="pref_sys_title">System</string>
     <string name="pref_lang_title">Interface Language</string>
+    <string name="camera_unavailable">Camera unavailable. Check camera access and try again.</string>
+    <string name="audio_failed">Microphone unavailable. Video streaming will continue.</string>
+    <string name="video_stalled">Video did not resume after a retry. Streaming stopped.</string>
+    <string name="stream_starting">Starting RTSP server…</string>
+    <string name="stream_start_timeout">RTSP server startup timed out. Try starting again.</string>
     <string name="encoder_failed">Encoder initialization failed. Try lower resolution or bitrate.</string>
     <string name="server_failed">RTSP server could not start (%1$s). Try another port.</string>
     <string name="thermal_throttle">Phone is hot: bitrate limited to %1$d Mbps to avoid stutter</string>

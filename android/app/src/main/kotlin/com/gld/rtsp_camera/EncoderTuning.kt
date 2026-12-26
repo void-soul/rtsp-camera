@@ -6,6 +6,37 @@ import android.media.MediaFormat
 import android.os.Build
 import android.util.Log
 
+/** The codec sets an upper limit. Live GOP reductions use one-shot keyframe requests. */
+internal class GopPolicy(gop: Int, fps: Int, private val precise: Boolean) {
+    private val rate = fps.coerceAtLeast(1)
+    private var target = gop.coerceAtLeast(1)
+    private var framesInGop = 0
+
+    // A whole-second interval must round UP: a sync request can shorten it, never lengthen it.
+    val hardwareGop = if (precise) target else ((target - 1) / rate + 1) * rate
+    val seconds = EncoderTuning.keyframeSeconds(hardwareGop, rate)
+
+    fun applyTo(format: MediaFormat) {
+        if (precise) format.setFloat(MediaFormat.KEY_I_FRAME_INTERVAL, seconds)
+        else format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, hardwareGop / rate)
+    }
+
+    /** StreamManager replaces this encoder for requests above [hardwareGop]. */
+    fun updateGop(frames: Int) {
+        target = frames.coerceIn(1, hardwareGop)
+    }
+
+    /** Request the next keyframe one frame ahead. Restart the count at each actual IDR,
+     * and retry only once per interval if a device ignores a request. */
+    fun shouldRequestSync(keyFrame: Boolean): Boolean {
+        if (keyFrame) framesInGop = 0
+        framesInGop++
+        if (target >= hardwareGop || framesInGop < target) return false
+        framesInGop = 0
+        return true
+    }
+}
+
 /**
  * Low-latency MediaCodec settings shared by the H.264 and H.265 encoders, and the
  * codec level each stream actually needs (a fixed level breaks 4K / 60 fps streams:
@@ -71,19 +102,6 @@ object EncoderTuning {
 
     /** Seconds between keyframes for a GOP given in frames. */
     fun keyframeSeconds(gop: Int, fps: Int): Float = gop.coerceAtLeast(1).toFloat() / fps.coerceAtLeast(1)
-
-    /**
-     * Android 7.1+ takes the interval as a fraction of a second, so a GOP shorter than one second
-     * is honoured. [precise] = false falls back to whole seconds for encoders that reject it.
-     */
-    fun applyKeyframeInterval(format: MediaFormat, gop: Int, fps: Int, precise: Boolean) {
-        val seconds = keyframeSeconds(gop, fps)
-        if (precise && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
-            format.setFloat(MediaFormat.KEY_I_FRAME_INTERVAL, seconds)
-        } else {
-            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, seconds.toInt().coerceAtLeast(1))
-        }
-    }
 
     /** True if the codec advertises [profile] at [level] or above. */
     fun supportsProfileLevel(caps: MediaCodecInfo.CodecCapabilities?, profile: Int, level: Int): Boolean =

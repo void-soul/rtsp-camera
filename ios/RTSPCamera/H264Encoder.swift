@@ -4,6 +4,36 @@ import CoreMedia
 import QuartzCore
 import os
 
+/// Validate each VideoToolbox access unit before publishing it to the queue or
+/// counting it as output. Data slices retain the one owned copy of the block.
+struct EncodedVideo: FramePayload {
+    let units: [Data]
+    let hevc: Bool
+    let count: Int
+
+    init?(_ data: Data, hevc: Bool, lengthBytes: Int = 4, parameters: [Data] = []) {
+        guard lengthBytes == 1 || lengthBytes == 2 || lengthBytes == 4, !data.isEmpty else { return nil }
+        let headerBytes = hevc ? 2 : 1
+        guard parameters.allSatisfy({ $0.count >= headerBytes }) else { return nil }
+        var units = parameters
+        var start = data.startIndex
+        while start < data.endIndex {
+            guard data.endIndex - start >= lengthBytes else { return nil }
+            var length = 0
+            for _ in 0..<lengthBytes {
+                length = (length << 8) | Int(data[start])
+                start += 1
+            }
+            guard length >= headerBytes, length <= data.endIndex - start else { return nil }
+            units.append(data[start..<(start + length)])
+            start += length
+        }
+        self.units = units
+        self.hevc = hevc
+        self.count = parameters.reduce(data.count) { $0 + $1.count }
+    }
+}
+
 class H264Encoder {
     private var session: VTCompressionSession?
     // Callbacks take only lock. Never hold it while VideoToolbox drains callbacks.
@@ -11,7 +41,10 @@ class H264Encoder {
     let lock = NSLock()
     private var frameDuration = CMTime(value: 1, timescale: 30)
     
-    fileprivate var callback: ((Data, Bool, Int64) -> Void)?
+    private var callback: ((EncodedVideo, Bool, Int64) -> Void)?
+    private var onDrop: (() -> Void)?
+    private var lastRecoveryRequest: TimeInterval?
+    fileprivate var nalLengthBytes = 4
     
     fileprivate var _sps: Data?
     fileprivate var _pps: Data?
@@ -89,10 +122,48 @@ class H264Encoder {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
     }
 
-    func setCallback(_ callback: @escaping (Data, Bool, Int64) -> Void) {
+    func setCallback(onDrop: (() -> Void)? = nil, _ callback: @escaping (EncodedVideo, Bool, Int64) -> Void) {
         lock.lock()
         defer { lock.unlock() }
         self.callback = callback
+        self.onDrop = onDrop
+    }
+
+    /// An input skipped by VideoToolbox is not a missing encoded reference.
+    /// Record the loss without discarding subsequent decodable frames.
+    func recordSkippedInput() {
+        lock.lock()
+        let dropped = onDrop
+        lock.unlock()
+        dropped?()
+    }
+
+    /// A bad reference frame also invalidates following inter frames. Keep them
+    /// out of the FPS counter so persistent errors trigger the normal watchdog.
+    func publish(_ video: EncodedVideo?, isKeyFrame: Bool, timestampUs: Int64, now: TimeInterval = CACurrentMediaTime()) {
+        lock.lock()
+        guard let video, lastRecoveryRequest == nil || isKeyFrame else {
+            if now - (lastRecoveryRequest ?? -.infinity) >= 1 {
+                _forceKeyframe = true
+                lastRecoveryRequest = now
+            }
+            let dropped = onDrop
+            lock.unlock()
+            dropped?()
+            return
+        }
+        lastRecoveryRequest = nil
+        frameCount += 1
+        if lastFpsTimestamp == 0 { lastFpsTimestamp = now }
+        let elapsed = now - lastFpsTimestamp
+        if elapsed >= 1 {
+            _currentFps = Double(frameCount) / elapsed
+            frameCount = 0
+            lastFpsTimestamp = now
+        }
+        let deliver = callback
+        lock.unlock()
+        deliver?(video, isKeyFrame, timestampUs)
     }
     
     @discardableResult
@@ -101,6 +172,7 @@ class H264Encoder {
         defer { lifecycle.unlock() }
         lock.lock()
         defer { lock.unlock() }
+        let codec = codec.lowercased()
         
         if session != nil && currentWidth == width && currentHeight == height && _currentCodec == codec && tenBit == hdr {
             // Already configured for same dimensions/codec. We can adjust bitrate/FPS/GOP dynamically.
@@ -110,13 +182,13 @@ class H264Encoder {
         
         stopLocked()
         
-        guard !hdr || codec.lowercased() == "h265" else { return false }
+        guard !hdr || codec == "h265" else { return false }
         tenBit = hdr
         currentWidth = width
         currentHeight = height
         _currentCodec = codec
         
-        let codecType: CMVideoCodecType = (codec.lowercased() == "h265") ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+        let codecType: CMVideoCodecType = (codec == "h265") ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
 
         // Define callback context
         let encoderSelf = Unmanaged.passUnretained(self).toOpaque()
@@ -258,6 +330,9 @@ class H264Encoder {
         _sps = nil
         _pps = nil
         _vps = nil
+        nalLengthBytes = 4
+        lastRecoveryRequest = nil
+        _forceKeyframe = false
         frameCount = 0
         lastFpsTimestamp = 0
         _currentFps = 0.0
@@ -276,12 +351,16 @@ private let compressionCallback: VTCompressionOutputCallback = { (
     infoFlags,
     sampleBuffer
 ) in
-    guard status == noErr, let sampleBuffer = sampleBuffer else {
-        print("Compression callback returned error: \(status)")
+    guard let outputCallbackRefCon else { return }
+    let encoder = Unmanaged<H264Encoder>.fromOpaque(outputCallbackRefCon).takeUnretainedValue()
+    guard status == noErr else {
+        encoder.publish(nil, isKeyFrame: false, timestampUs: 0)
         return
     }
-    
-    let encoder = Unmanaged<H264Encoder>.fromOpaque(outputCallbackRefCon!).takeUnretainedValue()
+    guard let sampleBuffer else {
+        encoder.recordSkippedInput()
+        return
+    }
     
     // Check if keyframe
     var isKeyFrame = false
@@ -298,7 +377,7 @@ private let compressionCallback: VTCompressionOutputCallback = { (
     // Refresh on every keyframe: with an automatic level, a live FPS or bitrate change can
     // produce new parameter sets, and a stale SPS in front of the IDR breaks the decoder.
     if isKeyFrame, let formatDescription = formatDescription {
-        if encoder.currentCodec.lowercased() == "h265" {
+        if encoder.currentCodec == "h265" {
             var vpsSize = 0, spsSize = 0, ppsSize = 0
             var vpsCount = 0, spsCount = 0, ppsCount = 0
             var vpsPointer: UnsafePointer<UInt8>?, spsPointer: UnsafePointer<UInt8>?, ppsPointer: UnsafePointer<UInt8>?
@@ -331,6 +410,7 @@ private let compressionCallback: VTCompressionOutputCallback = { (
                     encoder._vps = Data(bytes: vpsPtr, count: vpsSize)
                     encoder._sps = Data(bytes: spsPtr, count: spsSize)
                     encoder._pps = Data(bytes: ppsPtr, count: ppsSize)
+                    encoder.nalLengthBytes = Int(nalHeaderLength)
                     encoder.lock.unlock()
                 }
             }
@@ -357,6 +437,7 @@ private let compressionCallback: VTCompressionOutputCallback = { (
                 encoder.lock.lock()
                 encoder._sps = Data(bytes: spsPtr, count: spsSize)
                 encoder._pps = Data(bytes: ppsPtr, count: ppsSize)
+                encoder.nalLengthBytes = Int(nalHeaderLength)
                 encoder.lock.unlock()
             }
         }
@@ -367,95 +448,38 @@ private let compressionCallback: VTCompressionOutputCallback = { (
         print("[RTSPCamera] Encoder: formatDescription is nil for \(isKeyFrame ? "keyframe" : "delta frame"), NAL data will still be extracted")
     }
 
-    // Read the NALUs from block buffer and convert AVCC to Annex-B (prepending 0x00000001)
+    // Copy the block once, even when it is not contiguous. Parameter sets
+    // are separate immutable NALs, so they do not need new length prefixes.
     guard let encodedBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else {
-        print("[RTSPCamera] Encoder: blockBuffer is nil, dropping frame")
+        encoder.publish(nil, isKeyFrame: false, timestampUs: 0)
         return
     }
-    // The pointer below is only valid for the whole frame when the buffer is contiguous.
-    var blockBuffer = encodedBuffer
-    if !CMBlockBufferIsRangeContiguous(encodedBuffer, atOffset: 0, length: 0) {
-        var flat: CMBlockBuffer?
-        guard CMBlockBufferCreateContiguous(
-            allocator: kCFAllocatorDefault, sourceBuffer: encodedBuffer,
-            blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
-            offsetToData: 0, dataLength: 0, flags: 0, blockBufferOut: &flat
-        ) == kCMBlockBufferNoErr, let flat else { return }
-        blockBuffer = flat
+    let totalLength = CMBlockBufferGetDataLength(encodedBuffer)
+    let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+    guard totalLength > 0, pts.isFinite else {
+        encoder.publish(nil, isKeyFrame: false, timestampUs: 0)
+        return
     }
-
-    var totalLength = 0
-    var dataPointer: UnsafeMutablePointer<CChar>?
-    let statusBlock = CMBlockBufferGetDataPointer(blockBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLength, dataPointerOut: &dataPointer)
-    
-    guard statusBlock == kCMBlockBufferNoErr, let rawData = dataPointer else { return }
-    
-    var offset = 0
-    var streamData = Data()
-    
-    let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-    let timeUs = Int64(CMTimeGetSeconds(pts) * 1_000_000)
-    
-    let startCode = Data([0x00, 0x00, 0x00, 0x01])
-    
-    if isKeyFrame {
-        encoder.lock.lock()
-        let localSps = encoder._sps
-        let localPps = encoder._pps
-        let localVps = encoder._vps
-        let isH265 = (encoder._currentCodec.lowercased() == "h265")
-        encoder.lock.unlock()
-        
-        if isH265 {
-            if let vps = localVps, let sps = localSps, let pps = localPps {
-                streamData.append(startCode)
-                streamData.append(vps)
-                streamData.append(startCode)
-                streamData.append(sps)
-                streamData.append(startCode)
-                streamData.append(pps)
-            }
-        } else {
-            if let sps = localSps, let pps = localPps {
-                streamData.append(startCode)
-                streamData.append(sps)
-                streamData.append(startCode)
-                streamData.append(pps)
-            }
-        }
+    let timeUs = Int64(pts * 1_000_000)
+    var streamData = Data(count: totalLength)
+    let copyStatus = streamData.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) in
+        CMBlockBufferCopyDataBytes(encodedBuffer, atOffset: 0, dataLength: totalLength,
+                                   destination: buffer.baseAddress!)
     }
-    
-    while offset < totalLength - 4 {
-        // Read 4-byte big-endian NALU length
-        var naluLength: UInt32 = 0
-        memcpy(&naluLength, rawData.advanced(by: offset), 4)
-        naluLength = CFSwapInt32BigToHost(naluLength)
-        
-        guard naluLength > 0, Int(naluLength) <= totalLength - offset - 4 else { return }
-        let startCode = Data([0x00, 0x00, 0x00, 0x01])
-        streamData.append(startCode)
-        
-        let naluPtr = rawData.advanced(by: offset + 4)
-        streamData.append(UnsafeBufferPointer(start: UnsafePointer<UInt8>(OpaquePointer(naluPtr)), count: Int(naluLength)))
-        
-        offset += 4 + Int(naluLength)
+    guard copyStatus == kCMBlockBufferNoErr else {
+        encoder.publish(nil, isKeyFrame: false, timestampUs: timeUs)
+        return
     }
-    
-    // Update FPS counter
     encoder.lock.lock()
-    encoder.frameCount += 1
-    let now = CACurrentMediaTime()
-    if encoder.lastFpsTimestamp == 0 {
-        encoder.lastFpsTimestamp = now
+    let hevc = encoder._currentCodec == "h265"
+    let lengthBytes = encoder.nalLengthBytes
+    var parameters: [Data] = []
+    if isKeyFrame, let sps = encoder._sps, let pps = encoder._pps {
+        if hevc, let vps = encoder._vps { parameters.append(vps) }
+        parameters.append(sps)
+        parameters.append(pps)
     }
-    let elapsed = now - encoder.lastFpsTimestamp
-    if elapsed >= 1.0 {
-        encoder._currentFps = Double(encoder.frameCount) / elapsed
-        encoder.frameCount = 0
-        encoder.lastFpsTimestamp = now
-    }
-    let cb = encoder.callback
     encoder.lock.unlock()
-
-    cb?(streamData, isKeyFrame, timeUs)
+    let video = EncodedVideo(streamData, hevc: hevc, lengthBytes: lengthBytes, parameters: parameters)
+    encoder.publish(video, isKeyFrame: isKeyFrame, timestampUs: timeUs)
 }

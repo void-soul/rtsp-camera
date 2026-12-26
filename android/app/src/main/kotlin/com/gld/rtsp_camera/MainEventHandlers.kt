@@ -15,16 +15,28 @@ class MainEventHandlers(
 ) {
     fun setupCallbacks() {
         cameraManager.callback = object : CameraManager.Callback {
-            override fun onCameraCapabilitiesUpdated(caps: CameraCapabilities) {
+            override fun onCameraBindingChanged() {
+                uiController.deactivateDial()
                 uiController.applyCapabilityUI()
             }
 
+            override fun onCameraControlFailed() {
+                uiController.deactivateDial()
+                uiController.updateCameraControls()
+            }
+
             override fun onCameraError(message: String) {
-                Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
+                streamManager.onCameraFailure(message)
             }
         }
 
         streamManager.callback = object : StreamManager.Callback {
+            override fun onStarting() {
+                uiController.updateFab(true)
+                uiController.updateRtspAddress()
+                uiController.updateCenterStatus()
+            }
+
             override fun onClientIpChanged(ip: String?) {
                 uiController.tvClientIp.text = if (ip != null) "● $ip" else ""
                 if (ip == null) uiController.updateTransportLabel(null)
@@ -67,7 +79,10 @@ class MainEventHandlers(
             override fun onStartStreaming() { streamManager.startAll() }
             override fun onStopStreaming() { streamManager.stopAll() }
             override fun onToggleCamera() { cameraManager.toggleCamera() }
-            override fun onToggleFlash() { cameraManager.enableTorch(uiController.isTorchOn) }
+            override fun onToggleFlash() {
+                cameraManager.setTorch(!cameraManager.isTorchOn)
+                uiController.updateTogglesUI()
+            }
             override fun onToggleAudio() { settingsManager.audioEnabled = !settingsManager.audioEnabled; uiController.updateTogglesUI() }
             override fun onTogglePreview() {
                 settingsManager.previewEnabled = !settingsManager.previewEnabled
@@ -99,8 +114,9 @@ class MainEventHandlers(
             override fun onFocusDialChanged(distance: Float) { cameraManager.applyCamera2Options() }
             override fun onResetAutoFocus() { cameraManager.isManualFocus = false; cameraManager.currentFocusDistance = 0.0f; uiController.tvFocusValue.text = "AF"; cameraManager.applyCamera2Options() }
             override fun isStreaming(): Boolean = streamManager.isStreaming()
+            override fun isStarting(): Boolean = streamManager.isStarting()
             override fun updateEncoderBitrate() { streamManager.updateBitrate() }
-            override fun requestEncoderKeyFrame() { streamManager.requestSyncFrame() }
+            override fun onGopChanged() { streamManager.updateGop() }
             override fun onQueueCapacityChanged(capacity: Int) {
                 videoProvider.setQueueCapacity(capacity)
             }
@@ -114,7 +130,7 @@ class MainEventHandlers(
         }
         activity.findViewById<View>(android.R.id.content).setOnClickListener { uiController.toggleUI() }
         uiController.surfaceView.setOnClickListener { uiController.toggleUI() }
-        uiController.btnFlash.setOnClickListener { uiController.isTorchOn = !uiController.isTorchOn; uiController.callback?.onToggleFlash(); uiController.updateTogglesUI() }
+        uiController.btnFlash.setOnClickListener { uiController.callback?.onToggleFlash() }
         uiController.btnAudio.setOnClickListener { uiController.callback?.onToggleAudio() }
         uiController.btnPreview.setOnClickListener { uiController.callback?.onTogglePreview() }
         uiController.btnSettings.setOnClickListener { if (streamManager.isStreaming()) return@setOnClickListener; uiController.showNetworkDialog() }

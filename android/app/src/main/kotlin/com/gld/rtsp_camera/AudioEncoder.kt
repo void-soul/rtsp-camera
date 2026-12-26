@@ -1,11 +1,15 @@
 package com.gld.rtsp_camera
 
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.util.Log
+import androidx.core.content.ContextCompat
 import java.util.concurrent.atomic.AtomicBoolean
 
 class AudioEncoder(private val frameProvider: AudioFrameProvider) {
@@ -14,15 +18,22 @@ class AudioEncoder(private val frameProvider: AudioFrameProvider) {
     private var audioRecord: AudioRecord? = null
     private val running = AtomicBoolean(false)
     private var thread: Thread? = null
+    private val timestamp = android.media.AudioTimestamp()
+    var onError: (() -> Unit)? = null
 
-    fun start() {
-        if (running.get()) return
+    fun start(context: Context): Boolean {
+        if (running.get()) return true
+        // PLAY can arrive long after the server advertised the audio track.
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            onError?.invoke()
+            return false
+        }
         running.set(true)
         
         val sampleRate = 44100
-        val bufferSize = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT) * 2
-        
         try {
+            val bufferSize = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT) * 2
+            check(bufferSize > 0) { "Invalid recording buffer size" }
             audioRecord = AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufferSize)
             
             val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1)
@@ -35,10 +46,12 @@ class AudioEncoder(private val frameProvider: AudioFrameProvider) {
             encoder?.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             encoder?.start()
             audioRecord?.startRecording()
+            check(audioRecord?.recordingState == AudioRecord.RECORDSTATE_RECORDING)
         } catch (e: Exception) {
             Log.e(tag, "Failed to start audio encoder", e)
             stop()
-            return
+            onError?.invoke()
+            return false
         }
 
         thread = Thread {
@@ -50,49 +63,58 @@ class AudioEncoder(private val frameProvider: AudioFrameProvider) {
                     val enc = encoder ?: break
                     val inputIndex = enc.dequeueInputBuffer(10000)
                     if (inputIndex >= 0) {
-                        val inputBuffer = enc.getInputBuffer(inputIndex)
-                        if (inputBuffer != null) {
-                            inputBuffer.clear()
-                            val ar = audioRecord
-                            val read = if (ar != null && ar.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                                ar.read(inputBuffer, inputBuffer.remaining())
-                            } else -1
-                            val count = read.coerceAtLeast(0)
-                            val samples = count / 2 // 16-bit mono
-                            val ptsUs = maxOf(lastPtsUs + 1, captureTimeUs(ar, framesRead, samples, sampleRate))
-                            lastPtsUs = ptsUs
-                            framesRead += samples
-                            enc.queueInputBuffer(inputIndex, 0, count, ptsUs, 0)
-                        }
+                        val inputBuffer = checkNotNull(enc.getInputBuffer(inputIndex))
+                        inputBuffer.clear()
+                        val ar = audioRecord
+                        val read = if (ar != null && ar.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                            ar.read(inputBuffer, inputBuffer.remaining())
+                        } else -1
+                        if (!running.get()) break
+                        check(read >= 0) { "AudioRecord read failed ($read)" }
+                        val count = read
+                        val samples = count / 2 // 16-bit mono
+                        val ptsUs = maxOf(lastPtsUs + 1, captureTimeUs(ar, framesRead, samples, sampleRate))
+                        lastPtsUs = ptsUs
+                        framesRead += samples
+                        enc.queueInputBuffer(inputIndex, 0, count, ptsUs, 0)
                     }
 
                     var outputIndex = enc.dequeueOutputBuffer(bufferInfo, 10000)
                     while (outputIndex >= 0) {
-                        val outputBuffer = enc.getOutputBuffer(outputIndex)
-                        if (outputBuffer != null && bufferInfo.size > 0) {
-                            if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
-                                // Skip codec config (AudioSpecificConfig); already in SDP fmtp line
-                            } else {
+                        try {
+                            if (bufferInfo.size > 0 && bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                                val outputBuffer = checkNotNull(enc.getOutputBuffer(outputIndex))
                                 val frame = frameProvider.obtainEmptyFrame()
                                 if (frame != null) {
-                                    outputBuffer.get(frame.buffer, 0, bufferInfo.size)
-                                    frame.length = bufferInfo.size
-                                    frame.presentationTimeUs = bufferInfo.presentationTimeUs
-                                    frameProvider.addFrame(frame)
+                                    try {
+                                        check(bufferInfo.size <= frame.buffer.size) { "Oversized AAC packet" }
+                                        outputBuffer.get(frame.buffer, 0, bufferInfo.size)
+                                        frame.length = bufferInfo.size
+                                        frame.presentationTimeUs = bufferInfo.presentationTimeUs
+                                    } catch (e: Exception) {
+                                        frameProvider.recycleFrame(frame)
+                                        throw e
+                                    }
+                                    frameProvider.addFrame(frame, running)
                                 }
                             }
+                        } finally {
+                            enc.releaseOutputBuffer(outputIndex, false)
                         }
-                        enc.releaseOutputBuffer(outputIndex, false)
                         outputIndex = enc.dequeueOutputBuffer(bufferInfo, 0)
                     }
                 } catch (e: Exception) {
-                    Log.e(tag, "Encoding error", e)
+                    if (running.getAndSet(false)) {
+                        Log.e(tag, "Encoding error", e)
+                        onError?.invoke()
+                    }
                     break
                 }
             }
         }
         thread?.start()
         Log.d(tag, "Audio encoder started")
+        return true
     }
 
     /**
@@ -103,7 +125,7 @@ class AudioEncoder(private val frameProvider: AudioFrameProvider) {
     private fun captureTimeUs(record: AudioRecord?, firstFrame: Long, samples: Int, rate: Int): Long {
         val fallback = System.nanoTime() / 1000 - samples * 1_000_000L / rate
         if (record == null || samples == 0) return fallback
-        val at = android.media.AudioTimestamp()
+        val at = timestamp
         if (record.getTimestamp(at, android.media.AudioTimestamp.TIMEBASE_MONOTONIC) != AudioRecord.SUCCESS) return fallback
         val measured = at.nanoTime / 1000 + (firstFrame - at.framePosition) * 1_000_000L / rate
         // Some devices report nonsense here; the recorder never holds more than a moment of audio
@@ -112,15 +134,11 @@ class AudioEncoder(private val frameProvider: AudioFrameProvider) {
 
     fun stop() {
         running.set(false)
-        thread?.join(500)
-        try {
-            audioRecord?.stop()
-            audioRecord?.release()
-        } catch (e: Exception) {}
-        try {
-            encoder?.stop()
-            encoder?.release()
-        } catch (e: Exception) {}
+        try { audioRecord?.stop() } catch (_: Exception) {}
+        try { thread?.join(500) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        try { audioRecord?.release() } catch (_: Exception) {}
+        try { encoder?.stop() } catch (_: Exception) {}
+        try { encoder?.release() } catch (_: Exception) {}
         audioRecord = null
         encoder = null
         Log.d(tag, "Audio encoder stopped")

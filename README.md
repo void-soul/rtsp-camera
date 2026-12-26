@@ -7,7 +7,7 @@ A cross-platform native RTSP camera streaming app that turns your phone into a h
 
 ## Highlights
 
-- **Fully native** — No cross-platform frameworks. Kotlin on Android, Swift on iOS. Zero GC pressure, minimal CPU overhead.
+- **Fully native** — Kotlin on Android and Swift on iOS, with reusable buffers for encoded media.
 - **Zero-copy pipeline** — `Camera → Surface → Hardware Encoder` on Android; `AVCaptureSession → CVPixelBuffer → VideoToolbox` on iOS. Pixel data stays in dedicated hardware buffers.
 - **H.264 & H.265** — Both codecs supported on both platforms with hardware acceleration.
 - **TCP & UDP** — Automatic mode selection via RTSP `Transport` negotiation. On iOS each frame is submitted as a single write containing individually framed RTP packets.
@@ -48,7 +48,9 @@ A cross-platform native RTSP camera streaming app that turns your phone into a h
 
 - Full RTSP 1.0 state machine: `OPTIONS → DESCRIBE → SETUP → PLAY → TEARDOWN`
 - SDP generation with extracted SPS/PPS/VPS parameter sets
-- Single-client mode (453 Not Enough Bandwidth for additional clients)
+- A second client gets 453 while the current player is active. Complete track setup before PLAY. Both platforms return 455 for SETUP during playback.
+- Each TCP track uses adjacent RTP and RTCP channels. Before PLAY, a repeated SETUP without explicit channels keeps the previous pair. Overlapping pairs return 461.
+- A failed TCP write ends the affected session. Repeated UDP send failures have a two-second grace period. UDP delivery statistics describe local writes and cannot confirm receipt by the player.
 - Client IP display and disconnect alert with flashing red border
 - TCP interleaved mode (`$|ch|len`) and UDP unicast mode
 
@@ -70,11 +72,14 @@ Settings UI                        Low-latency Queue
 
 ### Key Design Patterns
 
-- **Android frame pool** — Pre-allocated buffer pools avoid GC/ARC pressure during streaming (10 × 2MB video buffers, reusable NALU arrays)
-- **Low-latency queue** — Video queues hold five frames at 30 FPS. Overflow requests a keyframe.
+- **Android startup** — The UI shows the stream address after the RTSP socket binds. Leaving the foreground during startup cancels the pending start. Already listening sessions keep running.
+- **Android frame pool** — The pool reuses the smallest free buffer that fits each frame. It retains at most 4 MiB in free buffers and releases those arrays on memory pressure or stop. A single frame may grow to 16 MiB.
+- **Android idle mode** — CameraX selects the encoder dimensions. After the encoder publishes its parameters and two idle health checks pass, the app detaches the encoder input. The drain thread sleeps once CameraX releases the surface and output drains. PLAY resumes it and requests a keyframe. Rebinding restores zoom, exposure and torch settings for the selected lens. Microphone capture starts only for clients that set up audio.
+- **iOS packetization** — The encoder checks NAL lengths before counting output. A damaged access unit triggers a keyframe request and dependent frames are skipped until recovery. The sender reuses the validated NAL slices and appends any sender report before handing the TCP buffer to the writer.
+- **Low-latency queue** — The default video queue holds five frames at 30 FPS. Overflow requests a keyframe. Synchronized TCP sessions can buffer up to two seconds of frames within the byte budget, recalculated on FPS changes.
 - **Adaptive bitrate** — RTCP Receiver Reports lower the bitrate on packet loss and restore it once the network is clean
-- **Dynamic parameters** — Bitrate, FPS, GOP adjustable during active stream without restart
-- **Frame-level backpressure** — `DispatchSemaphore(value: 4)` on iOS; `BlockingQueue` + synchronous socket writes on Android
+- **Dynamic parameters** — Bitrate, FPS and GOP can change during playback. On Android, increasing the GOP beyond the hardware configuration restarts the encoder while keeping the RTSP connection open. This can briefly interrupt video.
+- **Frame-level backpressure** — iOS limits frames in flight to four per sender. Android uses bounded queues with interruptible waits and synchronous socket writes.
 - **iOS memory bounds** — Immutable encoded frames share storage. The video queue holds up to five frames at 24–30 FPS or ten at 60–120 FPS, always capped at 8 MiB, the audio queue up to 12 packets or 64 KiB. Each sender permits four frames in flight until network completion.
 
 ## Getting Started
@@ -120,7 +125,7 @@ xcodebuild -project ios/RTSPCamera.xcodeproj \
 | Thermal protection (Android 10+) | At severe heat with the frame rate below 90%, the target drops to 75% after 10 seconds and 50% after 45 seconds. Every 30 stable seconds restores 25 points. Streaming stops at the emergency level, where Android closes the camera. |
 | HUD | RTP is the video RTP rate. TX is capture to local socket write. Loss is shown once a receiver report arrives. |
 | Warnings | Heat, low frame rate, low memory, battery saver, and battery at or below 20% while not charging. |
-| Recovery | After an encoder is silent for 4 seconds it is restarted once per outage without disconnecting the player. |
+| Recovery | When the foreground camera is expected to produce video, a stall triggers one encoder restart per outage. The timeout is ten seconds before the first frame and four seconds thereafter. A second timeout stops the stream and reports the failure. Reconnecting a player cannot reset an ongoing stall. Startup has a separate 25-second deadline. |
 
 ### iOS controls and diagnostics
 
@@ -139,6 +144,7 @@ xcodebuild -project ios/RTSPCamera.xcodeproj \
 | Thermal protection | Both iOS modes keep the full user ceiling at nominal and fair. Serious heat pauses local preview. Sustained camera pressure beyond system temperature alone or slow encoding below 90% of requested FPS while serious caps the target at 75% after 10 seconds and 50% after 45 seconds. Every 30 stable seconds restores 25 percentage points. Cooling to fair or nominal restores the full ceiling. Critical heat stops streaming and capture. Retry after cooling. The encoder targets an average bitrate. It cannot guarantee constant output. |
 | HUD | RTP is the video RTP rate. TX measures capture to local send completion, excluding receiver buffering and display. LOSS is unavailable until an RTCP report arrives. DROP estimates upstream losses using the larger of camera and encoded timestamp gap counts, then adds queue drops. |
 | Warnings | The app indicates thermal limits, camera pressure, sustained low FPS, memory warnings, low power mode and battery at or below 20%. Low FPS alone does not prove CPU throttling. |
+| Encoder recovery | Four silent checks trigger one restart if thermal conditions permit. At the fifteenth check a newly lifted restriction allows the first retry. If the restriction persists, or fifteen checks pass without output after a retry, streaming stops. Camera interruptions suspend the check. |
 | Controls | Use the button above the red start/stop button to collapse and restore controls. Tapping the image leaves the controls unchanged. |
 
 
@@ -167,17 +173,18 @@ cd android
 
 Test files:
 - `RTPSenderTest.kt` — NAL unit parsing, FU-A fragmentation, RTP packetization
-- `H264EncoderTest.kt` — Color conversion (YUV ↔ NV12)
+- `H264EncoderTest.kt` — Hardware GOP fallback and dynamic keyframe requests
 - `SettingsManagerTest.kt` — SharedPreferences migration logic
 - `H264FrameProviderTest.kt` — Frame pool allocation and SPS/PPS handling
 - `AudioFrameProviderTest.kt` — Audio buffer pool
 - `SyncClockTest.kt` — NTP parsing, clock fit, capture time extension, Sender Reports, HTTP control parsing
-- `StreamPolicyTest.kt` — Auto profile, adaptive bitrate, thermal policy
-- `SimpleRTSPServerTest.kt` — RTSP requests and interleaved RTCP over a loopback socket
+- `StreamPolicyTest.kt` — Auto profile, adaptive bitrate, thermal policy, idle pause and encoder recovery
+- `SimpleRTSPServerTest.kt` — Session replacement, repeated SETUP, interleaved RTP and RTCP over loopback
+- `StreamRegressionTest.kt` — Reconnects, failed writes, capture timestamps, codec changes and queue limits
 
 ### iOS
 
-On macOS, run `ios/Tests/run.sh` from the repository root. It exercises slow readers, keyframe recovery, repeated H.264 and HEVC teardown, and AAC conversion from 8, 16, 44.1 and 48 kHz. Physical camera capabilities, thermal limits and network handover require device testing.
+On macOS, run `ios/Tests/run.sh` from the repository root. It exercises RTSP request framing, RTP fragmentation, send failures, the encoder watchdog, slow readers, keyframe recovery, repeated H.264 and HEVC teardown, and AAC conversion from 8, 16, 44.1 and 48 kHz. Physical camera capabilities, thermal limits and network handover require device testing.
 
 ## CI/CD
 

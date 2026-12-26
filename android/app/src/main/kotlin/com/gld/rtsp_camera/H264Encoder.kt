@@ -2,344 +2,271 @@ package com.gld.rtsp_camera
 
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
-import android.media.MediaCodecList
+import android.media.MediaCodecInfo.CodecProfileLevel
 import android.media.MediaFormat
+import android.os.Build
+import android.os.Bundle
+import android.os.Process
 import android.util.Log
-import java.util.concurrent.atomic.AtomicBoolean
+import android.view.Surface
+import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+
+/** Once CameraX releases its last input surface, drain any pending output then sleep.
+ * Resume and shutdown both release the wait, even if they race with the last dequeue. */
+internal class EncoderInputGate {
+    @Volatile private var paused: CountDownLatch? = null
+
+    @Synchronized
+    fun setPaused(value: Boolean) {
+        if (value) {
+            if (paused == null) paused = CountDownLatch(1)
+        } else {
+            paused?.countDown()
+            paused = null
+        }
+    }
+
+    fun awaitInput() { paused?.await() }
+}
 
 class H264Encoder(
+    width: Int, height: Int, bitrate: Int, framerate: Int, gop: Int, frameProvider: H264FrameProvider
+) : SurfaceVideoEncoder(MediaFormat.MIMETYPE_VIDEO_AVC, width, height, bitrate, framerate, gop, frameProvider)
+
+/** Both codecs take camera surfaces as input and produce Annex B access units. */
+abstract class SurfaceVideoEncoder internal constructor(
+    private val mime: String,
     private val width: Int,
     private val height: Int,
     private val bitrate: Int,
-    private var framerate: Int,
+    private val framerate: Int,
     private val gop: Int,
     val frameProvider: H264FrameProvider
 ) {
-    private val tag = "H264Encoder"
-    private var encoder: MediaCodec? = null
-    private val running = AtomicBoolean(false)
-    private var drainThread: Thread? = null
-    private val encoderLock = Any() // protects encoder lifecycle (start/restart/release vs requestSyncFrame/updateBitrate)
-    
-    private var inputSurface: android.view.Surface? = null
-    private var selectedColorFormat = 0
+    private val hevc = mime == MediaFormat.MIMETYPE_VIDEO_HEVC
+    private val tag = if (hevc) "H265Encoder" else "H264Encoder"
 
-    fun getInputSurface(): android.view.Surface? = inputSurface
+    /** Called on the drain thread. The owner posts any lifecycle changes to the main thread. */
+    @Volatile var onFatalError: (() -> Unit)? = null
+    @Volatile var onConfigured: (() -> Unit)? = null
 
-    fun start(persistentSurface: android.view.Surface? = null): Boolean {
-        if (running.get()) return true
-        running.set(true)
-        initEncoder(persistentSurface)
-        if (encoder != null) {
-            startDrainThread()
-            return true
-        } else {
-            running.set(false)
-            return false
-        }
+    private class Session(val codec: MediaCodec, val surface: Surface, val policy: GopPolicy) {
+        val inputGate = EncoderInputGate()
+        @Volatile var stopped = false
+        var configured = false
     }
 
-    private fun buildFormat(caps: android.media.MediaCodecInfo.CodecCapabilities?, tuned: Boolean): MediaFormat {
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
+    // Detach under this lock before joining the worker. Even a late dequeue from a
+    // timed-out worker must never publish frames or codec data to a subsequent session.
+    private val codecLock = Any()
+    @Volatile private var session: Session? = null
+    private var drainThread: Thread? = null
+    val hardwareGop: Int get() = session?.policy?.hardwareGop ?: gop
+
+    fun getInputSurface(): Surface? = session?.surface
+
+    fun setInputPaused(paused: Boolean) {
+        synchronized(codecLock) { session?.inputGate?.setPaused(paused) }
+    }
+
+    @Synchronized
+    fun start(persistentSurface: Surface? = null): Boolean {
+        session?.let { return !it.stopped }
+        val selected = EncoderTuning.selectEncoder(mime, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+        // Retry without optional keys for devices that reject the tuned format.
+        for (tuned in listOf(true, false)) {
+            var codec: MediaCodec? = null
+            var createdSurface: Surface? = null
+            try {
+                codec = if (selected != null) MediaCodec.createByCodecName(selected.first)
+                        else MediaCodec.createEncoderByType(mime)
+                val policy = GopPolicy(gop, framerate, tuned && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1)
+                codec.configure(buildFormat(selected?.second, tuned, policy), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                val surface = if (persistentSurface != null) {
+                    codec.setInputSurface(persistentSurface)
+                    persistentSurface
+                } else {
+                    codec.createInputSurface().also { createdSurface = it }
+                }
+                codec.start()
+                val active = Session(codec, surface, policy)
+                val worker = Thread({ drain(active) }, if (hevc) "H265Drain" else "H264Drain")
+                synchronized(codecLock) {
+                    session = active
+                    drainThread = worker
+                    worker.start()
+                }
+                return true
+            } catch (e: Exception) {
+                Log.e(tag, "Failed to start encoder (tuned=$tuned)", e)
+                synchronized(codecLock) {
+                    session = null
+                    drainThread = null
+                }
+                try { codec?.release() } catch (failure: Exception) { Log.w(tag, "Codec release failed", failure) }
+                createdSurface?.release()
+            }
+        }
+        return false
+    }
+
+    private fun buildFormat(caps: MediaCodecInfo.CodecCapabilities?, tuned: Boolean, policy: GopPolicy): MediaFormat {
+        val format = MediaFormat.createVideoFormat(mime, width, height)
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-        format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate * 1000000)
+        format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate * 1_000_000)
         format.setInteger(MediaFormat.KEY_FRAME_RATE, framerate)
-        EncoderTuning.applyKeyframeInterval(format, gop, framerate, precise = tuned)
+        policy.applyTo(format)
         if (!tuned) return format
 
         EncoderTuning.applyLowLatency(format, caps, framerate)
-        // Declare the level this stream needs (a fixed 4.1 is out of spec for 4K or 1080p60).
-        // Only when the codec advertises it; otherwise the encoder picks profile and level.
-        val high = MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
-        val level = EncoderTuning.avcLevelFor(width, height, framerate, bitrate * 1_000_000L)
-        if (EncoderTuning.supportsProfileLevel(caps, high, level)) {
-            format.setInteger(MediaFormat.KEY_PROFILE, high)
+        val profile = if (hevc) CodecProfileLevel.HEVCProfileMain else CodecProfileLevel.AVCProfileHigh
+        val level = if (hevc) EncoderTuning.hevcLevelFor(width, height, framerate)
+                    else EncoderTuning.avcLevelFor(width, height, framerate, bitrate * 1_000_000L)
+        if (EncoderTuning.supportsProfileLevel(caps, profile, level)) {
+            format.setInteger(MediaFormat.KEY_PROFILE, profile)
             format.setInteger(MediaFormat.KEY_LEVEL, level)
         }
-        Log.d(tag, "Encoder config: ${width}x${height}, ${bitrate}Mbps, ${framerate}fps, GOP=$gop, level=$level")
         return format
     }
 
-    private fun initEncoder(persistentSurface: android.view.Surface?) {
-        selectedColorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-        val selected = EncoderTuning.selectEncoder(MediaFormat.MIMETYPE_VIDEO_AVC, selectedColorFormat)
-        // First with the low-latency settings, then plain, for encoders that reject a key
-        for (tuned in listOf(true, false)) {
-            try {
-                val codec = if (selected != null) MediaCodec.createByCodecName(selected.first)
-                            else MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                encoder = codec
-                Log.d(tag, "Using encoder: ${codec.name} (tuned=$tuned)")
-                codec.configure(buildFormat(selected?.second, tuned), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                if (persistentSurface != null) {
-                    codec.setInputSurface(persistentSurface)
-                    inputSurface = persistentSurface
-                } else {
-                    inputSurface = codec.createInputSurface()
-                }
-                codec.start()
-                Log.d(tag, "H264 encoder started: ${width}x${height}")
-                return
-            } catch (e: Exception) {
-                // The camera feeds the encoder only through its input Surface, so a buffer-mode
-                // fallback would produce no video. Fail cleanly and let StreamManager report it.
-                Log.e(tag, "Failed to start encoder (tuned=$tuned)", e)
-                try { encoder?.release() } catch (_: Exception) {}
-                encoder = null
-                inputSurface = null
-            }
-        }
-        running.set(false)
-    }
-
-    /**
-     * 查询最优的 Buffer 输入颜色格式。
-     * 优先级: YUV420SemiPlanar(NV12) > YUV420Planar(I420) > YUV420Flexible
-     * 注意：COLOR_FormatYUV420Flexible 仅适用于 Surface 模式，Buffer 模式需用具体格式。
-     */
-    private fun selectBestColorFormat(): Int {
-        val candidates = intArrayOf(
-            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar,  // NV12 = 21
-            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar,       // I420 = 19
-            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible      // 兜底
-        )
-        for (candidate in candidates) {
-            if (encoderSupportsColorFormat(candidate)) {
-                Log.d(tag, "Selected color format: $candidate")
-                return candidate
-            }
-        }
-        Log.w(tag, "No specific YUV format found, using YUV420Flexible as fallback")
-        return MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
-    }
-
-    private fun encoderSupportsColorFormat(targetFormat: Int): Boolean {
-        return try {
-            val codecs = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
-            for (info in codecs) {
-                if (!info.isEncoder) continue
-                if (!info.supportedTypes.contains(MediaFormat.MIMETYPE_VIDEO_AVC)) continue
-                val caps = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                if (caps.colorFormats.contains(targetFormat)) return true
-            }
-            false
-        } catch (e: Exception) {
-            Log.w(tag, "Error querying codec capabilities", e)
-            false
-        }
-    }
-
-    /**
-     * 选择支持指定颜色格式的最优编码器。
-     * 优先选择硬件编码器，回退到软件编码器。
-     */
-    private fun selectBestEncoder(colorFormat: Int): String? {
-        return try {
-            val codecs = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
-            var hwCodec: String? = null
-            var swCodec: String? = null
-            for (info in codecs) {
-                if (!info.isEncoder) continue
-                if (!info.supportedTypes.contains(MediaFormat.MIMETYPE_VIDEO_AVC)) continue
-                val caps = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                if (!caps.colorFormats.contains(colorFormat)) continue
-                val name = info.name.lowercase()
-                if (name.contains("omx.google") || name.contains("sw") || name.contains("c2.android")) {
-                    if (swCodec == null) swCodec = info.name
-                } else {
-                    if (hwCodec == null) hwCodec = info.name
-                }
-            }
-            hwCodec ?: swCodec
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    /**
-     * 无锁编码。MediaCodec 内部线程安全，dequeueInputBuffer 和 dequeueOutputBuffer
-     * 可在不同线程并行，无需外部锁。消除了 encoderLock 导致的 500ms~1.2s 阻塞。
-     */
-    fun encode(data: ByteArray, presentationTimeUs: Long) {
-        val enc = encoder ?: return
-        if (!running.get()) return
+    private fun drain(active: Session) {
+        val codec = active.codec
+        val info = MediaCodec.BufferInfo()
+        var retries = 0
         try {
-            val inputBufferIndex = enc.dequeueInputBuffer(5000)
-            if (inputBufferIndex >= 0) {
-                val inputBuffer = enc.getInputBuffer(inputBufferIndex)
-                if (inputBuffer != null) {
-                    inputBuffer.clear()
-                    if (selectedColorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar) {
-                        putI420(data, inputBuffer, width, height)
-                    } else {
-                        inputBuffer.put(data)
-                    }
-                    enc.queueInputBuffer(inputBufferIndex, 0, inputBuffer.position(), presentationTimeUs, 0)
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(tag, "Encode error: ${e.javaClass.simpleName}: ${e.message}")
-        }
-    }
-
-    /**
-     * 将 NV12 数据转为 I420 格式写入 ByteBuffer。
-     * NV12: Y plane + interleaved UV plane
-     * I420: Y plane + U plane + V plane (separate)
-     */
-    private fun putI420(nv12: ByteArray, buf: java.nio.ByteBuffer, w: Int, h: Int) {
-        val ySize = w * h
-        val uvSize = ySize / 4
-        // Y plane — bulk copy
-        buf.put(nv12, 0, ySize)
-
-        // UV de-interleave: use direct array access when possible (eliminates JNI overhead)
-        if (buf.hasArray()) {
-            val arr = buf.array()
-            val base = buf.arrayOffset() + ySize
-            for (i in 0 until uvSize) {
-                arr[base + i] = nv12[ySize + i * 2]           // U
-                arr[base + uvSize + i] = nv12[ySize + i * 2 + 1] // V
-            }
-            buf.position(ySize + uvSize * 2)
-        } else {
-            // Fallback: batch de-interleave via staging buffer
-            val staging = ByteArray(minOf(uvSize, 8192))
-            var srcOff = ySize
-            var remaining = uvSize
-            // U plane
-            while (remaining > 0) {
-                val chunk = minOf(remaining, staging.size)
-                for (j in 0 until chunk) { staging[j] = nv12[srcOff]; srcOff += 2 }
-                buf.put(staging, 0, chunk)
-                remaining -= chunk
-            }
-            // V plane
-            srcOff = ySize + 1; remaining = uvSize
-            while (remaining > 0) {
-                val chunk = minOf(remaining, staging.size)
-                for (j in 0 until chunk) { staging[j] = nv12[srcOff]; srcOff += 2 }
-                buf.put(staging, 0, chunk)
-                remaining -= chunk
-            }
-        }
-    }
-
-    private fun startDrainThread() {
-        drainThread = Thread({
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
-            drainEncoder()
-        }, "H264Drain")
-        drainThread?.start()
-    }
-
-    private fun drainEncoder() {
-        val bufferInfo = MediaCodec.BufferInfo()
-        var frameCount = 0
-        var timeoutCount = 0
-        var lastHeartbeat = 0L
-
-        while (running.get()) {
-            try {
-                val enc = encoder ?: return
-                val outputBufferIndex = enc.dequeueOutputBuffer(bufferInfo, 20000)
-
-                if (outputBufferIndex >= 0) {
-                  try {
-                    val outputBuffer = enc.getOutputBuffer(outputBufferIndex)
-                    if (outputBuffer != null && bufferInfo.size > 0) {
-                        val frame = frameProvider.obtainEmptyFrame()
-                        if (frame != null && !frame.ensureCapacity(bufferInfo.size)) {
-                            // Larger than any sane access unit: drop it and ask for a fresh keyframe
-                            Log.w(tag, "Encoded frame ${bufferInfo.size}B exceeds the ${NativeFrame.MAX_FRAME_BYTES}B limit, dropping")
-                            frameProvider.recycleFrame(frame)
-                            requestSyncFrame()
-                        } else if (frame != null) {
-                            outputBuffer.position(bufferInfo.offset)
-                            outputBuffer.get(frame.buffer, 0, bufferInfo.size)
-                            frame.length = bufferInfo.size
-                            frame.presentationTimeUs = bufferInfo.presentationTimeUs
-                            frame.isKeyFrame = bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
-
-                            if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
-                                frameProvider.setSPSPPS(frame.buffer, frame.length)
-                                frameProvider.recycleFrame(frame)
-                            } else {
-                                frameProvider.addFrame(frame)
-                            }
-                            frameCount++
-                            timeoutCount = 0
-                            if (frameCount <= 3 || frameCount % 300 == 0) {
-                                Log.d(tag, "Frame #$frameCount: flags=${bufferInfo.flags}, size=${bufferInfo.size}, pts=${frame.presentationTimeUs}")
-                            }
-                        } else {
-                            if (frameCount % 60 == 0) Log.w(tag, "Frame pool exhausted at drain count $frameCount")
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+            while (!active.stopped) {
+                try {
+                    val index = codec.dequeueOutputBuffer(info, 20_000)
+                    if (index >= 0) {
+                        try {
+                            if (info.size > 0 && !active.stopped) readOutput(active, index, info)
+                        } finally {
+                            codec.releaseOutputBuffer(index, false)
+                        }
+                        check(info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM == 0) { "Unexpected end of stream" }
+                    } else if (index == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                        active.inputGate.awaitInput()
+                    } else if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        val format = codec.outputFormat
+                        for (i in 0..2) {
+                            val csd = format.getByteBuffer("csd-$i") ?: continue
+                            readConfig(active, csd.duplicate())
                         }
                     }
-                  } finally {
-                    // Always hand the buffer back, otherwise the codec stalls once its output buffers run out
-                    try { enc.releaseOutputBuffer(outputBufferIndex, false) } catch (_: Exception) {}
-                  }
-                } else {
-                    timeoutCount++
-                    if (timeoutCount % 100 == 0) {
-                        Log.w(tag, "dequeueOutputBuffer result=$outputBufferIndex (timeout #$timeoutCount, drainFrames=$frameCount)")
-                    }
+                    retries = 0
+                } catch (e: MediaCodec.CodecException) {
+                    if (!e.isTransient || retries >= 3) throw e
+                    Thread.sleep(25L shl retries)
+                    retries++
                 }
-                val now = System.currentTimeMillis()
-                if (now - lastHeartbeat > 5000) {
-                    Log.d(tag, "Drain alive: frames=$frameCount, timeouts=$timeoutCount")
-                    lastHeartbeat = now
-                }
-            } catch (e: Exception) {
-                if (running.get()) Log.w(tag, "Drain loop error: ${e.javaClass.simpleName}: ${e.message}", e)
             }
-        }
-        Log.d(tag, "Drain thread exiting (sent $frameCount frames)")
-    }
-
-    fun updateBitrate(bitsPerSecond: Int) {
-        synchronized(encoderLock) {
-            val enc = encoder ?: return
-            if (!running.get()) return
-            try {
-                val params = android.os.Bundle()
-                params.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitsPerSecond)
-                enc.setParameters(params)
-                Log.d(tag, "Dynamically updated bitrate to ${bitsPerSecond / 1000} kbps")
-            } catch (e: Exception) {
-                Log.e(tag, "Failed to update bitrate dynamically", e)
-            }
-        }
-    }
-
-    fun requestSyncFrame() {
-        synchronized(encoderLock) {
-            val enc = encoder ?: return
-            if (!running.get()) return
-            try {
-                val params = android.os.Bundle()
-                params.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
-                enc.setParameters(params)
-                Log.d(tag, "Requested dynamic I-Frame sync")
-            } catch (e: Exception) {
-                Log.e(tag, "Failed to request sync frame", e)
-            }
-        }
-    }
-
-    fun release() {
-        running.set(false) 
-        try { drainThread?.join(500) } catch (_: Exception) {}
-        
-        try {
-            encoder?.stop()
-            encoder?.release()
         } catch (e: Exception) {
-            Log.w(tag, "Error stopping encoder: ${e.message}")
+            synchronized(codecLock) {
+                if (active.stopped) return
+                active.stopped = true
+            }
+            Log.e(tag, "Video encoder stopped producing output", e)
+            onFatalError?.invoke()
         }
-        encoder = null
-        inputSurface = null
-        frameProvider.clear()
+    }
+
+    private fun readConfig(active: Session, data: ByteBuffer) {
+        synchronized(codecLock) {
+            if (active.stopped || !data.hasRemaining()) return
+            val bytes = ByteArray(data.remaining())
+            data.get(bytes)
+            frameProvider.setSPSPPS(bytes, bytes.size)
+            if (active.configured || frameProvider.getSPS() == null || frameProvider.getPPS() == null ||
+                (hevc && frameProvider.getVPS() == null)) return
+            active.configured = true
+        }
+        onConfigured?.invoke()
+    }
+
+    private fun readOutput(active: Session, index: Int, info: MediaCodec.BufferInfo) {
+        val config = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+        if (!config && !frameProvider.wantsVideo()) {
+            synchronized(codecLock) {
+                if (!active.stopped) frameProvider.recordIdleFrame()
+            }
+            return
+        }
+        val data = checkNotNull(active.codec.getOutputBuffer(index)) { "Missing encoded output buffer" }
+        data.position(info.offset)
+        data.limit(info.offset + info.size)
+        if (config) {
+            readConfig(active, data)
+            return
+        }
+
+        synchronized(codecLock) {
+            if (active.stopped) return
+            val frame = frameProvider.obtainEmptyFrame(info.size)
+            if (frame == null) {
+                frameProvider.onFrameLost()
+                return
+            }
+            val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+            try {
+                data.get(frame.buffer, 0, info.size)
+                frame.length = info.size
+                frame.presentationTimeUs = frameProvider.normalizeVideoPts(info.presentationTimeUs)
+                frame.isKeyFrame = key
+            } catch (e: Exception) {
+                frameProvider.recycleFrame(frame)
+                throw e
+            }
+            frameProvider.addFrame(frame)
+
+            if (active.policy.shouldRequestSync(key)) requestSyncFrame()
+        }
+    }
+
+    fun updateGop(frames: Int) {
+        synchronized(codecLock) { session?.policy?.updateGop(frames) }
+    }
+
+    fun updateBitrate(bitsPerSecond: Int) = setParameter(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitsPerSecond)
+
+    fun requestSyncFrame() = setParameter(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+
+    private fun setParameter(key: String, value: Int) {
+        synchronized(codecLock) {
+            val active = session ?: return
+            if (active.stopped) return
+            try {
+                active.codec.setParameters(Bundle().apply { putInt(key, value) })
+            } catch (e: Exception) {
+                Log.w(tag, "Failed to set $key: ${e.message}")
+            }
+        }
+    }
+
+    @Synchronized
+    fun release() {
+        val active = synchronized(codecLock) {
+            val current = session ?: return
+            current.stopped = true
+            current.inputGate.setPaused(false)
+            session = null
+            current
+        }
+        val worker = drainThread
+        drainThread = null
+        if (worker != null && worker !== Thread.currentThread()) {
+            worker.interrupt()
+            try { worker.join(500) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        }
+        // CameraManager owns the surface after a successful start. CameraX may
+        // still have it in use when this codec stops.
+        try {
+            active.codec.stop()
+        } catch (e: Exception) {
+            Log.w(tag, "Codec stop failed", e)
+        } finally {
+            try { active.codec.release() } catch (e: Exception) { Log.w(tag, "Codec release failed", e) }
+        }
     }
 }

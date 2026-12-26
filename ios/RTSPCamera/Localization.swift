@@ -35,6 +35,7 @@ enum L {
     /// CODEC, abbreviations like CPU/MEM/NET/BAT) intentionally stay in English on both.
     private static let table: [String: [String: String]] = [
         "encode_config_error": ["en": "Encoder unavailable. Disable HDR or lower the resolution.", "zh": "编码器无法启用，请关闭 HDR 或降低分辨率。"],
+        "video_timeout": ["en": "Video stopped. Let the phone cool down or lower the resolution before retrying.", "zh": "长时间没有视频输出，推流已停止。请等手机降温或降低分辨率后重试。"],
         "hdr_hint": ["en": "Select H.265 and a supported format before starting", "zh": "停推后选择 H.265 和支持 HDR 的规格"],
         "dim_30": ["en": "Low light · switch to 30 FPS", "zh": "暗光 · 切换到 30 FPS 延长曝光"],
         "dim_scene": ["en": "Low light · Auto +0.5 EV", "zh": "暗光 · 自动曝光 +0.5 EV"],

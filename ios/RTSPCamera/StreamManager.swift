@@ -6,31 +6,6 @@ import QuartzCore
 import CoreMedia
 import AVFoundation
 
-class SharedStreamState {
-    let clock: CMClock
-    let includeCaptureTime: Bool
-    let cname = UUID().uuidString
-
-    init(session: AVCaptureSession, includeCaptureTime: Bool) {
-        if #available(iOS 15.4, *) { clock = session.synchronizationClock ?? CMClockGetHostTimeClock() }
-        else { clock = session.masterClock ?? CMClockGetHostTimeClock() }
-        self.includeCaptureTime = includeCaptureTime
-    }
-
-    private var streamStartPtsUs: Int64 = -1
-    private let lock = NSLock()
-    
-    func getOrSetStartPts(_ pts: Int64) -> Int64 {
-        lock.lock()
-        defer { lock.unlock() }
-        if streamStartPtsUs == -1 {
-            streamStartPtsUs = pts
-        }
-        return streamStartPtsUs
-    }
-    
-}
-
 class StreamManager: NSObject, ObservableObject {
     static let shared = StreamManager()
 
@@ -50,8 +25,7 @@ class StreamManager: NSObject, ObservableObject {
     @Published private(set) var sendDelayMs = 0.0
     @Published private(set) var actualMbps = 0.0
     private var slowTicks = 0
-    private var silentTicks = 0
-    private var attemptedRecovery = false
+    private var videoWatchdog = VideoWatchdog()
     private var previousBytes: Int64 = 0
     private var previousSample = 0.0
     @Published var streamUrl = ""
@@ -74,8 +48,8 @@ class StreamManager: NSObject, ObservableObject {
     private let videoEncoder = H264Encoder()
     private let audioEncoder = AudioEncoder()
 
-    let videoFrameProvider = FrameProvider(capacity: 10, byteLimit: 8 * 1024 * 1024)
-    let audioFrameProvider = FrameProvider(capacity: 12, byteLimit: 64 * 1024)
+    let videoFrameProvider = FrameProvider<EncodedVideo>(capacity: 10, byteLimit: 8 * 1024 * 1024)
+    let audioFrameProvider = FrameProvider<Data>(capacity: 12, byteLimit: 64 * 1024)
     let perfMonitor = PerformanceMonitor()
     
     private var videoSender: RTPSender?
@@ -119,7 +93,9 @@ class StreamManager: NSObject, ObservableObject {
         }
 
         // Queue immutable encoder output without copying the frame.
-        videoEncoder.setCallback { [weak self] data, isKeyFrame, timestampUs in
+        videoEncoder.setCallback(onDrop: { [weak self] in
+            self?.videoFrameProvider.recordCaptureDrop()
+        }) { [weak self] data, isKeyFrame, timestampUs in
             self?.videoFrameProvider.add(data, timestampUs: timestampUs, isKeyFrame: isKeyFrame)
         }
         audioEncoder.setCallback { [weak self] data, timestampUs in
@@ -149,7 +125,7 @@ class StreamManager: NSObject, ObservableObject {
             abrZeroLossDuration = 0
             abrLastLossCheckTime = CACurrentMediaTime()
         }
-        videoFrameProvider.setExpectedFPS(s.fps)
+        updateRecoveryWindow()
         guard videoEncoder.configure(width: Int32(s.getWidth()), height: Int32(s.getHeight()),
                                codec: s.videoCodec, fps: s.fps, bitrateMbps: s.bitrate, gop: s.gop, hdr: cameraManager.hdr) else {
             networkError = L.tr("encode_config_error")
@@ -246,11 +222,12 @@ class StreamManager: NSObject, ObservableObject {
             }
         }
 
-        server.onSessionPlay = { [weak self, weak server] host, video, audio, tcp, connection, vch, ach in
+        server.onSessionPlay = { [weak self, weak server] host, video, audio, tcp, connection, vch, ach, captureTime in
             DispatchQueue.main.async {
                 guard let self, let server, self.rtspServer === server else { return }
                 self.startStreaming(clientHost: host, videoPort: video, audioPort: audio,
-                                    isTcp: tcp, connection: connection, videoCh: vch, audioCh: ach)
+                                    isTcp: tcp, connection: connection, videoCh: vch, audioCh: ach,
+                                    captureTime: captureTime)
             }
         }
         server.onSessionStop = { [weak self, weak server] in
@@ -362,9 +339,10 @@ class StreamManager: NSObject, ObservableObject {
         videoPort: UInt16,
         audioPort: UInt16,
         isTcp: Bool,
-        connection: NWConnection?,
+        connection: NWConnection,
         videoCh: Int,
-        audioCh: Int
+        audioCh: Int,
+        captureTime: Bool
     ) {
         let settings = SettingsManager.shared
 
@@ -373,11 +351,17 @@ class StreamManager: NSObject, ObservableObject {
         transportMode = isTcp ? "TCP" : "UDP"
 
         // Each PLAY owns a fresh clock shared by its video and audio senders.
-        silentTicks = 0
-        attemptedRecovery = false
+        videoWatchdog = VideoWatchdog()
         SyncClock.shared.setLive(true)
-        let sharedStreamState = SharedStreamState(session: cameraManager.captureSession,
-                                                  includeCaptureTime: rtspServer?.captureTime == true)
+        let session = cameraManager.captureSession
+        let clock: CMClock?
+        if #available(iOS 15.4, *) { clock = session.synchronizationClock }
+        else { clock = session.masterClock }
+        let sharedStreamState = SharedStreamState(clock: clock ?? CMClockGetHostTimeClock(),
+                                                  includeCaptureTime: captureTime)
+        let onFailure: (String) -> Void = { [weak server = rtspServer, weak connection] message in
+            if let connection { server?.failSession(connection, reason: message) }
+        }
         previousSample = 0
         previousBytes = 0
 
@@ -396,11 +380,9 @@ class StreamManager: NSObject, ObservableObject {
             tcpConnection: connection,
             tcpChannel: videoCh,
             clockRate: 90000,
-            sharedState: sharedStreamState,
-            getSps: { [weak self] in self?.videoEncoder.sps },
-            getPps: { [weak self] in self?.videoEncoder.pps },
-            getVps: { [weak self] in self?.videoEncoder.vps }
+            sharedState: sharedStreamState
         )
+        videoSender?.onFailure = onFailure
         videoSender?.onDelivery = { [weak server = rtspServer, weak connection] in
             if let connection { server?.recordActivity(connection) }
         }
@@ -427,6 +409,7 @@ class StreamManager: NSObject, ObservableObject {
                 clockRate: 44100,
                 sharedState: sharedStreamState
             )
+            audioSender?.onFailure = onFailure
             audioSender?.start()
         }
 
@@ -434,15 +417,14 @@ class StreamManager: NSObject, ObservableObject {
         // fresh timeline so idle time cannot turn into a burst on PLAY.
         videoEncoder.stop()
         wantsRecoveryWindow = isTcp && sharedStreamState.includeCaptureTime
-        updateRecoveryWindow()
         videoFrameProvider.setConsumer { [weak sender = videoSender] frame in
-            sender?.sendVideoFrame(data: frame.data, timestampUs: frame.timestampUs, isKeyFrame: frame.isKeyFrame)
+            sender?.sendFrame(.video(frame.data), timestampUs: frame.timestampUs)
         }
         applyEncoderSettings(resetNetwork: true)
         guard isServerRunning else { return }
         if let audioSender {
             audioFrameProvider.setConsumer { [weak audioSender] frame in
-                audioSender?.sendAudioFrame(data: frame.data, timestampUs: frame.timestampUs)
+                audioSender?.sendFrame(.audio(frame.data), timestampUs: frame.timestampUs)
             }
         }
     }
@@ -451,7 +433,7 @@ class StreamManager: NSObject, ObservableObject {
     private var wantsRecoveryWindow = false
     private func updateRecoveryWindow() {
         let recover = wantsRecoveryWindow && !memoryPressure
-        videoFrameProvider.setRecoveryWindow(frames: recover ? SettingsManager.shared.fps * 2 : 0)
+        videoFrameProvider.setExpectedFPS(SettingsManager.shared.fps, recover: recover)
         audioFrameProvider.setRecoveryWindow(frames: recover ? 87 : 0)
     }
 
@@ -530,6 +512,8 @@ class StreamManager: NSObject, ObservableObject {
 
     private func stopStreaming() {
         SyncClock.shared.setLive(false)
+        wantsRecoveryWindow = false
+        updateRecoveryWindow()
         // Only stop senders — keep encoder running so SPS/PPS remain available
         // for the next client connection. Encoder is stopped in stopServer().
         videoSender?.stop()
@@ -573,26 +557,24 @@ class StreamManager: NSObject, ObservableObject {
     // A media services reset can leave a running capture session feeding an
     // invalid compression session. Retry once per outage, never on TCP backpressure.
     private func recoverSilentVideo() {
-        guard videoSender != nil, currentFps == 0 else {
-            silentTicks = 0
-            attemptedRecovery = false
+        let silent = videoSender != nil && currentFps == 0 && !cameraManager.changingLens &&
+            UIApplication.shared.applicationState == .active && !cameraManager.captureSession.isInterrupted
+        let canRestart = thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue &&
+            !cameraManager.highPressure && !memoryPressure
+        switch videoWatchdog.tick(silent: silent, canRestart: canRestart) {
+        case .wait:
             return
-        }
-        guard !attemptedRecovery, thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue,
-              !cameraManager.highPressure, !memoryPressure, !cameraManager.changingLens,
-              UIApplication.shared.applicationState == .active,
-              !cameraManager.captureSession.isInterrupted else {
-            silentTicks = 0
+        case .stop:
+            networkError = L.tr("video_timeout")
+            stopServer()
             return
+        case .restart:
+            cameraManager.log("No encoded video. Restarting encoder for active RTSP client")
+            if !cameraManager.captureSession.isRunning { cameraManager.retry(streaming: true) }
+            videoEncoder.stop()
+            videoFrameProvider.discardPending()
+            applyEncoderSettings(resetNetwork: false)
         }
-        silentTicks += 1
-        guard silentTicks >= 4 else { return }
-        attemptedRecovery = true
-        cameraManager.log("No encoded video. Restarting encoder for active RTSP client")
-        if !cameraManager.captureSession.isRunning { cameraManager.retry(streaming: true) }
-        videoEncoder.stop()
-        videoFrameProvider.discardPending()
-        applyEncoderSettings(resetNetwork: false)
     }
 
     private func tickTelemetry() {
@@ -600,7 +582,7 @@ class StreamManager: NSObject, ObservableObject {
         let stats = videoSender?.deliveryStats
         totalSentFrames = stats?.frames ?? 0
         sendDelayMs = stats?.latencyMs ?? 0
-        totalDroppedFrames = Int64(videoFrameProvider.totalDroppedFrames)
+        totalDroppedFrames = Int64(videoFrameProvider.totalDroppedFrames) + (stats?.failedFrames ?? 0)
         let now = CACurrentMediaTime()
         if memoryPressure && now - lastMemoryWarning > 15 {
             memoryPressure = false
@@ -632,7 +614,7 @@ class StreamManager: NSObject, ObservableObject {
             if streamUrl != url { streamUrl = url }
         }
         recoverSilentVideo()
-        guard settings.perfMonitorEnabled else { return }
+        guard isServerRunning, settings.perfMonitorEnabled else { return }
         perfCpu = perfMonitor.getAppCpuUsage()
         perfMem = perfMonitor.getMemoryUsage()
         perfNet = perfMonitor.getNetworkSpeed()

@@ -4,5 +4,5 @@ set -euo pipefail
 cd "$(dirname "$0")"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-xcrun swiftc ../RTSPCamera/{FrameProvider,H264Encoder,AudioEncoder,ThermalPolicy,StreamProfile,SyncClock}.swift main.swift -o "$work/check"
+xcrun swiftc ../RTSPCamera/{FrameProvider,H264Encoder,AudioEncoder,ThermalPolicy,StreamProfile,SyncClock,RTPSender,SimpleRTSPServer,Utils}.swift main.swift -o "$work/check"
 "$work/check"

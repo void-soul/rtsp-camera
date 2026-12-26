@@ -1,10 +1,16 @@
 import Foundation
 
+protocol FramePayload {
+    var count: Int { get }
+}
+
+extension Data: FramePayload {}
+
 /// The encoder already owns an immutable Data buffer. Keep that storage until
 /// packetization, without copying through a fixed-size intermediate buffer.
-final class FrameProvider {
+final class FrameProvider<Payload: FramePayload> {
     struct Frame {
-        let data: Data
+        let data: Payload
         let timestampUs: Int64
         let isKeyFrame: Bool
     }
@@ -43,9 +49,11 @@ final class FrameProvider {
     private var captureDrops = 0
     private var timestampDrops = 0
 
-    func setExpectedFPS(_ fps: Int) {
+    func setExpectedFPS(_ fps: Int, recover: Bool = false) {
         lock.lock()
         defer { lock.unlock() }
+        // A live rate change must update both queue limits in the same transaction.
+        burstCapacity = recover ? min(240, fps * 2) : 0
         if expectedFPS != fps {
             // Match the 30 fps jitter budget at 60 fps without adding a
             // prebuffer. The reader still drains every frame immediately.
@@ -106,7 +114,7 @@ final class FrameProvider {
         consumer = consume
     }
 
-    func add(_ data: Data, timestampUs: Int64, isKeyFrame: Bool = false) {
+    func add(_ data: Payload, timestampUs: Int64, isKeyFrame: Bool = false) {
         lock.lock()
         guard consumer != nil else { lock.unlock(); return }
         // A capture graph interruption can skip time without a didDrop callback.

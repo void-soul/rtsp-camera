@@ -1,6 +1,5 @@
 package com.gld.rtsp_camera
 
-import android.os.SystemClock
 import java.io.ByteArrayOutputStream
 import kotlin.math.abs
 import kotlin.math.floor
@@ -153,6 +152,44 @@ class ClockFit {
     }
 }
 
+/** Classify timestamps on the drain thread, before network buffering.
+ * A slow first frame can fit both clocks. Only a frame in the future on MONOTONIC
+ * and plausible on BOOTTIME establishes a nonzero offset, which survives stalls.
+ */
+class VideoTimestampMapper {
+    private var bootOffsetUs = 0L
+    private var previousUs = 0L
+    private var pendingCorrection = false
+
+    fun reset() {
+        bootOffsetUs = 0L
+        previousUs = 0L
+        pendingCorrection = false
+    }
+
+    fun normalize(ptsUs: Long, monotonicUs: Long, bootUs: Long): Long {
+        if (ptsUs <= 0) return ptsUs
+        val mapped = if (bootOffsetUs == 0L && ptsUs > monotonicUs + 1_000L) {
+            val normalized = SyncClock.toMonotonicUs(ptsUs, monotonicUs, bootUs) ?: return ptsUs
+            // A single outlier on an otherwise monotonic stream must not lock us
+            // to a clock many seconds behind. Confirm a backwards correction.
+            if (previousUs == 0L || normalized > previousUs || pendingCorrection) {
+                bootOffsetUs = ptsUs - normalized
+            }
+            pendingCorrection = true
+            normalized
+        } else {
+            pendingCorrection = false
+            ptsUs - bootOffsetUs
+        }
+        // Previously published timestamps cannot be retracted. During a correction
+        // advance by at least one 90 kHz RTP tick until capture time catches up.
+        val output = if (previousUs == 0L) mapped else maxOf(previousUs + 12L, mapped)
+        previousUs = output
+        return output
+    }
+}
+
 /**
  * PC time for camera frames. The phone clock is [System.nanoTime] (CLOCK_MONOTONIC), the clock
  * MediaCodec input surfaces stamp frames with.
@@ -180,8 +217,8 @@ object SyncClock {
     @Synchronized fun stamp(host: Double): Long = NetworkTime.pack(base + host + fit.offset(host))
 
     /** Phone-clock seconds at which a frame was captured, or null if its timestamp is unusable. */
-    fun captureTime(ptsUs: Long): Double? =
-        toMonotonicUs(ptsUs, System.nanoTime() / 1000, SystemClock.elapsedRealtimeNanos() / 1000)?.let { it / 1e6 }
+    fun monotonicCaptureTime(ptsUs: Long): Double? =
+        if (ptsUs > 0 && System.nanoTime() / 1000 - ptsUs in -1_000L..60_000_000L) ptsUs / 1e6 else null
 
     /**
      * Encoder surfaces use the monotonic clock, but some devices leave the sensor's boot-time

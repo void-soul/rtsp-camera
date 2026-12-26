@@ -1,6 +1,68 @@
 import Foundation
 import Network
 
+/// Only the header is interpreted. Consume the complete body before parsing the
+/// next request or interleaved RTCP packet, even when reads split the body.
+enum RTSPRequest: Equatable {
+    case incomplete, invalid
+    case complete(header: String, bytes: Int)
+
+    static func parse(_ data: Data) -> RTSPRequest {
+        guard let end = data.range(of: Data([13, 10, 13, 10]))?.upperBound else {
+            return data.count >= 8192 ? .invalid : .incomplete
+        }
+        let headerBytes = end - data.startIndex
+        guard headerBytes <= 8192, let text = String(data: data[..<end], encoding: .utf8) else {
+            return .invalid
+        }
+        var length: Int?
+        for line in text.components(separatedBy: "\r\n").dropFirst() {
+            guard let colon = line.firstIndex(of: ":"),
+                  line[..<colon].trimmingCharacters(in: .whitespaces).lowercased() == "content-length" else { continue }
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            guard length == nil, let n = Int(value), (0...65536).contains(n) else { return .invalid }
+            length = n
+        }
+        let size = headerBytes + (length ?? 0)
+        return data.count < size ? .incomplete : .complete(header: text, bytes: size)
+    }
+}
+
+/// Reserve the RTP channel and its adjacent RTCP channel as one pair.
+/// Do not change an existing reservation when a SETUP retry fails.
+struct InterleavedChannels {
+    private(set) var video: Int?
+    private(set) var audio: Int?
+
+    mutating func setup(isAudio: Bool, transport: String) -> Bool {
+        let other = isAudio ? video : audio
+        let channel: Int
+        if let field = transport.range(of: "interleaved=", options: .caseInsensitive) {
+            let value = transport[field.upperBound...].prefix { $0 != ";" }
+            let pair = value.split(separator: "-", omittingEmptySubsequences: false)
+            guard pair.count == 1 || pair.count == 2,
+                  let first = Int(pair[0].trimmingCharacters(in: .whitespacesAndNewlines)),
+                  (0...254).contains(first) else { return false }
+            if pair.count == 2 && Int(pair[1].trimmingCharacters(in: .whitespacesAndNewlines)) != first + 1 {
+                return false
+            }
+            channel = first
+        } else if let previous = isAudio ? audio : video {
+            channel = previous
+        } else {
+            // An odd-numbered reservation can overlap two even-numbered pairs.
+            var candidate = isAudio ? 2 : 0
+            if let other {
+                while abs(candidate - other) < 2 { candidate += 2 }
+            }
+            channel = candidate
+        }
+        if let other, abs(channel - other) < 2 { return false }
+        if isAudio { audio = channel } else { video = channel }
+        return true
+    }
+}
+
 class SimpleRTSPServer {
     fileprivate let port: UInt16
     fileprivate let path: String
@@ -8,7 +70,6 @@ class SimpleRTSPServer {
     fileprivate let audioEnabled: Bool
     
     var bindIP = ""
-    var captureTime = false
     var cameraID = ""
     var onTransportEvent: ((String) -> Void)?
     var onFailure: ((String) -> Void)?
@@ -19,7 +80,7 @@ class SimpleRTSPServer {
     private var isRunning = false
     
     // Callbacks to communicate with StreamManager/MainActivity equivalent
-    var onSessionPlay: ((String, UInt16, UInt16, Bool, NWConnection?, Int, Int) -> Void)?
+    var onSessionPlay: ((String, UInt16, UInt16, Bool, NWConnection, Int, Int, Bool) -> Void)?
     var onSessionStop: (() -> Void)?
     var onClientChange: ((String?) -> Void)?
     
@@ -76,8 +137,8 @@ class SimpleRTSPServer {
                 }
             }
             
-            listener?.start(queue: queue)
             isRunning = true
+            listener?.start(queue: queue)
         } catch {
             onFailure?(error.localizedDescription)
             print("Failed to start RTSP listener: \(error)")
@@ -98,6 +159,18 @@ class SimpleRTSPServer {
         queue.async { [weak self] in
             guard let session = self?.activeSession, session.connection === connection else { return }
             session.lastActivity = ProcessInfo.processInfo.systemUptime
+        }
+    }
+
+    /// Late completions from a former player must never tear down its replacement.
+    func failSession(_ connection: NWConnection, reason: String) {
+        queue.async { [weak self] in
+            guard let self, let session = self.activeSession, session.connection === connection else { return }
+            self.onTransportEvent?(reason)
+            session.close()
+            self.activeSession = nil
+            self.onClientChange?(nil)
+            self.onSessionStop?()
         }
     }
 
@@ -171,10 +244,12 @@ private class RTSPSession {
     private var videoSetup = false
     private var audioSetup = false
     private var useTcp = false
-    private var videoTcpChannel = 0
-    private var audioTcpChannel = 2
+    private var tcpChannels = InterleavedChannels()
+    private var videoTcpChannel: Int { tcpChannels.video ?? 0 }
+    private var audioTcpChannel: Int { tcpChannels.audio ?? 2 }
     
     private var requestBuffer = Data()
+    private var captureTime = false
     
     init(connection: NWConnection, server: SimpleRTSPServer) {
         self.queue = server.queue
@@ -211,7 +286,7 @@ private class RTSPSession {
     
     private func readNext() {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, isComplete, error in
-            guard let self = self else { return }
+            guard let self, !self.closing else { return }
             
             if let error = error {
                 self.server?.onTransportEvent?("RTSP read error: \(error)")
@@ -242,25 +317,21 @@ private class RTSPSession {
                 guard requestBuffer.count >= 4 + length else { return }
                 lastActivity = ProcessInfo.processInfo.systemUptime
                 // Receiver Report, first report block: fraction lost at offset 12.
-                if Int(requestBuffer[1]) == videoTcpChannel + 1, length >= 32,
+                if isPlaying && useTcp, Int(requestBuffer[1]) == videoTcpChannel + 1, length >= 32,
                    requestBuffer[5] == 201, requestBuffer[4] & 0x1f > 0 {
                     server?.onVideoLoss?(requestBuffer[16])
                 }
                 requestBuffer.removeSubrange(0..<(4 + length))
             } else {
-                let delimiter = Data([0x0D, 0x0A, 0x0D, 0x0A])
-                guard let range = requestBuffer.range(of: delimiter) else {
-                    if requestBuffer.count > 8192 {
-                        print("[RTSPCamera] Warning: request buffer exceeded 8KB without delimiter, clearing.")
-                        requestBuffer.removeAll()
-                    }
+                switch RTSPRequest.parse(requestBuffer) {
+                case .incomplete:
                     return
-                }
-                
-                let requestData = requestBuffer.subdata(in: 0..<range.upperBound)
-                requestBuffer.removeSubrange(0..<range.upperBound)
-                
-                if let requestString = String(data: requestData, encoding: .utf8) {
+                case .invalid:
+                    server?.onTransportEvent?("Invalid RTSP request framing")
+                    handleDisconnect()
+                    return
+                case let .complete(requestString, consumed):
+                    requestBuffer.removeSubrange(0..<consumed)
                     print("[RTSPCamera] Client Request:\n\(requestString.trimmingCharacters(in: .whitespacesAndNewlines))")
                     lastActivity = ProcessInfo.processInfo.systemUptime
                     let (response, isPlayRequest) = processRequest(requestString)
@@ -292,7 +363,7 @@ private class RTSPSession {
             didStart = true
             let clientIp = getClientIp()
             print("[RTSPCamera] Triggering server.onSessionPlay: host=\(clientIp), videoPort=\(clientVideoPort), audioPort=\(clientAudioPort), useTcp=\(useTcp)")
-            server?.onSessionPlay?(clientIp, clientVideoPort, clientAudioPort, useTcp, connection, videoTcpChannel, audioSetup ? audioTcpChannel : -1)
+            server?.onSessionPlay?(clientIp, clientVideoPort, clientAudioPort, useTcp, connection, videoTcpChannel, audioSetup ? audioTcpChannel : -1, captureTime)
         }
     }
     
@@ -334,6 +405,8 @@ private class RTSPSession {
             ), false)
             
         case "SETUP":
+            // Existing RTP senders own the negotiated channels and sockets until teardown.
+            guard !isPlaying else { return (buildResponse("455 Method Not Valid in This State", ""), false) }
             // Only the control suffix names the track: the stream path itself may contain "track1".
             // Anything else (a player using the aggregate URL) is the video track.
             let isAudio = url.hasSuffix("/track1") || url.hasSuffix("/track1/")
@@ -364,24 +437,14 @@ private class RTSPSession {
             }
             
             if isTcpRequest {
-                useTcp = true
-                if let interleavedRangeRange = transportHeader.range(of: "interleaved=") {
-                    let channelsSubstring = transportHeader[interleavedRangeRange.upperBound...]
-                    let channels = channelsSubstring.components(separatedBy: ";").first?.components(separatedBy: "-") ?? []
-                    if let firstChannel = channels.first, let channelVal = Int(firstChannel.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                        guard (0...254).contains(channelVal) else { return (buildResponse("461 Unsupported Transport", ""), false) }
-                        if !isAudio {
-                            videoTcpChannel = channelVal
-                        } else {
-                            audioTcpChannel = channelVal
-                        }
-                    }
+                guard tcpChannels.setup(isAudio: isAudio, transport: transportHeader) else {
+                    return (buildResponse("461 Unsupported Transport", ""), false)
                 }
-            }
-            
-            if !isTcpRequest && (clientPort == 0 || clientPort == UInt16.max) {
+            } else if clientPort == 0 || clientPort == UInt16.max {
                 return (buildResponse("461 Unsupported Transport", ""), false)
             }
+            // A rejected SETUP must leave a later UDP or TCP retry free to choose its transport.
+            useTcp = isTcpRequest
             if isAudio { audioSetup = true } else { videoSetup = true }
             var transportResp = ""
             if useTcp {
@@ -473,8 +536,8 @@ private class RTSPSession {
         }
         
         // Decided once per player, so its stream always matches its SDP.
-        server.captureTime = SyncClock.shared.synced
-        if server.captureTime {
+        captureTime = SyncClock.shared.synced
+        if captureTime {
             videoSection += "a=extmap:1 urn:ietf:params:rtp-hdrext:ntp-64\r\n"
             videoSection += "a=x-camera-id:\(server.cameraID)\r\n"
         }

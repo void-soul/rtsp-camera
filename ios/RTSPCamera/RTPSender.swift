@@ -2,6 +2,165 @@ import Foundation
 import Network
 import CoreMedia
 
+// One clock origin per PLAY, shared by the two serial sender queues.
+final class SharedStreamState {
+    let clock: CMClock
+    let includeCaptureTime: Bool
+    let cname = UUID().uuidString
+    private var startPts: Int64?
+    private let lock = NSLock()
+
+    init(clock: CMClock, includeCaptureTime: Bool) {
+        self.clock = clock
+        self.includeCaptureTime = includeCaptureTime
+    }
+
+    func getOrSetStartPts(_ pts: Int64) -> Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        if let startPts { return startPts }
+        startPts = pts
+        return pts
+    }
+}
+
+/// Write directly into one TCP frame or an owned datagram per UDP packet.
+/// All byte counters exclude the interleaved framing. RTCP also excludes RTP headers.
+struct RTPFrame {
+    var sequence: UInt16
+    let timestamp: UInt32
+    let ssrc: UInt32
+    let tcpChannel: Int?
+    var stamp: UInt64?
+    private(set) var data = Data()
+    private(set) var packets = 0
+    private(set) var bytes = 0
+    private(set) var payloadBytes = 0
+    private static let maxPayload = 1400
+    // Interleaved header, sender report and SDES with a 255-byte CNAME and padding.
+    private static let reportReserve = 300
+
+    init(sequence: UInt16, timestamp: UInt32, ssrc: UInt32, tcpChannel: Int?, stamp: UInt64?) {
+        self.sequence = sequence
+        self.timestamp = timestamp
+        self.ssrc = ssrc
+        self.tcpChannel = tcpChannel
+        self.stamp = stamp
+    }
+
+    private mutating func header(payload: Int, type: UInt8, marker: Bool) {
+        let size = payload + (stamp == nil ? 12 : 28)
+        if let channel = tcpChannel {
+            data.append(0x24)
+            data.append(UInt8(channel))
+            data.append(UInt8(size >> 8))
+            data.append(UInt8(truncatingIfNeeded: size))
+        } else {
+            data = Data(capacity: size)
+        }
+        data.append(stamp == nil ? 0x80 : 0x90)
+        data.append((marker ? 0x80 : 0) | type)
+        withUnsafeBytes(of: sequence.bigEndian) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: timestamp.bigEndian) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: ssrc.bigEndian) { data.append(contentsOf: $0) }
+        if let stamp {
+            data.append(NetworkTime.extensionHeader(stamp))
+            self.stamp = nil
+        }
+        sequence &+= 1
+        packets += 1
+        bytes += size
+        payloadBytes += payload
+    }
+
+    mutating func audio(_ aac: Data, sendUDP: (Data, Int) -> Void) {
+        // RFC 3640, one AU per RTP packet.
+        let size = 4 + aac.count
+        if tcpChannel != nil { data.reserveCapacity(size + 16 + Self.reportReserve) }
+        header(payload: size, type: 97, marker: true)
+        data.append(0)
+        data.append(16)
+        let au = UInt16(truncatingIfNeeded: aac.count << 3)
+        data.append(UInt8(au >> 8))
+        data.append(UInt8(truncatingIfNeeded: au))
+        data.append(aac)
+        if tcpChannel == nil { sendUDP(data, size) }
+    }
+
+    mutating func video(_ video: EncodedVideo, sendUDP: (Data, Int) -> Void) {
+        let hevc = video.hevc
+        let headerBytes = hevc ? 2 : 1
+        let overhead = headerBytes + 1
+        if tcpChannel != nil {
+            let estimatedPackets = video.units.count + video.count / (Self.maxPayload - overhead)
+            data.reserveCapacity(video.count + estimatedPackets * (16 + overhead) + 16 + Self.reportReserve)
+        }
+        for (index, unit) in video.units.enumerated() {
+            let finalUnit = index == video.units.count - 1
+            if unit.count <= Self.maxPayload {
+                header(payload: unit.count, type: 96, marker: finalUnit)
+                data.append(unit)
+                if tcpChannel == nil { sendUDP(data, unit.count) }
+                continue
+            }
+            let firstByte = unit[unit.startIndex]
+            let indicator: UInt8 = hevc ? (firstByte & 0x81) | 0x62 : (firstByte & 0x60) | 28
+            let type = hevc ? (firstByte >> 1) & 0x3f : firstByte & 0x1f
+            let firstPayload = unit.startIndex + headerBytes
+            var offset = firstPayload
+            while offset < unit.endIndex {
+                let next = min(unit.endIndex, offset + Self.maxPayload - overhead)
+                let size = next - offset + overhead
+                header(payload: size, type: 96, marker: finalUnit && next == unit.endIndex)
+                data.append(indicator)
+                if hevc { data.append(unit[unit.startIndex + 1]) }
+                data.append(type | (offset == firstPayload ? 0x80 : 0) | (next == unit.endIndex ? 0x40 : 0))
+                data.append(unit[offset..<next])
+                if tcpChannel == nil { sendUDP(data, size) }
+                offset = next
+            }
+        }
+    }
+
+    /// Append before sharing the wire buffer with the TCP writer. RTCP does
+    /// not contribute to the RTP packet, payload or throughput counters.
+    mutating func appendReport(_ report: Data) {
+        guard let channel = tcpChannel else { return }
+        data.append(0x24)
+        data.append(UInt8(channel + 1))
+        data.append(UInt8(report.count >> 8))
+        data.append(UInt8(truncatingIfNeeded: report.count))
+        data.append(report)
+    }
+}
+
+/// All callbacks for this frame run on its NWConnection's serial sender queue.
+final class UDPFrame {
+    let writes = DispatchGroup()
+    private(set) var sent = 0
+    private(set) var bytes = 0
+    private(set) var payloadBytes = 0
+    private(set) var errors = 0
+
+    func record(success: Bool, size: Int, payload: Int) {
+        guard success else { errors += 1; return }
+        sent += 1
+        bytes += size
+        payloadBytes += payload
+    }
+}
+
+struct UDPFailurePolicy {
+    private var firstFailure: TimeInterval?
+
+    mutating func shouldDisconnect(failed: Bool, now: TimeInterval) -> Bool {
+        guard failed else { firstFailure = nil; return false }
+        guard let firstFailure else { self.firstFailure = now; return false }
+        return now - firstFailure >= 2
+    }
+}
+
+
 // MARK: - RTCPSender (Sends RTCP Sender Reports)
 class RTCPSender {
     private var connection: NWConnection?
@@ -73,6 +232,7 @@ class RTCPSender {
 class RTPSender {
     var onDelivery: (() -> Void)?
     var onPacketLoss: ((UInt8) -> Void)?
+    var onFailure: ((String) -> Void)?
     private let clientHost: String
     private let clientPort: UInt16
     private let localPort: UInt16?
@@ -95,50 +255,33 @@ class RTPSender {
     static let sharedTcpWriteQueue = DispatchQueue(label: "com.gld.rtsp_camera.tcpWriteQueue", qos: .userInteractive)
 
     /// Set true when the sender is stopped or its connection is known to be dead.
-    /// Checked at the entry of sendVideoFrame/sendAudioFrame to drop work early instead
-    /// of repeatedly sending into a cancelled connection.
+    /// Checked before accepting each frame and after waiting for a slot.
     private var isStopped = false
     private let stopLock = NSLock()
 
     private var sequenceNumber: UInt16 = UInt16.random(in: 0...65535)
     private var ssrc: UInt32 = UInt32.random(in: 0...UInt32.max)
-    private var timestamp: UInt32 = 0
     private let sharedState: SharedStreamState
     
     private var rtcpSender: RTCPSender?
     private var reports = SenderReports()
-    private var captureStamp: UInt64?
-    private var extensionBytes = 0
-    private var sentCodecConfig = false
-    private var interleaved = Data()
-    private var frameBytes = 0
-    private var packetCount = 0
-    private var udpWrites = DispatchGroup()
+    private var udpFailures = UDPFailurePolicy()
+    private var waitingSince: TimeInterval?
     private var lastLatencyMs: Double = 0
     private var delivered: Int64 = 0
     private var deliveredBytes: Int64 = 0
-    var deliveryStats: (frames: Int64, bytes: Int64, latencyMs: Double) {
+    private var failedFrames: Int64 = 0
+    var deliveryStats: (frames: Int64, bytes: Int64, latencyMs: Double, failedFrames: Int64) {
         stopLock.lock()
         defer { stopLock.unlock() }
-        return (delivered, deliveredBytes, lastLatencyMs)
+        return (delivered, deliveredBytes, lastLatencyMs, failedFrames)
     }
-    private let maxPacketSize = 1400
-    private var debugFrameCount = 0
-    private var debugByteCount = 0
-
-
 
     // A slot remains occupied until Network.framework consumes the frame.
     private let frameSlot = DispatchSemaphore(value: 4)
 
     // Config params
-    private let isH265: Bool
     private let clockRate: UInt32
-    
-    // Video provider refs
-    private var getSps: (() -> Data?)?
-    private var getPps: (() -> Data?)?
-    private var getVps: (() -> Data?)? // For H.265
     
     init(clientHost: String,
          clientPort: UInt16,
@@ -148,35 +291,23 @@ class RTPSender {
          tcpConnection: NWConnection?,
          tcpChannel: Int,
          clockRate: UInt32 = 90000,
-         sharedState: SharedStreamState,
-         getSps: (() -> Data?)? = nil,
-         getPps: (() -> Data?)? = nil,
-         getVps: (() -> Data?)? = nil) {
+         sharedState: SharedStreamState) {
         
         self.clientHost = clientHost
         self.clientPort = clientPort
         self.localPort = localPort
         self.codec = codec.lowercased()
-        self.isH265 = (self.codec == "h265")
         self.isTcp = isTcp
         self.tcpConnection = tcpConnection
         self.tcpChannel = tcpChannel
         self.clockRate = clockRate
         self.sharedState = sharedState
-        
-        self.getSps = getSps
-        self.getPps = getPps
-        self.getVps = getVps
     }
     
     func start() {
         print("[RTSPCamera] RTPSender \(codec) start() called, isTcp=\(isTcp), tcpConnection=\(tcpConnection != nil ? "valid" : "nil")")
-        // Clear the stopped flag for this (re)start
-        stopLock.lock()
-        isStopped = false
-        stopLock.unlock()
         queue.async { [weak self] in
-            guard let self = self else { return }
+            guard let self, !self.isStoppedFlag() else { return }
             print("[RTSPCamera] RTPSender \(self.codec) starting: host=\(self.clientHost), port=\(self.clientPort), isTcp=\(self.isTcp), localPort=\(self.localPort ?? 0)")
             
             if !self.isTcp {
@@ -203,11 +334,19 @@ class RTPSender {
                     guard let self = self else { return }
                     switch state {
                     case .ready:
+                        self.waitingSince = nil
                         print("[RTSPCamera] RTPSender \(self.codec) UDP connection to \(self.clientHost):\(self.clientPort) ready")
                     case .failed(let error):
-                        print("[RTSPCamera] RTPSender \(self.codec) UDP connection failed: \(error)")
+                        self.stop(reason: "UDP \(self.codec) failed: \(error)")
                     case .waiting(let error):
+                        guard self.waitingSince == nil else { return }
+                        let started = ProcessInfo.processInfo.systemUptime
+                        self.waitingSince = started
                         print("[RTSPCamera] RTPSender \(self.codec) UDP connection waiting: \(error)")
+                        self.queue.asyncAfter(deadline: .now() + 5) { [weak self] in
+                            guard let self, self.waitingSince == started else { return }
+                            self.stop(reason: "UDP \(self.codec) still waiting for a network path")
+                        }
                     default:
                         break
                     }
@@ -227,12 +366,14 @@ class RTPSender {
         }
     }
     
-    func stop() {
-        // Mark stopped immediately so in-flight sendVideoFrame/sendAudioFrame calls
+    func stop(reason: String? = nil) {
+        // Mark stopped immediately so in-flight sendFrame calls
         // short-circuit instead of queueing more work onto a connection we're tearing down.
         stopLock.lock()
+        guard !isStopped else { stopLock.unlock(); return }
         isStopped = true
         stopLock.unlock()
+        if let reason { onFailure?(reason) }
 
         // Unblock any threads waiting on the frame-granular backpressure semaphore
         // (up to the slot depth). Each unblocked thread will see isStopped==true,
@@ -255,389 +396,130 @@ class RTPSender {
         return isStopped
     }
     
-    // MARK: - Sending Frames
+    // MARK: - Sending frames
 
-    func sendVideoFrame(data: Data, timestampUs: Int64, isKeyFrame: Bool) {
-        // Drop work early if this sender has been stopped (client disconnect / teardown).
+    enum Payload {
+        case video(EncodedVideo)
+        case audio(Data)
+    }
+
+    func sendFrame(_ payload: Payload, timestampUs: Int64) {
         if isStoppedFlag() { return }
-
-        // Frame-granular backpressure: wait for a slot before dispatching this frame.
-        // Blocks the FrameReader thread, which cascades to the bounded FrameProvider
-        // when all slots are occupied — the same backpressure chain Android gets from
-        // its blocking OutputStream.write().
+        // Hold the slot until all datagrams or the one TCP write complete.
         frameSlot.wait()
         if isStoppedFlag() { frameSlot.signal(); return }
 
         queue.async { [weak self] in
-            guard let self = self else { return }
+            guard let self else { return }
             if self.isStoppedFlag() { self.frameSlot.signal(); return }
-
-            // Maintain timestamp (relative to the first frame of this session)
-            let startPts = self.sharedState.getOrSetStartPts(timestampUs)
-            let relativePtsUs = timestampUs - startPts
-            self.timestamp = UInt32((relativePtsUs * Int64(self.clockRate) / 1000000) & 0xFFFFFFFF)
-
-            if self.sharedState.includeCaptureTime {
-                self.captureStamp = nil
+            let start = self.sharedState.getOrSetStartPts(timestampUs)
+            let relative = timestampUs - start
+            let audio = self.codec == "aac"
+            let ticks = audio
+                ? Int64((Double(relative) * Double(self.clockRate) / 1_000_000).rounded())
+                : relative * Int64(self.clockRate) / 1_000_000
+            let timestamp = UInt32(truncatingIfNeeded: ticks)
+            var stamp: UInt64?
+            if !audio && self.sharedState.includeCaptureTime {
                 let pts = CMTime(value: timestampUs, timescale: 1_000_000)
                 let host = CMSyncConvertTime(pts, from: self.sharedState.clock, to: CMClockGetHostTimeClock()).seconds
-                if host.isFinite { self.captureStamp = SyncClock.shared.stamp(host) }
-            }
-            self.debugFrameCount += 1
-            self.debugByteCount += data.count
-            if self.debugFrameCount <= 2 || self.debugFrameCount % 150 == 0 {
-                print("[RTSPCamera] RTPSender \(self.codec) frame #\(self.debugFrameCount), size=\(data.count)B, keyframe=\(isKeyFrame), isTcp=\(self.isTcp), channel=\(self.tcpChannel)")
+                if host.isFinite { stamp = SyncClock.shared.stamp(host) }
             }
 
-            if isKeyFrame && !self.sentCodecConfig {
-                let sent = self.isH265 ? self.sendVpsSpsPps() : self.sendStapA()
-                self.sentCodecConfig = sent
-                print("[RTSPCamera] RTPSender \(self.codec) sent codec config (VPS/SPS/PPS): \(sent)")
+            var frame = RTPFrame(sequence: self.sequenceNumber, timestamp: timestamp,
+                                 ssrc: self.ssrc, tcpChannel: self.isTcp ? self.tcpChannel : nil, stamp: stamp)
+            let batch = self.isTcp ? nil : UDPFrame()
+            var submitted = 0
+            let write: (Data, Int) -> Void = { packet, payload in
+                guard let batch else { return }
+                self.sendUDP(packet, payload: payload, batch: batch)
+                submitted += 1
+                if submitted.isMultiple(of: 32) { usleep(150) }
             }
-
-            // Search NALUs inside Annex-B
-            var i = 0
-            let length = data.count
-            while i < length - 3 {
-                var startCodeSize = 0
-                if data[i] == 0 && data[i + 1] == 0 {
-                    if data[i + 2] == 1 {
-                        startCodeSize = 3
-                    } else if i + 3 < length && data[i + 2] == 0 && data[i + 3] == 1 {
-                        startCodeSize = 4
-                    }
-                }
-
-                if startCodeSize > 0 {
-                    let start = i + startCodeSize
-                    let end = self.findNextStartCode(data: data, start: start)
-                    let nalSize = end - start
-
-                    if nalSize > 0 {
-                        let isLastNALU = (end == length)
-                        if nalSize <= self.maxPacketSize {
-                            self.sendSingleNALUPacket(data: data, offset: start, size: nalSize, marker: isLastNALU)
-                        } else {
-                            self.sendFUAPackets(data: data, offset: start, size: nalSize, marker: isLastNALU)
-                        }
-                    }
-                    i = end
-                } else {
-                    i += 1
-                }
+            switch payload {
+            case .audio(let data):
+                frame.audio(data, sendUDP: write)
+            case .video(let video):
+                frame.video(video, sendUDP: write)
             }
-
-            self.finishFrame(timestampUs: timestampUs)
-
-        }
-    }
-    
-    func sendAudioFrame(data: Data, timestampUs: Int64) {
-        // Drop work early if this sender has been stopped (client disconnect / teardown).
-        if isStoppedFlag() { return }
-
-        frameSlot.wait()
-        if isStoppedFlag() { frameSlot.signal(); return }
-
-        queue.async { [weak self] in
-            guard let self = self else { return }
-            if self.isStoppedFlag() { self.frameSlot.signal(); return }
-
-            // Maintain timestamp
-            let startPts = self.sharedState.getOrSetStartPts(timestampUs)
-            let relativePtsUs = timestampUs - startPts
-            self.timestamp = UInt32(truncatingIfNeeded: Int64((Double(relativePtsUs) * Double(self.clockRate) / 1_000_000).rounded()))
-            
-            self.debugFrameCount += 1
-            self.debugByteCount += data.count
-            if self.debugFrameCount % 200 == 0 {
-                print("[RTSPCamera] RTPSender \(self.codec) sent \(self.debugFrameCount) frames (\(self.debugByteCount) bytes)")
-            }
-            
-            // RFC 3640 AAC
-            let rtpHeaderSize = 12
-            let auHeaderSize = 4
-            let totalLen = rtpHeaderSize + auHeaderSize + data.count
-            
-            var rtpBuffer = Data(repeating: 0, count: totalLen)
-            self.writeRTPHeader(packet: &rtpBuffer, marker: true, payloadType: 97)
-            
-            // AU-headers-length (16 bits value = 16)
-            rtpBuffer[rtpHeaderSize] = 0
-            rtpBuffer[rtpHeaderSize + 1] = 16
-            
-            // AU-header: size(13bits) + index(3bits)
-            let auHeader = UInt16((data.count << 3) & 0xFFF8)
-            rtpBuffer[rtpHeaderSize + 2] = UInt8((auHeader >> 8) & 0xFF)
-            rtpBuffer[rtpHeaderSize + 3] = UInt8(auHeader & 0xFF)
-            
-            rtpBuffer.replaceSubrange(rtpHeaderSize + auHeaderSize..<rtpBuffer.count, with: data)
-            
-            self.sendPacket(data: rtpBuffer)
-
-            self.finishFrame(timestampUs: timestampUs)
-        }
-    }
-    
-    // MARK: - Internal Packetization
-    
-    private func findNextStartCode(data: Data, start: Int) -> Int {
-        var i = start
-        let limit = data.count - 3
-        while i < limit {
-            if data[i] == 0 && data[i + 1] == 0 {
-                if data[i + 2] == 1 { return i }
-                if i + 3 < data.count && data[i + 2] == 0 && data[i + 3] == 1 { return i }
-                i += 2
+            self.sequenceNumber = frame.sequence
+            if let batch {
+                self.finishUDP(batch, timestamp: timestamp, timestampUs: timestampUs)
             } else {
-                i += 1
+                self.finishTCP(&frame, timestampUs: timestampUs)
             }
-        }
-        return data.count
-    }
-    
-    private func getNalType(data: Data, offset: Int) -> UInt8 {
-        let b = data[offset]
-        if isH265 {
-            return (b >> 1) & 0x3F
-        } else {
-            return b & 0x1F
-        }
-    }
-    
-    private func sendSingleNALUPacket(data: Data, offset: Int, size: Int, marker: Bool) {
-        var packet = Data(repeating: 0, count: 12 + size)
-        writeRTPHeader(packet: &packet, marker: marker, payloadType: 96)
-        packet[12...] = data[offset..<(offset + size)]
-        sendPacket(data: packet)
-    }
-    
-    private func sendFUAPackets(data: Data, offset: Int, size: Int, marker: Bool) {
-        let nalType = getNalType(data: data, offset: offset)
-        let nalHeaderSize = isH265 ? 2 : 1
-        let fuOverhead = isH265 ? 3 : 2
-        
-        let fuIndicator: UInt8
-        let fuPayloadHdrByte2: UInt8
-        let fuHeaderStart: UInt8
-        let fuHeaderMid: UInt8
-        let fuHeaderEnd: UInt8
-        
-        if isH265 {
-            let origByte1 = data[offset]
-            let origByte2 = data[offset + 1]
-            fuIndicator = (origByte1 & 0x81) | 0x62 // type=49 (FU)
-            fuPayloadHdrByte2 = origByte2
-            fuHeaderStart = 0x80 | nalType
-            fuHeaderMid = nalType
-            fuHeaderEnd = 0x40 | nalType
-        } else {
-            let nalRefIdc = (data[offset] & 0x60) >> 5
-            fuIndicator = (nalRefIdc << 5) | 28 // type=28 (FU-A)
-            fuPayloadHdrByte2 = 0
-            fuHeaderStart = 0x80 | nalType
-            fuHeaderMid = nalType
-            fuHeaderEnd = 0x40 | nalType
-        }
-        
-        var currentOffset = offset + nalHeaderSize
-        let endOffset = offset + size
-        var firstPacket = true
-        
-        while currentOffset < endOffset {
-            let remaining = endOffset - currentOffset
-            let chunkSize = min(maxPacketSize - fuOverhead, remaining)
-            let lastPacket = (currentOffset + chunkSize) >= endOffset
-            
-            var packet = Data(repeating: 0, count: 12 + fuOverhead + chunkSize)
-            writeRTPHeader(packet: &packet, marker: lastPacket && marker, payloadType: 96)
-            
-            if isH265 {
-                packet[12] = fuIndicator
-                packet[13] = fuPayloadHdrByte2
-                packet[14] = firstPacket ? fuHeaderStart : (lastPacket ? fuHeaderEnd : fuHeaderMid)
-                packet[15...] = data[currentOffset..<(currentOffset + chunkSize)]
-            } else {
-                packet[12] = fuIndicator
-                packet[13] = firstPacket ? fuHeaderStart : (lastPacket ? fuHeaderEnd : fuHeaderMid)
-                packet[14...] = data[currentOffset..<(currentOffset + chunkSize)]
-            }
-            
-            sendPacket(data: packet)
-            
-            currentOffset += chunkSize
-            firstPacket = false
-        }
-    }
-    
-    private func sendStapA() -> Bool {
-        guard let sps = getSps?(), let pps = getPps?() else { return false }
-        let spsData = extractNAL(sps)
-        let ppsData = extractNAL(pps)
-        
-        let totalNalSize = 2 + spsData.count + 2 + ppsData.count
-        var packet = Data(repeating: 0, count: 13 + totalNalSize)
-        
-        writeRTPHeader(packet: &packet, marker: false, payloadType: 96)
-        packet[12] = 0x78 // STAP-A
-        var pos = 13
-        
-        packet[pos] = UInt8((spsData.count >> 8) & 0xFF)
-        packet[pos + 1] = UInt8(spsData.count & 0xFF)
-        pos += 2
-        packet[pos..<(pos + spsData.count)] = spsData
-        pos += spsData.count
-        
-        packet[pos] = UInt8((ppsData.count >> 8) & 0xFF)
-        packet[pos + 1] = UInt8(ppsData.count & 0xFF)
-        pos += 2
-        packet[pos..<(pos + ppsData.count)] = ppsData
-        
-        sendPacket(data: packet)
-        return true
-    }
-    
-    private func sendVpsSpsPps() -> Bool {
-        guard let vps = getVps?(), let sps = getSps?(), let pps = getPps?() else { return false }
-        let vpsData = extractNAL(vps)
-        let spsData = extractNAL(sps)
-        let ppsData = extractNAL(pps)
-        
-        let totalSize = 2 + vpsData.count + 2 + spsData.count + 2 + ppsData.count
-        var packet = Data(repeating: 0, count: 14 + totalSize)
-        
-        writeRTPHeader(packet: &packet, marker: false, payloadType: 96)
-        packet[12] = 0x60 // AP payload header byte 1 (type 48)
-        packet[13] = 0x01 // AP payload header byte 2
-        var pos = 14
-        
-        packet[pos] = UInt8((vpsData.count >> 8) & 0xFF)
-        packet[pos + 1] = UInt8(vpsData.count & 0xFF)
-        pos += 2
-        packet[pos..<(pos + vpsData.count)] = vpsData
-        pos += vpsData.count
-        
-        packet[pos] = UInt8((spsData.count >> 8) & 0xFF)
-        packet[pos + 1] = UInt8(spsData.count & 0xFF)
-        pos += 2
-        packet[pos..<(pos + spsData.count)] = spsData
-        pos += spsData.count
-        
-        packet[pos] = UInt8((ppsData.count >> 8) & 0xFF)
-        packet[pos + 1] = UInt8(ppsData.count & 0xFF)
-        pos += 2
-        packet[pos..<(pos + ppsData.count)] = ppsData
-        
-        sendPacket(data: packet)
-        return true
-    }
-    
-    private func extractNAL(_ data: Data) -> Data {
-        if data.count >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1 {
-            return data.subdata(in: 4..<data.count)
-        } else if data.count >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1 {
-            return data.subdata(in: 3..<data.count)
-        }
-        return data
-    }
-    
-    private func writeRTPHeader(packet: inout Data, marker: Bool, payloadType: UInt8) {
-        packet[0] = 0x80
-        packet[1] = (marker ? 0x80 : 0x00) | (payloadType & 0x7F)
-        
-        packet.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
-            bytes.storeBytes(of: sequenceNumber.bigEndian, toByteOffset: 2, as: UInt16.self)
-            bytes.storeBytes(of: timestamp.bigEndian, toByteOffset: 4, as: UInt32.self)
-            bytes.storeBytes(of: ssrc.bigEndian, toByteOffset: 8, as: UInt32.self)
-        }
-        sequenceNumber &+= 1
-    }
-
-    private func sendPacket(data: Data) {
-        if let stamp = captureStamp {
-            captureStamp = nil
-            var extended = data
-            extended[0] |= 0x10
-            extended.insert(contentsOf: NetworkTime.extensionHeader(stamp), at: 12)
-            extensionBytes += 16
-            enqueuePacket(extended)
-        } else {
-            enqueuePacket(data)
         }
     }
 
-    private func enqueuePacket(_ data: Data) {
-        packetCount += 1
-        frameBytes += data.count
-        if isTcp {
-            // Preserve every interleaved packet header but use one write per frame.
-            interleaved.append(0x24)
-            interleaved.append(UInt8(tcpChannel))
-            interleaved.append(UInt8(data.count >> 8))
-            interleaved.append(UInt8(truncatingIfNeeded: data.count))
-            interleaved.append(data)
-        } else {
-            guard let connection = rtpUdpConnection else { return }
-            let group = udpWrites
-            group.enter()
-            connection.send(content: data, completion: .contentProcessed { _ in group.leave() })
-            // Spread large keyframe bursts instead of sleeping after the last packet.
-            if packetCount.isMultiple(of: 32) { usleep(150) }
-        }
-    }
-
-    private func finishFrame(timestampUs: Int64) {
-        let bytes = frameBytes
-        let packets = packetCount
-        frameBytes = 0
-        packetCount = 0
-        let payload = bytes - packets * 12 - extensionBytes
-        extensionBytes = 0
-        if packets > 0, let report = reports.record(count: packets, payload: payload, ssrc: ssrc,
-            timestamp: timestamp, rate: clockRate, pts: Double(timestampUs)/1e6,
-            clock: sharedState.clock, cname: sharedState.cname) {
-            if isTcp {
-                interleaved.append(contentsOf: [0x24, UInt8(tcpChannel + 1)])
-                interleaved.append(NetworkTime.bytes(UInt16(report.count)))
-                interleaved.append(report)
-            } else {
-                rtcpSender?.send(report)
-            }
-        }
-        guard isTcp else {
-            udpWrites.notify(queue: queue) { [weak self] in
-                self?.recordDelivery(bytes, timestampUs: timestampUs)
-                self?.frameSlot.signal()
-            }
-            udpWrites = DispatchGroup()
+    private func sendUDP(_ packet: Data, payload: Int, batch: UDPFrame) {
+        guard let connection = rtpUdpConnection else {
+            batch.record(success: false, size: 0, payload: 0)
             return
         }
-        let data = interleaved
-        interleaved = Data()
-        guard !data.isEmpty, let connection = tcpConnection else {
+        let size = packet.count
+        batch.writes.enter()
+        connection.send(content: packet, completion: .contentProcessed { error in
+            batch.record(success: error == nil, size: size, payload: payload)
+            batch.writes.leave()
+        })
+    }
+
+    private func finishUDP(_ batch: UDPFrame, timestamp: UInt32, timestampUs: Int64) {
+        batch.writes.notify(queue: queue) { [weak self] in
+            guard let self else { return }
+            defer { self.frameSlot.signal() }
+            guard !self.isStoppedFlag() else { return }
+            // Count only locally accepted RTP packets in sender reports.
+            if batch.sent > 0, let report = self.reports.record(
+                count: batch.sent, payload: batch.payloadBytes, ssrc: self.ssrc,
+                timestamp: timestamp, rate: self.clockRate, pts: Double(timestampUs)/1e6,
+                clock: self.sharedState.clock, cname: self.sharedState.cname) {
+                self.rtcpSender?.send(report)
+            }
+            let failed = batch.errors > 0
+            self.recordResult(bytes: batch.bytes, timestampUs: timestampUs, complete: !failed)
+            if self.udpFailures.shouldDisconnect(failed: failed, now: ProcessInfo.processInfo.systemUptime) {
+                self.stop(reason: "Repeated UDP \(self.codec) send errors")
+            }
+        }
+    }
+
+    private func finishTCP(_ frame: inout RTPFrame, timestampUs: Int64) {
+        guard let connection = tcpConnection else {
             frameSlot.signal()
+            stop(reason: "Missing TCP connection")
             return
         }
-        RTPSender.sharedTcpWriteQueue.async { [weak self] in
+        if let report = reports.record(count: frame.packets, payload: frame.payloadBytes, ssrc: ssrc,
+            timestamp: frame.timestamp, rate: clockRate, pts: Double(timestampUs)/1e6,
+            clock: sharedState.clock, cname: sharedState.cname) {
+            frame.appendReport(report)
+        }
+        let bytes = frame.bytes
+        let data = frame.data
+        RTPSender.sharedTcpWriteQueue.async { [weak self, data] in
             guard let self, !self.isStoppedFlag() else { return }
             connection.send(content: data, completion: .contentProcessed { [weak self] error in
                 guard let self else { return }
-                self.frameSlot.signal()
-                if error == nil {
-                    self.recordDelivery(bytes, timestampUs: timestampUs)
-                } else if !self.isStoppedFlag() {
-                    self.stop()
-                }
+                defer { self.frameSlot.signal() }
+                guard !self.isStoppedFlag() else { return }
+                self.recordResult(bytes: error == nil ? bytes : 0, timestampUs: timestampUs, complete: error == nil)
+                if let error { self.stop(reason: "TCP \(self.codec) write failed: \(error)") }
             })
         }
     }
 
-    private func recordDelivery(_ bytes: Int, timestampUs: Int64) {
+    private func recordResult(bytes: Int, timestampUs: Int64, complete: Bool) {
         // AVCapture PTS and the host clock can drift apart during a long PLAY.
         let mediaNow = CMClockGetTime(sharedState.clock).seconds
         stopLock.lock()
-        delivered += 1
         deliveredBytes += Int64(bytes)
+        guard complete else {
+            failedFrames += 1
+            stopLock.unlock()
+            return
+        }
+        delivered += 1
         if mediaNow.isFinite {
             lastLatencyMs = max(0, (mediaNow - Double(timestampUs) / 1_000_000) * 1000)
         }

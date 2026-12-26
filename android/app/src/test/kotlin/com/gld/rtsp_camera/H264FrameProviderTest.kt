@@ -52,11 +52,48 @@ class H264FrameProviderTest {
     @Test
     fun `obtainEmptyFrame returns frame with correct buffer size`() {
         val frame = provider.obtainEmptyFrame()!!
-        assertEquals(2 * 1024 * 1024, frame.buffer.size)
+        assertTrue(frame.buffer.size in 1..(128 * 1024))
+        assertTrue(frame.ensureCapacity(2 * 1024 * 1024))
+        assertTrue(frame.buffer.size >= 2 * 1024 * 1024)
         assertEquals(0, frame.length)
     }
 
     // ---- addFrame / getFrameBlocking ----
+
+    @Test
+    fun `an IDR and delayed delta reuse two arrays across twenty GOPs`() {
+        val arrays = HashSet<ByteArray>() // arrays compare by identity
+        repeat(20) {
+            repeat(30) { index ->
+                val size = if (index == 0) 1_800_000 else 100_000
+                val frame = provider.obtainEmptyFrame(size)!!
+                assertTrue(frame.buffer.size >= size)
+                arrays.add(frame.buffer)
+                frame.isKeyFrame = index == 0
+                frame.length = size
+                provider.addFrame(frame)
+                // The first P-frame arrives while the sender still owns the IDR.
+                if (index > 0) {
+                    while (true) provider.recycleFrame(provider.getFrameBlocking(0) ?: break)
+                }
+            }
+        }
+        assertEquals(2, arrays.size)
+        assertEquals(0L, provider.totalDroppedFrames)
+    }
+
+    @Test
+    fun `IDR headroom leaves space for small frames inside the idle budget`() {
+        val key = provider.obtainEmptyFrame(3_500_000)!!
+        val delta = provider.obtainEmptyFrame(100_000)!!
+        val big = key.buffer
+        val small = delta.buffer
+        assertTrue(big.size + small.size <= 4 * 1024 * 1024)
+        provider.recycleFrame(delta)
+        provider.recycleFrame(key)
+        assertSame(small, provider.obtainEmptyFrame(100_000)!!.buffer)
+        assertSame(big, provider.obtainEmptyFrame(3_500_000)!!.buffer)
+    }
 
     @Test
     fun `addFrame and getFrameBlocking round-trip`() {
@@ -183,6 +220,46 @@ class H264FrameProviderTest {
         assertEquals(1, requests)
         assertEquals(0L, provider.totalDroppedFrames)
         assertEquals(4L, provider.totalEncodedFrames)
+    }
+
+    @Test
+    fun `memory pressure and in-flight frames trigger a single recovery request`() {
+        var requests = 0
+        provider.keyframeRequester = { requests++ }
+        provider.setRecoveryWindow(60)
+        provider.setConsumerActive(true)
+        add(1, key = true)
+        for (i in 2..6) add(i)
+        provider.updateRecoveryWindow(enabled = false, fps = 30)
+        provider.discardPending()
+        provider.trimPool()
+        add(7)
+        provider.onFrameLost()
+        assertEquals(1, requests)
+        assertEquals(8L, provider.totalDroppedFrames)
+        add(9, key = true)
+        assertEquals(listOf(9), drain())
+    }
+
+    @Test
+    fun `new PLAY and encoder replacement each get their own keyframe request`() {
+        var requests = 0
+        provider.keyframeRequester = { requests++ }
+        provider.setConsumerActive(true)
+        provider.requestKeyframe()
+        add(1)
+        assertEquals(1, requests)
+        provider.setConsumerActive(false)
+        provider.discardPending()
+        assertEquals(1, requests)
+        provider.setConsumerActive(true)
+        add(2)
+        provider.requestKeyframe()
+        assertEquals(2, requests)
+        provider.resetEncoder()
+        provider.discardPending()
+        provider.requestKeyframe()
+        assertEquals(3, requests)
     }
 
     @Test

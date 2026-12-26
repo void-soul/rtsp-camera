@@ -23,8 +23,13 @@ class StreamManager(
 ) {
     private val tag = "StreamManager"
 
-    @Volatile private var videoEncoder: H264Encoder? = null
-    @Volatile private var h265Encoder: H265Encoder? = null
+    @Volatile private var videoEncoder: SurfaceVideoEncoder? = null
+    private var configuredGop = 0
+    private var encoderWidth = 0
+    private var encoderHeight = 0
+    private var primed = false
+    private var startingAddress: String? = null
+    // Microphone startup and teardown run on the serial camera executor.
     private var audioEncoder: AudioEncoder? = null
     private var audioActive = false
 
@@ -45,14 +50,17 @@ class StreamManager(
     private var lastTick = 0.0
     private var lastEncoded = 0L
     private var slowSince: Double? = null
-    private var silentTicks = 0
-    private var attemptedRecovery = false
+    private var watchdog = VideoWatchdog()
 
     // The current session may buffer through network stalls (synchronized TCP recording)
     @Volatile private var wantsRecoveryWindow = false
     @Volatile private var memoryPressureUntil = 0.0
 
     @Volatile private var rtspserver: SimpleRTSPServer? = null
+    private var listening = false
+    private val startTimeout = Runnable {
+        if (isStarting()) onCameraFailure(activity.getString(R.string.stream_start_timeout))
+    }
 
     // Senders are replaced from the RTSP session thread and stopped from the UI thread
     private val senderLock = Any()
@@ -66,12 +74,12 @@ class StreamManager(
     @Volatile
     private var lastLossPercent = -1.0
 
-    val streamStartPtsUs = java.util.concurrent.atomic.AtomicLong(-1L)
 
     var callback: Callback? = null
 
     interface Callback {
         fun onClientIpChanged(ip: String?)
+        fun onStarting()
         fun onStreamingChanged(streaming: Boolean)
         fun onTransportNegotiated(transport: String)
         /** A user-visible failure (encoder could not start, port in use, ...). Called on the UI thread. */
@@ -80,12 +88,14 @@ class StreamManager(
         fun onWarning(message: String?)
     }
 
+    /** The pipeline owns the camera from Start through Stop, including warmup. */
     fun isStreaming(): Boolean = cameraManager.isStreaming
+    fun isStarting(): Boolean = isStreaming() && !listening
 
     fun getSentFrames(): Long = videoSender?.totalSentFrames ?: 0L
-    fun getDroppedFrames(): Long = videoProvider.totalDroppedFrames
+    fun getDroppedFrames(): Long = videoProvider.totalDroppedFrames + (videoSender?.failedFrames ?: 0L)
     fun getQueueSize(): Int = videoProvider.getFilledQueueSize()
-    fun getQueueCapacity(): Int = videoProvider.getQueueCapacity()
+    fun getQueueCapacity(): Int = videoProvider.effectiveCapacity()
     fun getPushFps(): Double = videoSender?.currentFps ?: 0.0
     fun getLossPercent(): Double = lastLossPercent
     /** Encoder target and user bitrate in Mbps. */
@@ -103,12 +113,8 @@ class StreamManager(
         }
     }
 
-    fun getEncoderSurface(): android.view.Surface? {
-        return videoEncoder?.getInputSurface() ?: h265Encoder?.getInputSurface()
-    }
-
     private fun requestEncoderSyncFrame() {
-        videoEncoder?.requestSyncFrame() ?: h265Encoder?.requestSyncFrame()
+        videoEncoder?.requestSyncFrame()
     }
 
     @Synchronized
@@ -117,7 +123,7 @@ class StreamManager(
         if (target <= 0 || target == appliedBitrate) return
         appliedBitrate = target
         Log.d(tag, "Encoder target: ${target / 1000} kbps")
-        videoEncoder?.updateBitrate(target) ?: h265Encoder?.updateBitrate(target)
+        videoEncoder?.updateBitrate(target)
     }
 
     /** User bitrate or a fresh encoder: start again from the full rate. */
@@ -147,41 +153,30 @@ class StreamManager(
         videoProvider.setConsumerActive(false) // nothing to queue until a client plays
         lastLossPercent = -1.0
         cameraManager.isStreaming = true
-        acquireLocks()
 
-        val (w, h) = cameraManager.getActualVideoDimensions()
-        val width = if (w >= 100) w else settingsManager.getWidth()
-        val height = if (h >= 100) h else settingsManager.getHeight()
-        Log.d(tag, "Starting encoder: ${width}x${height} (actual=${w}x${h}, target=${settingsManager.getWidth()}x${settingsManager.getHeight()})")
-
+        startingAddress = bindAddress
+        activeCodec = settingsManager.videoCodec
         videoProvider.prepare()
         videoProvider.keyframeRequester = { requestEncoderSyncFrame() }
-        // Try H.265 first if configured, fall back to H.264
-        var encoderStarted = false
-        if (settingsManager.videoCodec == "h265") {
-            encoderStarted = startEncoder("h265", width, height)
-            if (!encoderStarted) Log.w(tag, "H.265 unavailable, falling back to H.264")
-        }
-        if (!encoderStarted) encoderStarted = startEncoder("h264", width, height)
-        appliedBitrate = settingsManager.bitrate * 1_000_000
-        cameraManager.encoderWidth = width
-        cameraManager.encoderHeight = height
-        if (!encoderStarted) {
-            stopAll()
-            reportError(activity.getString(R.string.encoder_failed))
-            return
-        }
-
         val audioPermission = androidx.core.content.ContextCompat.checkSelfPermission(
             activity,
             android.Manifest.permission.RECORD_AUDIO
         ) == android.content.pm.PackageManager.PERMISSION_GRANTED
         audioActive = settingsManager.audioEnabled && audioPermission
 
-        if (audioActive) { audioEncoder = AudioEncoder(audioProvider); audioEncoder?.start() }
+        cameraManager.encoderInputEnabled = true
+        callback?.onStarting()
+        // Bound startup even if a driver never requests a surface or binding never completes.
+        // Allow the watchdog's two ten-second attempts plus a margin for the socket bind.
+        handler.postDelayed(startTimeout, 25_000L)
+        startTicker()
+        cameraManager.bindCameraUseCases()
+    }
 
+    private fun startListener() {
+        if (rtspserver != null || !isStreaming()) return
         val server = SimpleRTSPServer(settingsManager.rtspPort, settingsManager.rtspPath, videoProvider, audioProvider, audioActive, activeCodec,
-            bindAddress, SyncService.cameraID)
+            startingAddress, SyncService.cameraID)
         server.onPacketLoss = { onReceiverReport(it) }
         server.setStreamingCallbacks(
             start = {},
@@ -191,12 +186,13 @@ class StreamManager(
             },
             clientChange = { ip ->
                 activity.runOnUiThread {
+                    if (rtspserver !== server) return@runOnUiThread
                     callback?.onClientIpChanged(ip)
                     updateServiceNotification(ip)
                 }
             }
         )
-        server.setTransportCallback { transport -> activity.runOnUiThread { callback?.onTransportNegotiated(transport) } }
+        server.setTransportCallback { transport -> activity.runOnUiThread { if (rtspserver === server) callback?.onTransportNegotiated(transport) } }
         server.setErrorCallback { msg ->
             activity.runOnUiThread {
                 if (rtspserver === server) {
@@ -209,27 +205,92 @@ class StreamManager(
             startSenders(server, addr, vPort, aPort, vSocket, aSocket, vRtcpSocket, aRtcpSocket, tcpOutput, videoTcpCh, audioTcpCh)
         }
         rtspserver = server
-        server.start()
-        cameraManager.bindCameraUseCases()
-        startForegroundService()
-        startTicker()
-        callback?.onStreamingChanged(true)
+        server.start {
+            handler.post {
+                if (rtspserver !== server || !isStarting()) return@post
+                handler.removeCallbacks(startTimeout)
+                listening = true
+                acquireLocks()
+                startForegroundService()
+                callback?.onStreamingChanged(true)
+            }
+        }
     }
 
-    /** Starts an encoder for [codec] at the user's bitrate; false if the phone cannot. */
+    fun onCameraFailure(message: String) {
+        if (isStreaming()) stopAll()
+        reportError(message)
+    }
+
+    /** Only pause once CameraX has finished with the last producer for this surface. */
+    fun onInputDetached(surface: android.view.Surface) {
+        val encoder = videoEncoder ?: return
+        if (!cameraManager.encoderInputEnabled && encoder.getInputSurface() === surface) {
+            encoder.setInputPaused(true)
+        }
+    }
+
+    /** CameraX can select a different size from the preference. Create the codec only
+     * once we have its actual SurfaceRequest, before publishing anything to RTSP. */
+    fun surfaceFor(width: Int, height: Int): android.view.Surface? {
+        if (!isStreaming() || !cameraManager.encoderInputEnabled) return null
+        val current = videoEncoder
+        if (current != null && width == encoderWidth && height == encoderHeight) {
+            current.setInputPaused(false)
+            return current.getInputSurface()
+        }
+        if (current != null) {
+            releaseVideo()
+            videoProvider.discardPending()
+        }
+        val started = startEncoder(activeCodec, width, height) ||
+            (rtspserver == null && activeCodec == "h265" && startEncoder("h264", width, height))
+        if (!started) return null
+        encoderWidth = width
+        encoderHeight = height
+        videoSender?.resetSPSPPS()
+        synchronized(this) { appliedBitrate = settingsManager.bitrate * 1_000_000 }
+        applyBitrate()
+        return videoEncoder?.getInputSurface()
+    }
+
     private fun startEncoder(codec: String, width: Int, height: Int): Boolean {
         val sm = settingsManager
-        if (codec == "h265") {
-            val enc = H265Encoder(width, height, sm.bitrate, sm.fps, sm.gop, videoProvider)
-            if (!enc.start()) { enc.release(); return false }
-            h265Encoder = enc
+        configuredGop = sm.gop
+        val enc = if (codec == "h265") {
+            H265Encoder(width, height, sm.bitrate, sm.fps, configuredGop, videoProvider)
         } else {
-            val enc = H264Encoder(width, height, sm.bitrate, sm.fps, sm.gop, videoProvider)
-            if (!enc.start()) { enc.release(); return false }
-            videoEncoder = enc
+            H264Encoder(width, height, sm.bitrate, sm.fps, configuredGop, videoProvider)
         }
+        videoProvider.resetEncoder()
+        enc.onFatalError = {
+            handler.post {
+                if (isStreaming() && videoEncoder === enc) handleVideoAction(watchdog.failure())
+            }
+        }
+        enc.onConfigured = {
+            handler.post {
+                if (isStreaming() && videoEncoder === enc) {
+                    primed = true
+                    startListener()
+                }
+            }
+        }
+        if (!enc.start()) return false
+        configuredGop = enc.hardwareGop
         activeCodec = codec
+        videoEncoder = enc
         return true
+    }
+
+    private fun releaseVideo() {
+        val old = videoEncoder ?: return
+        videoEncoder = null
+        val surface = old.getInputSurface()
+        old.release()
+        if (surface != null) cameraManager.retire(surface)
+        primed = false
+        videoProvider.resetEncoder()
     }
 
     private fun startSenders(
@@ -246,14 +307,14 @@ class StreamManager(
                 return
             }
             videoSender?.stop()
-            audioSender?.stop()
+            stopAudio()
             // Start with a keyframe and no older audio: seconds of old audio would set the shared
             // start PTS and break A/V sync.
             wantsRecoveryWindow = tcpOutput != null && server.captureTime
             updateRecoveryWindow()
             videoProvider.setConsumerActive(true)
-            audioProvider.clear()
-            streamStartPtsUs.set(-1L)
+            val streamStartPtsUs = java.util.concurrent.atomic.AtomicLong(-1L)
+            val disconnect = server.currentSessionDisconnect()
             lastLossPercent = -1.0
             SyncClock.setLive(true)
             val captureTime = server.captureTime
@@ -265,15 +326,24 @@ class StreamManager(
                 RTPSender(addr, vPort, videoProvider, vSocket, rtcpSocket = vRtcpSocket, videoCodec = activeCodec, streamStartPtsUs = streamStartPtsUs, cname = cname, captureTime = captureTime)
             }
             vs.setFramerate(settingsManager.fps)
-            vs.onClientActivity = { server.markClientAlive() }
-            vs.setPacketLossCallback { onReceiverReport(it) }
+            vs.onClientActivity = server.currentSessionActivity()
+            vs.onTransportError = disconnect
+            vs.setPacketLossCallback { if (videoSender === vs) onReceiverReport(it) }
             resetBitrate()
             videoSender = vs
-            Thread {
-                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
-                try { vs.start() } catch (e: Exception) { Log.e(tag, "Video sender error", e) }
-            }.apply { name = "VideoRTPSender" }.start()
-            requestEncoderSyncFrame()
+            Thread({ vs.start() }, "VideoRTPSender").start()
+            handler.post {
+                if (videoSender === vs && isStreaming()) {
+                    val resuming = !cameraManager.encoderInputEnabled
+                    watchdog.onPlay(resuming)
+                    if (resuming) {
+                        cameraManager.encoderInputEnabled = true
+                        slowSince = null
+                        cameraManager.bindCameraUseCases()
+                    }
+                    if (videoSender === vs && isStreaming()) videoProvider.requestKeyframe()
+                }
+            }
 
             val asender = if (!audioActive) {
                 null
@@ -291,22 +361,53 @@ class StreamManager(
                 try { aRtcpSocket?.close() } catch (_: Exception) {}
             }
             audioSender = asender
-            asender?.let {
-                Thread {
-                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
-                    try { it.start() } catch (e: Exception) { Log.e(tag, "Audio sender error", e) }
-                }.apply { name = "AudioRTPSender" }.start()
+            if (asender != null) {
+                asender.onTransportError = disconnect
+                cameraManager.getCameraExecutor().execute { startAudio(asender) }
             }
+        }
+    }
+
+    /** Serialize microphone ownership. A new sender must not poll the previous encoder's queue. */
+    private fun startAudio(sender: AudioRTPSender) {
+        if (audioSender !== sender) return
+        audioEncoder?.stop()
+        audioProvider.clear()
+        val encoder = AudioEncoder(audioProvider)
+        audioEncoder = encoder
+        encoder.onError = {
+            handler.post {
+                synchronized(senderLock) {
+                    if (audioSender !== sender) return@post
+                    stopAudio()
+                }
+                reportError(activity.getString(R.string.audio_failed))
+            }
+        }
+        if (encoder.start(activity.applicationContext) && audioSender === sender) {
+            Thread({ sender.start() }, "AudioRTPSender").start()
+        }
+    }
+
+    // Caller owns senderLock. The executor drains pending stops even on activity destruction.
+    private fun stopAudio() {
+        val sender = audioSender ?: return
+        audioSender = null
+        sender.stop()
+        cameraManager.getCameraExecutor().execute {
+            audioEncoder?.stop()
+            audioEncoder = null
+            audioProvider.clear()
         }
     }
 
     private fun stopSenders() {
         synchronized(senderLock) {
             videoSender?.stop(); videoSender = null
-            audioSender?.stop(); audioSender = null
+            stopAudio()
             wantsRecoveryWindow = false
-            updateRecoveryWindow()
             videoProvider.setConsumerActive(false)
+            updateRecoveryWindow()
             SyncClock.setLive(false)
         }
     }
@@ -314,19 +415,20 @@ class StreamManager(
     fun stopAll() {
         val wasStreaming = cameraManager.isStreaming
         cameraManager.isStreaming = false
+        cameraManager.encoderInputEnabled = false
+        handler.removeCallbacks(startTimeout)
         handler.removeCallbacks(ticker)
         lastLossPercent = -1.0
         cameraManager.bindCameraUseCases()
         releaseLocks()
-        stopForegroundService()
+        if (listening) stopForegroundService()
+        listening = false
         val server = rtspserver
         rtspserver = null
         server?.stop()
         stopSenders()
-        videoEncoder?.release(); videoEncoder = null
-        h265Encoder?.release(); h265Encoder = null
-        audioEncoder?.stop(); audioEncoder = null
-        audioProvider.clear()
+        releaseVideo()
+        videoProvider.trimPool()
         callback?.onWarning(null)
         if (wasStreaming) callback?.onStreamingChanged(false)
     }
@@ -340,7 +442,7 @@ class StreamManager(
 
     private fun updateRecoveryWindow() {
         val recover = wantsRecoveryWindow && now() >= memoryPressureUntil
-        videoProvider.setRecoveryWindow(if (recover) settingsManager.fps * 2 else 0)
+        videoProvider.updateRecoveryWindow(recover, settingsManager.fps)
         audioProvider.limit = if (recover) 87 else 12
     }
 
@@ -351,11 +453,12 @@ class StreamManager(
         memoryPressureUntil = now() + 15
         updateRecoveryWindow()
         videoProvider.discardPending()
+        videoProvider.trimPool()
         audioProvider.clear()
     }
 
     private fun updateServiceNotification(clientIp: String?) {
-        if (!cameraManager.isStreaming) return
+        if (!listening || !cameraManager.isStreaming) return
         val url = "rtsp://${Utils.getIPAddress(activity)}:${settingsManager.rtspPort}${settingsManager.rtspPath}"
         try {
             activity.startService(Intent(activity, StreamService::class.java).apply {
@@ -392,8 +495,16 @@ class StreamManager(
         activity.stopService(Intent(activity, StreamService::class.java))
     }
 
-    fun requestSyncFrame() {
-        requestEncoderSyncFrame()
+    fun updateGop() {
+        if (!isStreaming() || videoEncoder == null) return
+        val frames = settingsManager.gop
+        if (frames > configuredGop) {
+            // MediaCodec cannot lengthen the configured interval via a sync request.
+            restartEncoder()
+        } else {
+            videoEncoder?.updateGop(frames)
+            requestEncoderSyncFrame()
+        }
     }
 
     /** User changed the bitrate or switched ABR on or off. */
@@ -419,8 +530,7 @@ class StreamManager(
         lastTick = now()
         lastEncoded = 0L
         slowSince = null
-        silentTicks = 0
-        attemptedRecovery = false
+        watchdog = VideoWatchdog()
         memoryPressureUntil = 0.0
         handler.removeCallbacks(ticker)
         handler.postDelayed(ticker, 1000)
@@ -437,7 +547,8 @@ class StreamManager(
 
         // CameraX stops the camera while the app is in the background; that is not a fault
         val foreground = (activity as? LifecycleOwner)?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) != false
-        slowSince = if (foreground && fps < settingsManager.fps * 0.9) slowSince ?: now else null
+        val expectingVideo = foreground && cameraManager.encoderInputEnabled
+        slowSince = if (expectingVideo && videoSender != null && fps < settingsManager.fps * 0.9) slowSince ?: now else null
         val slow = slowSince?.let { now - it >= 4 } ?: false
 
         val heat = currentHeat()
@@ -454,35 +565,35 @@ class StreamManager(
             updateRecoveryWindow()
         }
 
-        // Some encoders go silent without an error. Restart once per outage; the first frame
-        // may take longer because the camera is still opening.
-        if (delivered) attemptedRecovery = false
-        silentTicks = if (delivered || !foreground) 0 else silentTicks + 1
-        if (silentTicks >= (if (encoded == 0L) 10 else 4) && !attemptedRecovery) {
-            attemptedRecovery = true
-            restartEncoder()
-            if (!cameraManager.isStreaming) return
-        }
-
-        callback?.onWarning(warnings(heat, slow))
+        // Some encoders only emit parameter sets in-band.
+        if (delivered && videoEncoder != null) startListener()
+        handleVideoAction(watchdog.tick(expectingVideo, delivered, starting = encoded == 0L,
+            canDetach = primed && videoSender == null))
+        if (isStreaming()) callback?.onWarning(warnings(heat, slow))
     }
 
-    /** Replace a stuck encoder. The client stays connected and continues at the new keyframe. */
-    private fun restartEncoder() {
-        Log.w(tag, "No encoded video, restarting the encoder")
-        cameraManager.unbind()
-        videoEncoder?.release(); videoEncoder = null
-        h265Encoder?.release(); h265Encoder = null
-        videoProvider.discardPending()
-        // The client was told the codec, so it has to stay the same
-        if (!startEncoder(activeCodec, cameraManager.encoderWidth, cameraManager.encoderHeight)) {
-            stopAll()
-            reportError(activity.getString(R.string.encoder_failed))
-            return
+    private fun handleVideoAction(action: VideoWatchdog.Action) {
+        when (action) {
+            VideoWatchdog.Action.WAIT -> Unit
+            VideoWatchdog.Action.RESTART -> restartEncoder()
+            VideoWatchdog.Action.STOP -> onCameraFailure(activity.getString(R.string.video_stalled))
+            VideoWatchdog.Action.DETACH_INPUT -> {
+                if (videoSender != null) return
+                cameraManager.encoderInputEnabled = false
+                cameraManager.bindCameraUseCases()
+                videoProvider.trimPool()
+            }
         }
-        videoSender?.resetSPSPPS()
-        synchronized(this) { appliedBitrate = settingsManager.bitrate * 1_000_000 }
-        applyBitrate()
+    }
+
+    /** Keep the negotiated codec and RTSP connection, resume at a new keyframe. */
+    private fun restartEncoder() {
+        cameraManager.unbind()
+        releaseVideo()
+        videoProvider.discardPending()
+        watchdog.resetTimers()
+        lastEncoded = videoProvider.totalEncodedFrames
+        cameraManager.encoderInputEnabled = true
         cameraManager.bindCameraUseCases()
     }
 
@@ -507,6 +618,8 @@ class StreamManager(
 
     fun setFramerate(fps: Int) {
         videoSender?.setFramerate(fps)
+        updateRecoveryWindow()
+        if (settingsManager.autoProfile) updateGop()
     }
 
     @Suppress("DEPRECATION", "WakelockTimeout")

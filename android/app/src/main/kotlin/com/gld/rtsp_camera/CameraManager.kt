@@ -4,7 +4,9 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CameraCharacteristics
 import android.os.Build
 import android.util.Log
+import android.view.Surface
 import android.view.SurfaceView
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import android.util.Range
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
@@ -15,7 +17,29 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import com.google.common.util.concurrent.ListenableFuture
 import java.util.concurrent.ExecutorService
+
+/** A superseded CameraX request can fail after a newer request or even after a rebind. */
+internal class LensRequest<T>(initial: T) {
+    var value = initial
+        private set
+    private var revision = 0L
+
+    fun replace(requested: T): Long {
+        value = requested
+        return ++revision
+    }
+
+    fun isCurrent(id: Long): Boolean = revision == id
+}
+
+internal class LensControls {
+    val zoom = LensRequest(1f)
+    val exposure = LensRequest(0)
+    val torch = LensRequest(false)
+}
 
 class CameraManager(
     private val activity: MainActivity,
@@ -34,27 +58,77 @@ class CameraManager(
         private set
 
     var cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
+    private val lenses = mutableMapOf<CameraSelector, LensControls>()
+    private val controls get() = lenses.getOrPut(cameraSelector) { LensControls() }
+    val zoomRatio get() = controls.zoom.value
+    val exposureIndex get() = controls.exposure.value
+    val isTorchOn get() = camera != null && controls.torch.value
     var isManualFocus = false
     var currentFocusDistance = 0.0f
     var currentWbMode = CaptureRequest.CONTROL_AWB_MODE_AUTO
     var currentEffectMode = CaptureRequest.CONTROL_EFFECT_MODE_OFF
 
     @Volatile var isStreaming = false
-    var encoderWidth = 0
-    var encoderHeight = 0
+    var encoderInputEnabled = false
+    private var binding = 0L
+    // A surface can span several preview/encoder rebinds. Release only after the last use.
+    private val users = mutableMapOf<Surface, Int>()
+    private val retired = mutableSetOf<Surface>()
+
+    fun retire(surface: Surface) {
+        if (surface in users) retired.add(surface) else surface.release()
+    }
+
+    private fun attachEncoder(request: SurfaceRequest, generation: Long) {
+        if (generation != binding || !isStreaming || !encoderInputEnabled) {
+            request.willNotProvideSurface()
+            return
+        }
+        val size = request.resolution
+        val surface = streamManager?.surfaceFor(size.width, size.height)
+        if (surface == null) {
+            request.willNotProvideSurface()
+            if (generation == binding) callback?.onCameraError(activity.getString(R.string.encoder_failed))
+            return
+        }
+        actualVideoWidth = size.width
+        actualVideoHeight = size.height
+        users[surface] = (users[surface] ?: 0) + 1
+        request.provideSurface(surface, ContextCompat.getMainExecutor(activity)) { result ->
+            val remaining = users.getValue(surface) - 1
+            if (remaining > 0) users[surface] = remaining
+            else {
+                users.remove(surface)
+                if (retired.remove(surface)) surface.release()
+                else streamManager?.onInputDetached(surface)
+            }
+            if (generation == binding && isStreaming && encoderInputEnabled &&
+                result.resultCode == SurfaceRequest.Result.RESULT_INVALID_SURFACE) {
+                callback?.onCameraError(activity.getString(R.string.encoder_failed))
+            }
+        }
+    }
 
     var callback: Callback? = null
 
     interface Callback {
-        fun onCameraCapabilitiesUpdated(caps: CameraCapabilities)
+        fun onCameraBindingChanged()
+        fun onCameraControlFailed()
         /** Camera could not be opened/bound; shown to the user. Called on the main thread. */
         fun onCameraError(message: String)
     }
 
     fun startCameraX() {
-        ProcessCameraProvider.getInstance(activity).addListener({
-            cameraProvider = ProcessCameraProvider.getInstance(activity).get()
-            bindCameraUseCases()
+        val future = ProcessCameraProvider.getInstance(activity)
+        future.addListener({
+            if (activity.isFinishing || activity.isDestroyed) return@addListener
+            try {
+                cameraProvider = future.get()
+                bindCameraUseCases()
+            } catch (e: Exception) {
+                Log.e("CameraManager", "Cannot open camera", e)
+                callback?.onCameraError(activity.getString(R.string.camera_unavailable))
+            }
         }, ContextCompat.getMainExecutor(activity))
     }
 
@@ -64,7 +138,13 @@ class CameraManager(
             activity.runOnUiThread { bindCameraUseCases() }
             return
         }
-        val provider = cameraProvider ?: return
+        val generation = ++binding
+        camera = null
+        val provider = cameraProvider
+        if (provider == null) {
+            if (isStreaming) callback?.onCameraError(activity.getString(R.string.camera_unavailable))
+            return
+        }
         // A destroyed activity can no longer own the camera
         if (activity.isDestroyed || activity.isFinishing) {
             try { provider.unbindAll() } catch (_: Exception) {}
@@ -73,10 +153,11 @@ class CameraManager(
         val rotation = surfaceView.display?.rotation ?: android.view.Surface.ROTATION_0
         val targetSize = android.util.Size(settingsManager.getWidth(), settingsManager.getHeight())
 
-        actualVideoWidth = targetSize.width
-        actualVideoHeight = targetSize.height
-
-        val resSel = ResolutionSelector.Builder().setResolutionStrategy(
+        if (!isStreaming) resetActualVideoDimensions()
+        val aspect = if (targetSize.width * 3 == targetSize.height * 4)
+            AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+        else AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
+        val resSel = ResolutionSelector.Builder().setAspectRatioStrategy(aspect).setResolutionStrategy(
             ResolutionStrategy(targetSize, ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
         ).build()
 
@@ -94,7 +175,7 @@ class CameraManager(
             }
             Log.d("CameraManager", "Screen preview target size: $previewTargetSize (aspectRatio: $aspectRatio)")
 
-            val previewResSel = ResolutionSelector.Builder().setResolutionStrategy(
+            val previewResSel = ResolutionSelector.Builder().setAspectRatioStrategy(aspect).setResolutionStrategy(
                 ResolutionStrategy(previewTargetSize, ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
             ).build()
 
@@ -107,35 +188,25 @@ class CameraManager(
         }
 
         var encoderPreview: Preview? = null
-        if (isStreaming) {
-            val encoderSurface = streamManager?.getEncoderSurface()
-            if (encoderSurface != null) {
-                Log.d("CameraManager", "Binding encoder surface directly for zero-copy: $encoderSurface")
-                val encPreview = Preview.Builder().setResolutionSelector(resSel).setTargetRotation(rotation).build()
-                encPreview.setSurfaceProvider(cameraExecutor) { request ->
-                    request.provideSurface(encoderSurface, cameraExecutor) {}
-                }
-                encoderPreview = encPreview
-                useCases.add(encPreview)
-            } else {
-                Log.w("CameraManager", "Streaming is active but encoder surface is NULL")
+        if (isStreaming && encoderInputEnabled) {
+            val encPreview = Preview.Builder().setResolutionSelector(resSel).setTargetRotation(rotation).build()
+            encPreview.setSurfaceProvider(ContextCompat.getMainExecutor(activity)) { request ->
+                attachEncoder(request, generation)
             }
+            encoderPreview = encPreview
+            useCases.add(encPreview)
         }
 
         try {
             provider.unbindAll()
             if (useCases.isNotEmpty()) {
                 val boundCases = useCases.toTypedArray()
-                camera = provider.bindToLifecycle(activity, cameraSelector, *boundCases)
-                camera?.cameraInfo?.let { info ->
-                    camCaps = CameraCapabilities.fromCameraInfo(info)
-                    callback?.onCameraCapabilitiesUpdated(camCaps!!)
-                }
-                applyCamera2Options()
+                onBound(provider.bindToLifecycle(activity, cameraSelector, *boundCases))
             } else {
-                camera = null
+                callback?.onCameraBindingChanged()
             }
         } catch (e: Exception) {
+            camera = null
             Log.e("CameraManager", "Binding use cases failed", e)
             if (useCases.size > 1) {
                 // The device cannot run both streams at this size. Keep the one that matters:
@@ -145,17 +216,15 @@ class CameraManager(
                 Log.w("CameraManager", "Retrying with a single use case as fallback: ${if (single === encoderPreview) "encoder" else "preview"}")
                 try {
                     provider.unbindAll()
-                    camera = provider.bindToLifecycle(activity, cameraSelector, single)
-                    camera?.cameraInfo?.let { info ->
-                        camCaps = CameraCapabilities.fromCameraInfo(info)
-                        callback?.onCameraCapabilitiesUpdated(camCaps!!)
-                    }
-                    applyCamera2Options()
+                    onBound(provider.bindToLifecycle(activity, cameraSelector, single))
                 } catch (e2: Exception) {
+                    camera = null
+                    callback?.onCameraBindingChanged()
                     Log.e("CameraManager", "Fallback binding also failed", e2)
                     callback?.onCameraError("Camera: ${e2.message ?: e2.javaClass.simpleName}")
                 }
             } else {
+                callback?.onCameraBindingChanged()
                 callback?.onCameraError("Camera: ${e.message ?: e.javaClass.simpleName}")
             }
         }
@@ -163,16 +232,72 @@ class CameraManager(
 
     /** Detach the camera so the encoder surface can be replaced. */
     fun unbind() {
+        ++binding
+        camera = null
         try { cameraProvider?.unbindAll() } catch (e: Exception) { Log.w("CameraManager", "unbind failed", e) }
     }
 
     fun toggleCamera() {
+        camCaps = null
         cameraSelector = if (cameraSelector == CameraSelector.DEFAULT_BACK_CAMERA) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
         bindCameraUseCases()
     }
 
-    fun enableTorch(on: Boolean) {
-        camera?.cameraControl?.enableTorch(on)
+    private fun onBound(bound: Camera) {
+        camera = bound
+        val caps = CameraCapabilities.fromCameraInfo(bound.cameraInfo)
+        camCaps = caps
+        // CameraX resets these controls when the last use case is unbound.
+        if (zoomRatio != 1f) setZoom(zoomRatio)
+        if (exposureIndex != 0) setExposure(exposureIndex)
+        if (controls.torch.value && caps.hasFlash) setTorch(true)
+        if (!caps.hasFlash) controls.torch.replace(false)
+        callback?.onCameraBindingChanged()
+        applyCamera2Options()
+    }
+
+    fun setZoom(ratio: Float) {
+        val caps = camCaps ?: return
+        val value = ratio.coerceIn(caps.minZoom, caps.maxZoom)
+        submit(controls.zoom, value, { it.setZoomRatio(value) }, { it.zoomState.value?.zoomRatio ?: 1f })
+    }
+
+    fun setExposure(index: Int) {
+        val caps = camCaps ?: return
+        val value = index.coerceIn(caps.minEv, caps.maxEv)
+        submit(controls.exposure, value, { it.setExposureCompensationIndex(value) },
+            { it.exposureState.exposureCompensationIndex })
+    }
+
+    fun setTorch(on: Boolean) {
+        if (camCaps?.hasFlash == true) {
+            submit(controls.torch, on, { it.enableTorch(on) }, { it.torchState.value == TorchState.ON })
+        }
+    }
+
+    private fun <T> submit(setting: LensRequest<T>, value: T,
+                           send: (CameraControl) -> ListenableFuture<*>, read: (CameraInfo) -> T) {
+        val current = camera ?: return
+        val generation = binding
+        val id = setting.replace(value)
+        fun failed(error: Exception) {
+            if (generation != binding || current !== camera || !setting.isCurrent(id)) return
+            // Lifecycle stop can cancel pending controls and reset the reported values.
+            if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+            Log.w("CameraManager", "Camera control failed", error)
+            setting.replace(read(current.cameraInfo))
+            callback?.onCameraControlFailed()
+        }
+        try {
+            val pending = send(current.cameraControl)
+            pending.addListener({
+                if (generation == binding && current === camera && setting.isCurrent(id)) {
+                    try { pending.get() } catch (e: Exception) { failed(e) }
+                }
+            }, ContextCompat.getMainExecutor(activity))
+        } catch (e: Exception) {
+            failed(e)
+        }
     }
 
     fun getCamera(): Camera? = camera
@@ -232,16 +357,10 @@ class CameraManager(
             
             var selectedRange: Range<Int>? = null
             if (fpsRanges != null) {
-                // Find exact [fps, fps] first
-                selectedRange = fpsRanges.firstOrNull { it.lower == fps && it.upper == fps }
-                // If not found, find any range with upper == fps
-                if (selectedRange == null) {
-                    selectedRange = fpsRanges.firstOrNull { it.upper == fps }
-                }
-                // If still not found, find range with highest upper
-                if (selectedRange == null) {
-                    selectedRange = fpsRanges.maxByOrNull { it.upper }
-                }
+                selectedRange = fpsRanges.minWithOrNull(
+                    compareBy<Range<Int>> { kotlin.math.abs(it.upper - fps) }
+                        .thenBy { it.upper - it.lower }.thenBy { it.upper }
+                )
             }
             if (selectedRange != null) {
                 b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, selectedRange)

@@ -43,7 +43,7 @@ class MainActivity : AppCompatActivity() {
         intent.removeExtra(EXTRA_AUTOSTART)
         Log.i("MainActivity", "Autostart requested, starting stream shortly")
         // Give CameraX a moment to bind before the encoder surface is attached
-        window.decorView.postDelayed({ if (!isFinishing && !isDestroyed) streamManager.startAll() }, 4000L)
+        window.decorView.postDelayed({ if (isOnScreen && !isFinishing && !isDestroyed) streamManager.startAll() }, 4000L)
     }
 
     override fun attachBaseContext(newBase: Context) { super.attachBaseContext(Utils.applyLanguage(newBase)) }
@@ -115,6 +115,9 @@ class MainActivity : AppCompatActivity() {
         syncHandler.removeCallbacks(syncRunnable)
         super.onStop()
         isOnScreen = false
+        // CameraX may never produce the first format/frame with a stopped lifecycle.
+        // Leave already listening sessions alone.
+        if (streamManager.isStarting()) streamManager.stopAll()
         updateSyncService()
     }
 

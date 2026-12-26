@@ -1,46 +1,60 @@
 package com.gld.rtsp_camera
 
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 class AudioFrameProvider {
-    private val framePool = LinkedBlockingQueue<NativeFrame>()
-    private val filledQueue = LinkedBlockingQueue<NativeFrame>(100)
-    
+    private val lock = ReentrantLock()
+    private val ready = lock.newCondition()
+    private val framePool = ArrayDeque<NativeFrame>(50)
+    private val filledQueue = ArrayDeque<NativeFrame>(100)
+    private var queuedBytes = 0
+
     init {
-        // Audio frames are small, we can pre-allocate more
-        for (i in 0 until 50) {
-            framePool.offer(NativeFrame(ByteArray(4096)))
+        repeat(50) { framePool.addLast(NativeFrame(ByteArray(4096))) }
+    }
+
+    /** 12 AAC packets for live viewing, 87 for synchronized TCP. */
+    @Volatile var limit = 100
+
+    fun obtainEmptyFrame(): NativeFrame? = lock.withLock {
+        framePool.removeFirstOrNull() ?: if (limit in 51..99) NativeFrame(ByteArray(4096)) else null
+    }
+
+    private fun take(): NativeFrame = filledQueue.removeFirst().also { queuedBytes -= it.length }
+
+    // Check the producer inside the same lock as clear() during a session change.
+    fun addFrame(frame: NativeFrame, producer: AtomicBoolean? = null) = lock.withLock {
+        if (producer?.get() == false) return recycleFrame(frame)
+        while (filledQueue.isNotEmpty() && (filledQueue.size >= limit || queuedBytes + frame.length > 64 * 1024)) {
+            recycleFrame(take())
         }
+        filledQueue.addLast(frame)
+        queuedBytes += frame.length
+        ready.signal()
     }
 
-    /**
-     * Longest queue, in AAC packets of 23 ms. Kept short during a session so a viewer that fell
-     * behind does not hear old audio; synchronized TCP sessions allow about two seconds.
-     */
-    @Volatile
-    var limit = 100
+    fun wakeReaders() = lock.withLock { ready.signalAll() }
 
-    fun obtainEmptyFrame(): NativeFrame? =
-        framePool.poll() ?: if (limit in 51..99) NativeFrame(ByteArray(4096)) else null
-    
-    fun addFrame(frame: NativeFrame) {
-        while (filledQueue.size >= limit) filledQueue.poll()?.let { recycleFrame(it) }
-        if (!filledQueue.offer(frame)) recycleFrame(frame)
+    fun getFrameBlocking(timeoutMs: Long): NativeFrame? = getFrameBlocking(timeoutMs) { true }
+
+    fun getFrameBlocking(timeoutMs: Long, active: () -> Boolean): NativeFrame? = lock.withLock {
+        var left = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (filledQueue.isEmpty() && active()) {
+            if (left <= 0) return null
+            left = ready.awaitNanos(left)
+        }
+        if (active()) take() else null
     }
 
-    fun getFrameBlocking(timeoutMs: Long): NativeFrame? = filledQueue.poll(timeoutMs, TimeUnit.MILLISECONDS)
-
-    fun recycleFrame(frame: NativeFrame) {
+    fun recycleFrame(frame: NativeFrame) = lock.withLock {
         frame.length = 0
-        if (framePool.size < 50) framePool.offer(frame)
+        if (framePool.size < 50) framePool.addLast(frame)
     }
 
-    fun clear() {
-        var frame = filledQueue.poll()
-        while (frame != null) {
-            recycleFrame(frame)
-            frame = filledQueue.poll()
-        }
+    fun clear() = lock.withLock {
+        while (filledQueue.isNotEmpty()) recycleFrame(take())
     }
 }
