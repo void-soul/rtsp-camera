@@ -216,10 +216,6 @@ struct ContentView: View {
     // Active bottom control mode: nil, "zoom", "ev", "focus"
     @State private var activeControl: String? = nil
 
-    // Local slider values
-    @State private var localZoom: CGFloat = 1.0
-    @State private var localExposure: Float = 0.0
-    @State private var localLensPosition: Float = 0.5
     private var isManualFocus: Bool { cameraManager.cameraCaps.manualFocus && cameraManager.focusMode == .locked }
 
     // Settings (inline, directly editable)
@@ -312,13 +308,7 @@ struct ContentView: View {
         .onChange(of: cameraManager.exposure) { _ in
             if activeControl == "ev" { activeControl = nil }
         }
-        .onChange(of: cameraManager.exposureBias) { value in
-            if activeControl != "ev" { localExposure = value }
-        }
-        .onChange(of: cameraManager.activeLensID) { _ in
-            activeControl = nil
-            localExposure = cameraManager.exposureBias
-        }
+        .onChange(of: cameraManager.activeLensID) { _ in activeControl = nil }
         .overlay(alignment: .topLeading) {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -344,7 +334,7 @@ struct ContentView: View {
                               canHDR: codec == "h265" && activeLens.map {
                                   cameraManager.supportsHDR($0, fps: Int(fps) ?? 30)
                               } == true, streaming: streamManager.isServerRunning,
-                              useManualSettings: useManualSettings) {
+                              useManualSettings: { useManualSettings(restoreExposure: false) }) {
                     showImageSettings = false
                 }
                 .id(uiLangId)
@@ -408,8 +398,7 @@ struct ContentView: View {
                 cameraManager.retry(streaming: streamManager.isServerRunning)
             }
         }
-        .onReceive(cameraManager.$cameraCaps) { caps in
-            if activeControl == "zoom" { localZoom = min(caps.maxZoom, max(caps.minZoom, localZoom)) }
+        .onReceive(cameraManager.$cameraCaps) { _ in
             // The camera may have replaced an unsupported saved resolution; keep RES in sync
             resolution = SettingsManager.shared.resolution
             fps = String(SettingsManager.shared.fps)
@@ -432,10 +421,11 @@ struct ContentView: View {
         adaptive = s.adaptiveBitrate
     }
 
-    private func useManualSettings() {
+    private func useManualSettings(restoreExposure: Bool = true) {
         guard streamMode != .manual else { return }
         streamMode = .manual
         SettingsManager.shared.streamMode = .manual
+        cameraManager.restoreManualSettings(exposure: restoreExposure)
     }
 
     private func canSelect(_ mode: StreamMode) -> Bool {
@@ -448,12 +438,15 @@ struct ContentView: View {
         guard mode != streamMode, canSelect(mode) else { return }
         let s = SettingsManager.shared
         activeControl = nil
-        guard let exposure = mode.exposure(fps: s.fps) else { useManualSettings(); return }
+        guard let exposure = mode.exposure(fps: s.fps) else {
+            useManualSettings()
+            return
+        }
         s.streamMode = mode
         streamMode = mode
         let reset = s.applyRecommendation(hdr: cameraManager.hdr)
-        cameraManager.setOIS(false)
-        if cameraManager.exposure != exposure { cameraManager.setExposure(exposure) }
+        cameraManager.setOIS(false, persist: false)
+        if cameraManager.exposure != exposure { cameraManager.setExposure(exposure, persist: false) }
         syncRecommendation()
         streamManager.applyEncoderSettings(resetNetwork: reset)
     }
@@ -786,8 +779,9 @@ struct ContentView: View {
             whiteBalanceMenu
             ControlButton(label: L.tr("bar_stabilize"),
                           value: L.tr(cameraManager.isOISEnabled && cameraManager.cameraCaps.stabilization ? "control_on" : "control_off")) {
+                let enable = !cameraManager.isOISEnabled
                 useManualSettings()
-                cameraManager.setOIS(!cameraManager.isOISEnabled)
+                cameraManager.setOIS(enable)
             }
             .disabled(!cameraManager.cameraCaps.stabilization)
             .accessibilityHint(L.tr("d_stabilize"))
@@ -968,16 +962,16 @@ struct ContentView: View {
             if activeControl == "zoom" {
                 Text(String(format: "%.1fx", minZoom))
                     .font(.caption2).foregroundColor(.white.opacity(0.6))
-                Slider(value: $localZoom, in: minZoom...maxZoom)
-                    .onChange(of: localZoom) { cameraManager.setZoom($0) }
-                Text(String(format: "%.1fx", localZoom))
+                Slider(value: Binding(get: { cameraManager.zoomFactor }, set: cameraManager.setZoom),
+                       in: minZoom...maxZoom)
+                Text(String(format: "%.1fx", cameraManager.zoomFactor))
                     .font(.caption2).foregroundColor(.white.opacity(0.6))
                     .frame(width: 36)
             } else if activeControl == "ev" {
                 Text(String(format: "%.1f", cameraManager.cameraCaps.minEV))
                     .font(.caption2).foregroundColor(.white.opacity(0.6))
-                Slider(value: $localExposure, in: cameraManager.cameraCaps.minEV...cameraManager.cameraCaps.maxEV)
-                    .onChange(of: localExposure) { cameraManager.setExposureBias($0) }
+                Slider(value: Binding(get: { cameraManager.exposureBias }, set: cameraManager.setExposureBias),
+                       in: cameraManager.cameraCaps.minEV...cameraManager.cameraCaps.maxEV)
                 Text(String(format: "%+.1f", cameraManager.cameraCaps.maxEV))
                     .font(.caption2).foregroundColor(.white.opacity(0.6))
                     .frame(width: 28)
@@ -997,8 +991,8 @@ struct ContentView: View {
                     if isManualFocus {
                         Text("0")
                             .font(.caption2).foregroundColor(.white.opacity(0.6))
-                        Slider(value: $localLensPosition, in: 0...1)
-                            .onChange(of: localLensPosition) { if isManualFocus { cameraManager.setLensPosition($0) } }
+                        Slider(value: Binding(get: { cameraManager.lensPosition }, set: cameraManager.setLensPosition),
+                               in: 0...1)
                         Text("1")
                             .font(.caption2).foregroundColor(.white.opacity(0.6))
                             .frame(width: 28)
@@ -1401,25 +1395,13 @@ struct ContentView: View {
             cameraManager.setFocusMode(.continuousAutoFocus)
         } else {
             // Start manual focus where AF settled, avoiding a jump to mid-range.
-            localLensPosition = cameraManager.currentLensPosition
-            cameraManager.setLensPosition(localLensPosition)
+            cameraManager.setLensPosition(cameraManager.currentLensPosition)
         }
     }
 
     private func toggleControl(_ name: String) {
         withAnimation(.easeInOut(duration: 0.2)) {
-            if activeControl == name {
-                activeControl = nil
-            } else {
-                activeControl = name
-                // Sync local slider state from camera before showing slider
-                switch name {
-                case "zoom": localZoom = cameraManager.zoomFactor
-                case "ev":   localExposure = cameraManager.exposureBias
-                case "focus": localLensPosition = cameraManager.currentLensPosition
-                default: break
-                }
-            }
+            activeControl = activeControl == name ? nil : name
         }
     }
 

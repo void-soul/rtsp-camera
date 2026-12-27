@@ -113,21 +113,50 @@ class SettingsManager(context: Context) {
 
     val autoProfile get() = streamMode != StreamMode.MANUAL
 
+    // The candidate lens owns its settings even before its first frame confirms the switch.
+    private var imageLensId: String? = null
+    private var imageCaps: CameraCapabilities? = null
+
+    internal fun useImageLens(lens: CameraLens) {
+        imageLensId = lens.key
+        imageCaps = lens.caps
+    }
+
+    private fun imageKey(name: String) = LensSettings.key(imageLensId ?: selectedLens, name)
+
+    internal fun loadControls(lens: CameraLens) = LensSettings.restore(
+        prefs.getString(LensSettings.key(lens.key, "controls"), null), lens.caps, lens.logicalZoom ?: 1f)
+
+    internal fun saveControls(id: String, settings: LensSettings) {
+        prefs.edit().putString(LensSettings.key(id, "controls"), settings.encode()).apply()
+    }
+
+    // Old global preferences seed each lens until the user customizes it.
+    // Profile and format constraints only affect the effective value.
     var shutter: Int
-        get() = prefs.getInt("shutter", 0)
-        set(value) = prefs.edit().putInt("shutter", value).apply()
+        get() {
+            val caps = imageCaps ?: return 0
+            val speed = if (autoProfile) {
+                if (!caps.priority) return 0
+                streamMode.shutter(fps)
+            } else prefs.getInt(imageKey("shutter"), prefs.getInt("shutter", 0))
+            return if (caps.shutterAllowed(speed, fps)) speed else 0
+        }
+        set(value) = prefs.edit().putInt(imageKey("shutter"), value).apply()
 
     var sensorIso: Int
-        get() = prefs.getInt("sensor_iso", 800)
-        set(value) = prefs.edit().putInt("sensor_iso", value).apply()
+        get() = prefs.getInt(imageKey("sensor_iso"), prefs.getInt("sensor_iso", 800))
+        set(value) = prefs.edit().putInt(imageKey("sensor_iso"), value).apply()
 
     var antiBanding: Int
-        get() = prefs.getInt("anti_banding", android.hardware.camera2.CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
-        set(value) = prefs.edit().putInt("anti_banding", value).apply()
+        get() = prefs.getInt(imageKey("anti_banding"), prefs.getInt("anti_banding",
+            android.hardware.camera2.CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO))
+        set(value) = prefs.edit().putInt(imageKey("anti_banding"), value).apply()
 
     var lowLight: Boolean
-        get() = prefs.getBoolean("low_light", false)
-        set(value) = prefs.edit().putBoolean("low_light", value).apply()
+        get() = !autoProfile && imageCaps?.boost == true && fps <= 30 && !hdr && shutter == 0 &&
+            prefs.getBoolean(imageKey("low_light"), prefs.getBoolean("low_light", false))
+        set(value) = prefs.edit().putBoolean(imageKey("low_light"), value).apply()
 
     var hdr: Boolean
         get() = prefs.getBoolean("hlg10", false)
@@ -139,8 +168,8 @@ class SettingsManager(context: Context) {
 
     /** Master switch for optical and electronic stabilization. */
     var stabilization: Boolean
-        get() = prefs.getBoolean("stabilization", true)
-        set(value) = prefs.edit().putBoolean("stabilization", value).apply()
+        get() = !autoProfile && prefs.getBoolean(imageKey("stabilization"), prefs.getBoolean("stabilization", true))
+        set(value) = prefs.edit().putBoolean(imageKey("stabilization"), value).apply()
 
     /** Local IPv4 address the RTSP server listens on; empty = all interfaces. */
     var bindAddress: String

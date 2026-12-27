@@ -48,6 +48,16 @@ internal data class CameraLens(
     val pinned get() = physicalId != null && logicalZoom == null
     val key = if (physicalId == null) logicalId else "$logicalId/$physicalId"
 
+    fun ownsZoom(ratio: Float, options: List<CameraLens>): Boolean {
+        val start = logicalZoom ?: return true
+        // Allow for accumulated rounding on the 0.05x ruler.
+        val value = ratio + 0.001f
+        return value >= start && options.none {
+            val next = it.logicalZoom
+            it.logicalId == logicalId && next != null && next > start && value >= next
+        }
+    }
+
     companion object {
         @OptIn(ExperimentalCamera2Interop::class)
         fun discover(context: Context, infos: List<CameraInfo>): List<CameraLens> {

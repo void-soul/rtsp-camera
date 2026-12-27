@@ -20,9 +20,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published private(set) var exposure = CameraExposure.auto
     @Published private(set) var exposureLimits = ExposureLimits()
     @Published private(set) var exposureNotice: LocalizedMessage?
-    // Only sessionQueue reads and writes the pending exposure.
-    private var selectedExposure = CameraExposure.auto
-    private var lockedISO: Float?
     var shutter: Int {
         if case let .fixed(speed) = exposure { return speed }
         return 0
@@ -401,7 +398,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 connection.videoOrientation = .landscapeRight
             }
             if connection.isVideoStabilizationSupported && videoDevice.activeFormat.isVideoStabilizationModeSupported(.standard) {
-                connection.preferredVideoStabilizationMode = self.isOISEnabled ? .standard : .off
+                let enabled = SettingsManager.shared.streamMode == .manual && LensSettings(videoDevice.uniqueID).stabilization
+                connection.preferredVideoStabilizationMode = enabled ? .standard : .off
             }
         } else {
             self.log("Warning: video connection not found")
@@ -413,32 +411,46 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             UserDefaults.standard.set(videoDevice.uniqueID, forKey: "lensID")
         }
         let activeCaps = CameraCapabilities(device: videoDevice, formats: formats)
-        let zoom = videoDevice.videoZoomFactor * activeCaps.zoomScale
+        let saved = LensSettings(videoDevice.uniqueID)
         let limits = Self.limits(videoDevice)
-        // Changing format resets the AE duration cap. Reapply only supported
-        // settings. Never carry a locked ISO across different physical cameras.
         let settings = SettingsManager.shared
-        let restore = settings.streamMode.exposure(fps: settings.fps) ?? selectedExposure
-        if newLens || restore != .auto || selectedExposure != restore {
-            do {
-                try videoDevice.lockForConfiguration()
-                defer { videoDevice.unlockForConfiguration() }
-                let mode: CameraExposure = (newLens && lockedISO != nil && restore == selectedExposure) || !limits.allows(restore) ? .auto : restore
-                if limits.allows(mode) {
-                    applyExposureLocked(mode, to: videoDevice, restoring: true)
-                } else {
-                    selectedExposure = .auto
-                    lockedISO = nil
-                }
-            } catch {
-                log("Failed to restore exposure: \(error.localizedDescription)")
-                selectedExposure = .auto
-                lockedISO = nil
+        let manual = saved.exposure
+        let stabilization = settings.streamMode == .manual && saved.stabilization
+        let requested = settings.streamMode.exposure(fps: settings.fps) ?? manual.mode
+        var applied = CameraExposure.auto
+        var wb = "AUTO"
+        var position: Float?
+        var ev = videoDevice.exposureTargetBias
+        do {
+            try videoDevice.lockForConfiguration()
+            defer { videoDevice.unlockForConfiguration() }
+            if let zoom = saved.zoom {
+                applyZoomLocked(zoom, to: videoDevice, caps: activeCaps)
             }
+            if let value = saved.focus, activeCaps.manualFocus {
+                videoDevice.setFocusModeLocked(lensPosition: value, completionHandler: nil)
+                position = value
+            } else if videoDevice.isFocusModeSupported(.continuousAutoFocus) {
+                videoDevice.focusMode = .continuousAutoFocus
+            }
+            let preset = saved.whiteBalance
+            if applyWhiteBalanceLocked(preset, to: videoDevice) {
+                wb = preset
+            } else {
+                _ = applyWhiteBalanceLocked("AUTO", to: videoDevice)
+            }
+            let mode: CameraExposure = limits.allows(requested) ? requested : .auto
+            if limits.allows(mode) {
+                ev = applyExposureLocked(mode, to: videoDevice, iso: manual.iso, bias: saved.bias).bias
+                applied = mode
+            }
+        } catch {
+            log("Failed to restore lens controls: \(error.localizedDescription)")
         }
-        let applied = selectedExposure
-        let ev = videoDevice.exposureTargetBias
-        let focus = videoDevice.focusMode
+        let zoom = videoDevice.videoZoomFactor * activeCaps.zoomScale
+        let focus = position == nil ? videoDevice.focusMode : .locked
+        let focusPosition = position ?? videoDevice.lensPosition
+        let wbMode = videoDevice.whiteBalanceMode
         let torch = videoDevice.isTorchActive
         DispatchQueue.main.async {
             self.activeCameraPosition = videoDevice.position
@@ -451,11 +463,14 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             self.zoomFactor = zoom
             self.exposureBias = ev
             self.isTorchOn = torch
+            self.isOISEnabled = stabilization
             self.focusMode = focus
             self.exposureLimits = limits
             self.exposure = applied
-            self.exposureNotice = applied == restore ? nil : LocalizedMessage("exposure_reset")
-            if newLens { self.currentWBMode = "AUTO" }
+            self.exposureNotice = applied == requested ? nil : LocalizedMessage("exposure_reset")
+            self.lensPosition = focusPosition
+            self.currentWBMode = wb
+            self.whiteBalanceMode = wbMode
         }
     }
 
@@ -690,19 +705,25 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     // MARK: - Manual Controls
 
-    func setZoom(_ factor: CGFloat) {
-        guard !changingLens, let input = videoDeviceInput else { return }
-        let device = input.device
+    private var controlDevice: AVCaptureDevice? {
+        guard !changingLens else { return nil }
+        return lenses.first { $0.uniqueID == activeLensID }
+    }
 
+    private func applyZoomLocked(_ factor: CGFloat, to device: AVCaptureDevice, caps: CameraCapabilities) {
+        let zoom = min(caps.maxZoom, max(caps.minZoom, factor)) / caps.zoomScale
+        device.videoZoomFactor = max(device.minAvailableVideoZoomFactor, min(zoom, device.maxAvailableVideoZoomFactor))
+    }
+
+    func setZoom(_ factor: CGFloat) {
+        guard factor.isFinite, let device = controlDevice else { return }
         do {
             try device.lockForConfiguration()
-            let minZoom = device.minAvailableVideoZoomFactor
-            let maxZoom = device.maxAvailableVideoZoomFactor
-            let clampZoom = max(minZoom, min(factor / cameraCaps.zoomScale, maxZoom))
-            device.videoZoomFactor = clampZoom
+            applyZoomLocked(factor, to: device, caps: cameraCaps)
+            let value = device.videoZoomFactor * cameraCaps.zoomScale
             device.unlockForConfiguration()
-
-            DispatchQueue.main.async { self.zoomFactor = clampZoom * self.cameraCaps.zoomScale }
+            LensSettings(device.uniqueID).zoom = value
+            zoomFactor = value
         } catch {
             log("Failed to set zoom: \(error.localizedDescription)")
         }
@@ -717,7 +738,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     }
 
     // Caller owns the configuration lock and has checked the current format.
-    private func applyExposureLocked(_ mode: CameraExposure, to d: AVCaptureDevice, restoring: Bool) {
+    private func applyExposureLocked(_ mode: CameraExposure, to d: AVCaptureDevice,
+                                     iso savedISO: Float?, bias: Float) -> (iso: Float?, bias: Float) {
         if d.isLowLightBoostSupported {
             d.automaticallyEnablesLowLightBoostWhenAvailable = mode == .lowLight
         }
@@ -726,11 +748,11 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             let f = d.activeFormat
             let duration = CMTime(value: 1, timescale: CMTimeScale(speed))
             let current = d.iso * Float(d.exposureDuration.seconds / duration.seconds)
-            let target = restoring ? (lockedISO ?? current) : current
+            let target = savedISO ?? current
             let iso = min(f.maxISO, max(f.minISO, target))
-            if case .motion = selectedExposure { d.activeMaxExposureDuration = .invalid }
+            if d.exposureMode == .continuousAutoExposure { d.activeMaxExposureDuration = .invalid }
             d.setExposureModeCustom(duration: duration, iso: iso, completionHandler: nil)
-            lockedISO = iso
+            return (iso, d.exposureTargetBias)
         case .motion, .auto, .lowLight:
             d.exposureMode = .continuousAutoExposure
             if case let .motion(speed) = mode {
@@ -738,16 +760,27 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             } else {
                 d.activeMaxExposureDuration = .invalid
             }
-            let bias: Float = mode == .lowLight ? 0.5 : (restoring && selectedExposure == mode ? d.exposureTargetBias : 0)
-            d.setExposureTargetBias(min(d.maxExposureTargetBias, max(d.minExposureTargetBias, bias)), completionHandler: nil)
-            lockedISO = nil
+            let value = min(d.maxExposureTargetBias, max(d.minExposureTargetBias, mode == .lowLight ? 0.5 : bias))
+            d.setExposureTargetBias(value, completionHandler: nil)
+            return (nil, value)
         }
-        selectedExposure = mode
     }
 
-    func setExposure(_ mode: CameraExposure) {
+    func restoreManualSettings(exposure: Bool) {
+        guard !changingLens, !activeLensID.isEmpty else { return }
+        let saved = LensSettings(activeLensID)
+        setOIS(saved.stabilization, persist: false)
+        if exposure {
+            let previous = saved.exposure
+            setExposure(exposureLimits.allows(previous.mode) ? previous.mode : .auto, persist: false, iso: previous.iso)
+        }
+    }
+
+    func setExposure(_ mode: CameraExposure, persist: Bool = true, iso: Float? = nil) {
+        guard !changingLens else { return }
+        let id = activeLensID
         sessionQueue.async {
-            guard let device = self.videoDeviceInput?.device else { return }
+            guard let device = self.videoDeviceInput?.device, device.uniqueID == id else { return }
             do {
                 try device.lockForConfiguration()
                 defer { device.unlockForConfiguration() }
@@ -755,11 +788,13 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                     DispatchQueue.main.async { self.exposureNotice = LocalizedMessage("exposure_unavailable") }
                     return
                 }
-                self.applyExposureLocked(mode, to: device, restoring: false)
-                let bias = device.exposureTargetBias
+                let saved = LensSettings(id)
+                let result = self.applyExposureLocked(mode, to: device, iso: iso, bias: saved.bias)
+                if persist { saved.exposure = .init(mode: mode, iso: result.iso) }
                 DispatchQueue.main.async {
+                    guard self.activeLensID == id else { return }
                     self.exposure = mode
-                    self.exposureBias = bias
+                    self.exposureBias = result.bias
                     self.exposureNotice = nil
                 }
             } catch {
@@ -770,9 +805,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     }
 
     func setExposureBias(_ bias: Float) {
-        guard exposure.supportsBias else { return }
-        guard let input = videoDeviceInput else { return }
-        let device = input.device
+        guard exposure.supportsBias, bias.isFinite, let device = controlDevice else { return }
 
         do {
             try device.lockForConfiguration()
@@ -782,23 +815,22 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             device.setExposureTargetBias(clampBias, completionHandler: nil)
             device.unlockForConfiguration()
 
-            DispatchQueue.main.async { self.exposureBias = clampBias }
+            LensSettings(device.uniqueID).bias = clampBias
+            exposureBias = clampBias
         } catch {
             log("Failed to set exposure bias: \(error.localizedDescription)")
         }
     }
 
     func setFocusMode(_ mode: AVCaptureDevice.FocusMode) {
-        guard let input = videoDeviceInput else { return }
-        let device = input.device
-
-        guard device.isFocusModeSupported(mode) else { return }
+        guard let device = controlDevice, device.isFocusModeSupported(mode) else { return }
 
         do {
             try device.lockForConfiguration()
             device.focusMode = mode
             device.unlockForConfiguration()
-            DispatchQueue.main.async { self.focusMode = mode }
+            LensSettings(device.uniqueID).focus = nil
+            focusMode = mode
         } catch {
             log("Failed to set focus mode: \(error.localizedDescription)")
         }
@@ -809,18 +841,15 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     }
 
     func setLensPosition(_ position: Float) {
-        guard let input = videoDeviceInput else { return }
-        let device = input.device
-        guard device.isLockingFocusWithCustomLensPositionSupported else { return }
-
+        guard let device = controlDevice, device.isLockingFocusWithCustomLensPositionSupported,
+              (0...1).contains(position) else { return }
         do {
             try device.lockForConfiguration()
-            device.setFocusModeLocked(lensPosition: position) { _ in }
+            device.setFocusModeLocked(lensPosition: position, completionHandler: nil)
             device.unlockForConfiguration()
-            DispatchQueue.main.async {
-                self.focusMode = .locked
-                self.lensPosition = position
-            }
+            LensSettings(device.uniqueID).focus = position
+            focusMode = .locked
+            lensPosition = position
         } catch {
             log("Failed to set lens position: \(error.localizedDescription)")
         }
@@ -849,24 +878,30 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     // MARK: - White Balance
 
-    func applyWhiteBalancePreset(_ preset: String) {
-        guard let device = videoDeviceInput?.device else { return }
+    private func applyWhiteBalanceLocked(_ preset: String, to device: AVCaptureDevice) -> Bool {
         let temperatures: [String: Float] = ["INCANDESCENT": 3000, "FLUORESCENT": 4200,
                                             "DAYLIGHT": 5500, "CLOUDY": 6500]
+        if preset == "AUTO" && device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+            device.whiteBalanceMode = .continuousAutoWhiteBalance
+        } else if let kelvin = temperatures[preset], device.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
+            let value = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: kelvin, tint: 0)
+            var gains = device.deviceWhiteBalanceGains(for: value)
+            let limit = device.maxWhiteBalanceGain
+            gains.redGain = min(limit, max(1, gains.redGain))
+            gains.greenGain = min(limit, max(1, gains.greenGain))
+            gains.blueGain = min(limit, max(1, gains.blueGain))
+            device.setWhiteBalanceModeLocked(with: gains)
+        } else { return false }
+        return true
+    }
+
+    func applyWhiteBalancePreset(_ preset: String) {
+        guard let device = controlDevice else { return }
         do {
             try device.lockForConfiguration()
             defer { device.unlockForConfiguration() }
-            if preset == "AUTO" && device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
-                device.whiteBalanceMode = .continuousAutoWhiteBalance
-            } else if let kelvin = temperatures[preset], device.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
-                let value = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: kelvin, tint: 0)
-                var gains = device.deviceWhiteBalanceGains(for: value)
-                let limit = device.maxWhiteBalanceGain
-                gains.redGain = min(limit, max(1, gains.redGain))
-                gains.greenGain = min(limit, max(1, gains.greenGain))
-                gains.blueGain = min(limit, max(1, gains.blueGain))
-                device.setWhiteBalanceModeLocked(with: gains)
-            } else { return }
+            guard applyWhiteBalanceLocked(preset, to: device) else { return }
+            LensSettings(device.uniqueID).whiteBalance = preset
             currentWBMode = preset
             whiteBalanceMode = device.whiteBalanceMode
         } catch { log("White balance: \(error.localizedDescription)") }
@@ -874,15 +909,16 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     // MARK: - Stabilization
 
-    func setOIS(_ enabled: Bool) {
-        guard let connection = videoOutput.connection(with: .video) else { return }
+    func setOIS(_ enabled: Bool, persist: Bool = true) {
+        guard !changingLens, let device = controlDevice, let connection = videoOutput.connection(with: .video) else { return }
 
         if connection.isVideoStabilizationSupported && cameraCaps.stabilization {
             let mode: AVCaptureVideoStabilizationMode = enabled ? .standard : .off
             connection.preferredVideoStabilizationMode = mode
         }
 
-        DispatchQueue.main.async { self.isOISEnabled = enabled }
+        if persist { LensSettings(device.uniqueID).stabilization = enabled }
+        isOISEnabled = enabled
     }
 
     // MARK: - AVCaptureDataOutput SampleBuffer Delegates

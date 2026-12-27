@@ -4,6 +4,39 @@ import VideoToolbox
 // Fail on a stalled encoder teardown instead of leaving CI blocked forever.
 DispatchQueue.global().asyncAfter(deadline: .now() + 45) { fatalError("Test timeout") }
 
+func checkLensPreferences() {
+    let suite = "RTSPCamera.tests." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let wide = LensSettings("wide", defaults: defaults)
+    let tele = LensSettings("tele", defaults: defaults)
+    let auto = LensSettings("auto", defaults: defaults)
+    wide.zoom = 1.75
+    wide.bias = -1.5
+    wide.focus = 0
+    wide.stabilization = false
+    wide.whiteBalance = "CLOUDY"
+    wide.exposure = .init(mode: .fixed(500), iso: 800)
+    tele.zoom = 3.5
+    tele.focus = 0.625
+    tele.exposure = .init(mode: .motion(250))
+    let reopened = LensSettings("wide", defaults: UserDefaults(suiteName: suite)!)
+    precondition(reopened.zoom == 1.75 && reopened.bias == -1.5 && reopened.focus == 0)
+    precondition(reopened.whiteBalance == "CLOUDY" && reopened.exposure == .init(mode: .fixed(500), iso: 800))
+    precondition(auto.zoom == nil && auto.focus == nil && auto.whiteBalance == "AUTO" && auto.bias == 0)
+    precondition(auto.exposure == .init() && auto.stabilization && !reopened.stabilization)
+    reopened.focus = nil
+    reopened.whiteBalance = "AUTO"
+    reopened.exposure = .init(mode: .lowLight)
+    precondition(wide.focus == nil && wide.whiteBalance == "AUTO" && wide.exposure == .init(mode: .lowLight))
+    precondition(tele.zoom == 3.5 && tele.focus == 0.625 && tele.exposure == .init(mode: .motion(250)))
+    defaults.set(Data([0xff]), forKey: "lens.tele.exposure")
+    tele.zoom = .nan
+    tele.focus = 1.5
+    precondition(tele.exposure == .init() && tele.zoom == nil && tele.focus == 1)
+}
+checkLensPreferences()
+
 func checkUploadMeter() {
     var meter = UploadMeter()
     precondition(meter.sample(["en0": UInt32.max - 2_000_000, "en8": 100], at: 1) == 0)

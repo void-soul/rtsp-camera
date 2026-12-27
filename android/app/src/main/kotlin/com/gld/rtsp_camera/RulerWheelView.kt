@@ -74,6 +74,7 @@ class RulerWheelView @JvmOverloads constructor(
     var onItemSelectedListener: ((index: Int, value: String) -> Unit)? = null
 
     fun setData(newData: List<String>, initialIndex: Int = 0) {
+        scroller.forceFinished(true)
         this.data = newData
         this.selectedIndex = initialIndex
         // 如果 View 已经布局完成，直接跳转

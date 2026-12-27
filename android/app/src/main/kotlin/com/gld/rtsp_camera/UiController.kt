@@ -157,15 +157,17 @@ class UiController(
         popup.show()
     }
 
+    private fun whiteBalances() = linkedMapOf(
+        activity.getString(R.string.wb_auto)           to CaptureRequest.CONTROL_AWB_MODE_AUTO,
+        activity.getString(R.string.wb_incandescent)    to CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT,
+        activity.getString(R.string.wb_fluorescent)     to CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT,
+        activity.getString(R.string.wb_day)             to CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT,
+        activity.getString(R.string.wb_cloudy)          to CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT
+    )
+
     fun showWbPopup(anchor: View) {
         val popup = PopupMenu(activity, anchor)
-        val modes = linkedMapOf(
-            activity.getString(R.string.wb_auto)           to CaptureRequest.CONTROL_AWB_MODE_AUTO,
-            activity.getString(R.string.wb_incandescent)    to CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT,
-            activity.getString(R.string.wb_fluorescent)     to CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT,
-            activity.getString(R.string.wb_day)             to CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT,
-            activity.getString(R.string.wb_cloudy)          to CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT
-        )
+        val modes = whiteBalances()
         val caps = cameraManager.getCameraCaps()
         modes.forEach { (name, value) ->
             val item = popup.menu.add(name)
@@ -174,21 +176,23 @@ class UiController(
             }
         }
         popup.setOnMenuItemClickListener {
-            cameraManager.currentWbMode = modes[it.title]!!; tvWbValue.text = it.title
+            cameraManager.setWhiteBalance(modes[it.title]!!)
             callback?.onWbOrFilterChanged(); true
         }
         popup.show()
     }
 
+    private fun filters() = linkedMapOf(
+        activity.getString(R.string.filter_none)  to CaptureRequest.CONTROL_EFFECT_MODE_OFF,
+        activity.getString(R.string.filter_bw)    to CaptureRequest.CONTROL_EFFECT_MODE_MONO,
+        activity.getString(R.string.filter_vivid) to CaptureRequest.CONTROL_EFFECT_MODE_AQUA,
+        activity.getString(R.string.filter_warm)  to CaptureRequest.CONTROL_EFFECT_MODE_SEPIA,
+        activity.getString(R.string.filter_cool)  to CaptureRequest.CONTROL_EFFECT_MODE_NEGATIVE
+    )
+
     fun showFilterPopup(anchor: View) {
         val popup = PopupMenu(activity, anchor)
-        val effects = linkedMapOf(
-            activity.getString(R.string.filter_none)  to CaptureRequest.CONTROL_EFFECT_MODE_OFF,
-            activity.getString(R.string.filter_bw)    to CaptureRequest.CONTROL_EFFECT_MODE_MONO,
-            activity.getString(R.string.filter_vivid) to CaptureRequest.CONTROL_EFFECT_MODE_AQUA,
-            activity.getString(R.string.filter_warm)  to CaptureRequest.CONTROL_EFFECT_MODE_SEPIA,
-            activity.getString(R.string.filter_cool)  to CaptureRequest.CONTROL_EFFECT_MODE_NEGATIVE
-        )
+        val effects = filters()
         val caps = cameraManager.getCameraCaps()
         effects.forEach { (name, value) ->
             val item = popup.menu.add(name)
@@ -197,7 +201,7 @@ class UiController(
             }
         }
         popup.setOnMenuItemClickListener {
-            cameraManager.currentEffectMode = effects[it.title]!!; tvFilterValue.text = it.title
+            cameraManager.setFilter(effects[it.title]!!)
             callback?.onWbOrFilterChanged(); true
         }
         popup.show()
@@ -234,14 +238,14 @@ class UiController(
         popup.setOnMenuItemClickListener { item ->
             when (item) {
                 abr -> {
-                    settingsManager.streamMode = StreamMode.MANUAL
+                    leaveAutoProfile()
                     settingsManager.adaptiveBitrate = !settingsManager.adaptiveBitrate
                     callback?.updateEncoderBitrate()
                 }
                 else -> {
                     val v = item.title.toString().replace(" Mbps", "").toIntOrNull()
                     if (v == null || v !in 1..200) return@setOnMenuItemClickListener false
-                    settingsManager.streamMode = StreamMode.MANUAL
+                    leaveAutoProfile()
                     settingsManager.bitrate = v
                     callback?.updateEncoderBitrate()
                 }
@@ -283,7 +287,6 @@ class UiController(
                 setOnMenuItemClickListener {
                     settingsManager.streamMode = mode
                     if (mode != StreamMode.MANUAL) {
-                        settingsManager.lowLight = false
                         applyAutoProfile()
                         callback?.onGopChanged()
                     }
@@ -308,10 +311,6 @@ class UiController(
             callback?.onQueueCapacityChanged(p.queue)
         }
         if (callback?.isStreaming() != true && s.videoCodec != p.codec) s.videoCodec = p.codec
-        if (s.stabilization) s.stabilization = false
-        val caps = cameraManager.getCameraCaps()
-        val speed = if (caps?.priority == true && caps.shutterAllowed(p.shutter, s.fps)) p.shutter else 0
-        if (s.shutter != speed) s.shutter = speed
         if (reset) callback?.updateEncoderBitrate()
         tvCodec.text = callback?.getActiveCodec() ?: s.videoCodec.uppercase()
         tvBitrate.text = bitrateLabel()
@@ -320,17 +319,21 @@ class UiController(
         updateStabilizationLabel()
     }
 
-    /** A setting managed by Auto was changed by hand: keep all current values, stop managing them. */
-    private fun leaveAutoProfile() {
+    private fun leaveAutoProfile(applyNow: Boolean = true) {
         if (!settingsManager.autoProfile) return
         settingsManager.streamMode = StreamMode.MANUAL
         tvBitrate.text = bitrateLabel()
+        if (applyNow) {
+            cameraManager.applyCamera2Options()
+            applyCapabilityUI()
+        }
     }
 
     fun toggleStabilization() {
-        leaveAutoProfile()
-        settingsManager.stabilization = !settingsManager.stabilization
-        updateStabilizationLabel()
+        val enable = !settingsManager.stabilization
+        leaveAutoProfile(applyNow = false)
+        settingsManager.stabilization = enable
+        applyCapabilityUI()
         callback?.onStabilizationChanged()
     }
 
@@ -363,8 +366,6 @@ class UiController(
             val v = item.title.toString().removeSuffix(" FPS").toIntOrNull() ?: return@setOnMenuItemClickListener false
             if (settingsManager.fps == v) return@setOnMenuItemClickListener true
             settingsManager.fps = v
-            if (v > 30) settingsManager.lowLight = false
-            if (settingsManager.shutter in 1 until v) settingsManager.shutter = 0
             tvFps.text = "$v FPS"
             applyAutoProfile()
             callback?.onFpsChanged(v)
@@ -451,14 +452,15 @@ class UiController(
             val image = addSubMenu(activity.getString(R.string.image_settings) + "  ·  $shutter")
             val speeds = image.addSubMenu(R.string.shutter)
             speeds.option(activity.getString(R.string.wb_auto), s.shutter == 0) {
-                leaveAutoProfile()
+                leaveAutoProfile(applyNow = false)
                 s.shutter = 0
+                s.lowLight = false
                 applyImage()
             }
             for (v in listOf(50, 60, 100, 120, 250, 500, 1000, 2000, 4000)) {
                 val iso = if (caps?.priority == true) activity.getString(R.string.wb_auto) + " ISO" else "ISO ${caps?.iso?.let { s.sensorIso.coerceIn(it) } ?: "—"}"
                 speeds.option("1/$v s  ·  $iso", s.shutter == v, caps?.shutterAllowed(v, s.fps) == true) {
-                    leaveAutoProfile()
+                    leaveAutoProfile(applyNow = false)
                     s.lowLight = false
                     s.shutter = v
                     applyImage()
@@ -486,18 +488,16 @@ class UiController(
                 }
             image.option(activity.getString(R.string.low_light), s.lowLight,
                 s.fps <= 30 && !s.hdr && caps?.boost == true) {
-                leaveAutoProfile()
+                val enable = !s.lowLight
+                leaveAutoProfile(applyNow = false)
                 s.shutter = 0
-                s.lowLight = !s.lowLight
+                s.lowLight = enable
                 applyImage()
             }
             image.option("10-bit HDR · HLG", s.hdr, !streaming &&
                 (s.hdr || caps?.encoderSupports(s.resolution, s.fps, true, true) == true)) {
                 s.hdr = !s.hdr
-                if (s.hdr) {
-                    s.lowLight = false
-                    s.videoCodec = "h265"
-                }
+                if (s.hdr) s.videoCodec = "h265"
                 applyAutoProfile()
                 refreshSettingsUI()
                 cameraManager.bindCameraUseCases()
@@ -688,7 +688,7 @@ class UiController(
         rulerWheel.visibility = View.VISIBLE
         rulerWheel.setData(d.labels, d.initIdx)
         rulerWheel.onItemSelectedListener = { index, _ ->
-            if (index in d.realValues.indices) {
+            if (!cameraManager.changingLens && index in d.realValues.indices) {
                 val realVal = d.realValues[index]
                 when (type) {
                     "zoom" -> {
@@ -696,10 +696,10 @@ class UiController(
                         tvZoomValue.text = "%.2fx".format(cameraManager.zoomRatio)
                     }
                     "ev" -> {
-                        cameraManager.setExposure(realVal.toInt())
+                        cameraManager.dialExposure(realVal.toInt())
                         tvExpValue.text = exposureLabel()
                     }
-                    "focus" -> { cameraManager.currentFocusDistance = realVal; cameraManager.isManualFocus = true; tvFocusValue.text = if (realVal == 0f) "∞" else "%.2fm".format(1f / realVal); callback?.onFocusDialChanged(realVal) }
+                    "focus" -> { tvFocusValue.text = if (realVal == 0f) "∞" else "%.2fm".format(1f / realVal); callback?.onFocusDialChanged(realVal) }
                 }
             }
         }
@@ -831,7 +831,10 @@ class UiController(
     private fun exposureLabel() = cameraManager.exposureIndex.let { if (it > 0) "+$it" else "$it" }
 
     fun updateCameraControls() {
+        updateStabilizationLabel()
         tvZoomValue.text = "%.2fx".format(cameraManager.zoomRatio)
+        tvWbValue.text = whiteBalances().entries.firstOrNull { it.value == cameraManager.currentWbMode }?.key
+        tvFilterValue.text = filters().entries.firstOrNull { it.value == cameraManager.currentEffectMode }?.key
         val focus = cameraManager.currentFocusDistance
         tvFocusValue.text = if (!cameraManager.isManualFocus) "AF" else if (focus <= 0f) "∞" else "%.2fm".format(1f / focus)
         tvExpValue.text = exposureLabel()
@@ -923,30 +926,9 @@ class UiController(
                 Toast.makeText(activity, activity.getString(R.string.camera_adjusted, s.resolution, s.fps) +
                     (if (s.hdr) " HLG" else " SDR"), Toast.LENGTH_LONG).show()
             }
-            if (!caps.shutterAllowed(s.shutter, s.fps) && s.shutter != 0) s.shutter = 0
-            if (s.lowLight && (!caps.boost || s.fps > 30 || s.hdr)) s.lowLight = false
             tvResolution.text = s.resolution
             tvFps.text = "${s.fps} FPS"
             applyAutoProfile()
-        }
-
-        if (!caps.supportedWb.contains(cameraManager.currentWbMode)) {
-            cameraManager.currentWbMode = CaptureRequest.CONTROL_AWB_MODE_AUTO
-            tvWbValue.text = activity.getString(R.string.wb_auto)
-            callback?.onWbOrFilterChanged()
-            Log.d("UiController", "AWB mode not supported on this camera, auto adjusted to AUTO")
-        }
-
-        if (!caps.supportedEffects.contains(cameraManager.currentEffectMode)) {
-            cameraManager.currentEffectMode = CaptureRequest.CONTROL_EFFECT_MODE_OFF
-            tvFilterValue.text = activity.getString(R.string.filter_none)
-            callback?.onWbOrFilterChanged()
-            Log.d("UiController", "Filter mode not supported on this camera, auto adjusted to NONE")
-        }
-
-        if (cameraManager.isManualFocus && !caps.supportsManualFocus) {
-            callback?.onResetAutoFocus()
-            Log.d("UiController", "Manual focus not supported on this camera, auto reset to AF")
         }
     }
 

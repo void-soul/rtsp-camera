@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.hardware.camera2.CaptureRequest
 import android.os.BatteryManager
 import android.os.Bundle
 import android.util.Log
@@ -32,10 +31,6 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val STATE_LANGUAGE = "current_language"
-        private const val STATE_WB_MODE = "wb_mode"
-        private const val STATE_EFFECT_MODE = "effect_mode"
-        private const val STATE_IS_MANUAL_FOCUS = "is_manual_focus"
-        private const val STATE_FOCUS_DIST = "focus_distance"
         /** Debug builds only: start streaming right after launch (used by the CI smoke test). */
         const val EXTRA_AUTOSTART = "com.gld.rtsp_camera.AUTOSTART"
     }
@@ -68,10 +63,6 @@ class MainActivity : AppCompatActivity() {
 
         if (savedInstanceState != null) {
             currentLanguage = savedInstanceState.getString(STATE_LANGUAGE, currentLanguage)
-            cameraManager.currentWbMode = savedInstanceState.getInt(STATE_WB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-            cameraManager.currentEffectMode = savedInstanceState.getInt(STATE_EFFECT_MODE, CaptureRequest.CONTROL_EFFECT_MODE_OFF)
-            cameraManager.isManualFocus = savedInstanceState.getBoolean(STATE_IS_MANUAL_FOCUS, false)
-            cameraManager.currentFocusDistance = savedInstanceState.getFloat(STATE_FOCUS_DIST, 0f)
         }
 
         initViews()
@@ -84,10 +75,6 @@ class MainActivity : AppCompatActivity() {
     override fun onSaveInstanceState(out: Bundle) {
         super.onSaveInstanceState(out)
         out.putString(STATE_LANGUAGE, currentLanguage ?: settingsManager.language)
-        out.putInt(STATE_WB_MODE, cameraManager.currentWbMode)
-        out.putInt(STATE_EFFECT_MODE, cameraManager.currentEffectMode)
-        out.putBoolean(STATE_IS_MANUAL_FOCUS, cameraManager.isManualFocus)
-        out.putFloat(STATE_FOCUS_DIST, cameraManager.currentFocusDistance)
     }
 
     override fun onResume() {
@@ -144,6 +131,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        cameraManager.flushControls()
         stopPerfMonitor()
         uiController.sampleHorizon(false)
         super.onPause()

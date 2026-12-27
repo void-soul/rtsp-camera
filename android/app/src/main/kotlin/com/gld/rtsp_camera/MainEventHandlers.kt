@@ -21,7 +21,10 @@ class MainEventHandlers(
                 uiController.updatePreviewState()
             }
 
-            override fun onLensChanged() = uiController.updateLensLabel()
+            override fun onLensChanged() {
+                uiController.updateLensLabel()
+                uiController.updateCameraControls()
+            }
 
             override fun onCameraControlFailed() {
                 uiController.deactivateDial()
@@ -114,9 +117,9 @@ class MainEventHandlers(
                 Log.d("MainEventHandlers", "Codec changed to: $codec")
             }
             override fun getActiveCodec(): String = streamManager.getActiveCodecName()
-            override fun onWbOrFilterChanged() { cameraManager.applyCamera2Options(); uiController.updateTogglesUI() }
-            override fun onFocusDialChanged(distance: Float) { cameraManager.applyCamera2Options() }
-            override fun onResetAutoFocus() { cameraManager.isManualFocus = false; cameraManager.currentFocusDistance = 0.0f; uiController.tvFocusValue.text = "AF"; cameraManager.applyCamera2Options() }
+            override fun onWbOrFilterChanged() { cameraManager.applyCamera2Options(); uiController.updateCameraControls() }
+            override fun onFocusDialChanged(distance: Float) { cameraManager.setFocus(distance) }
+            override fun onResetAutoFocus() { cameraManager.setFocus(null); uiController.updateCameraControls() }
             override fun isStreaming(): Boolean = streamManager.isStreaming()
             override fun isStarting(): Boolean = streamManager.isStarting()
             override fun updateEncoderBitrate() { streamManager.updateBitrate() }

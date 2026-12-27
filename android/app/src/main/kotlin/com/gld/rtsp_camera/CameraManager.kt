@@ -42,10 +42,15 @@ internal class LensRequest<T>(initial: T) {
     fun isCurrent(id: Long): Boolean = revision == id
 }
 
-internal class LensControls {
-    val zoom = LensRequest(1f)
-    val exposure = LensRequest(0)
+internal class LensControls(initial: LensSettings = LensSettings()) {
+    val zoom = LensRequest(initial.zoom)
+    val exposure = LensRequest(initial.ev)
     val torch = LensRequest(false)
+    var focus = initial.focus
+    var wb = initial.wb
+    var effect = initial.effect
+
+    fun snapshot() = LensSettings(zoom.value, exposure.value, focus, wb, effect)
 }
 
 class CameraManager(
@@ -72,7 +77,7 @@ class CameraManager(
         private set
     private val cameraSelector get() = selectedLens?.selector ?: CameraSelector.DEFAULT_BACK_CAMERA
     private val lenses = mutableMapOf<String, LensControls>()
-    private val controls get() = lenses.getOrPut(selectedLens?.key.orEmpty()) { LensControls() }
+    private var controls = LensControls()
     private val debug = activity.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
     private val main = Handler(Looper.getMainLooper())
     private var previousLens: CameraLens? = null
@@ -83,10 +88,46 @@ class CameraManager(
     val zoomRatio get() = controls.zoom.value
     val exposureIndex get() = controls.exposure.value
     val isTorchOn get() = camera != null && controls.torch.value
-    var isManualFocus = false
-    var currentFocusDistance = 0.0f
-    var currentWbMode = CaptureRequest.CONTROL_AWB_MODE_AUTO
-    var currentEffectMode = CaptureRequest.CONTROL_EFFECT_MODE_OFF
+    val isManualFocus get() = controls.focus != null
+    val currentFocusDistance get() = controls.focus ?: 0f
+    val currentWbMode get() = controls.wb
+    val currentEffectMode get() = controls.effect
+
+    private var dirty = false
+    private val saveDial = Runnable { flushControls() }
+
+    private fun saveControls(dial: Boolean = false) {
+        if (selectedLens == null) return
+        dirty = true
+        main.removeCallbacks(saveDial)
+        if (dial) main.postDelayed(saveDial, 150) else flushControls()
+    }
+
+    fun flushControls() {
+        if (!dirty) return
+        main.removeCallbacks(saveDial)
+        selectedLens?.let { settingsManager.saveControls(it.key, controls.snapshot()) }
+        dirty = false
+    }
+
+    fun setFocus(distance: Float?) {
+        if (changingLens || camCaps?.supportsManualFocus != true) return
+        controls.focus = distance
+        saveControls(dial = distance != null)
+        applyCamera2Options()
+    }
+
+    fun setWhiteBalance(mode: Int) {
+        if (changingLens || camCaps?.supportedWb?.contains(mode) != true) return
+        controls.wb = mode
+        saveControls()
+    }
+
+    fun setFilter(mode: Int) {
+        if (changingLens || camCaps?.supportedEffects?.contains(mode) != true) return
+        controls.effect = mode
+        saveControls()
+    }
 
     @Volatile var isStreaming = false
     var encoderInputEnabled = false
@@ -372,10 +413,12 @@ class CameraManager(
     }
 
     private fun useLens(lens: CameraLens) {
+        flushControls()
         selectedLens = lens
+        settingsManager.useImageLens(lens)
+        controls = lenses.getOrPut(lens.key) { LensControls(settingsManager.loadControls(lens)) }
         activePhysical = null
         camCaps = lens.caps
-        lens.logicalZoom?.let { controls.zoom.replace(it) }
     }
 
     internal fun canSelect(lens: CameraLens): Boolean {
@@ -389,7 +432,11 @@ class CameraManager(
     internal fun selectLens(lens: CameraLens) {
         if (changingLens || lens !in lensOptions || !canSelect(lens)) return
         if (selectedLens == lens) {
-            if (lens.logicalZoom != null && activePhysical != lens) setZoom(lens.logicalZoom)
+            if (lens.logicalZoom != null && activePhysical != lens) {
+                setZoom(lens.logicalZoom)
+                saveControls()
+                callback?.onCameraBindingChanged()
+            }
             return
         }
         val old = selectedLens ?: return
@@ -499,8 +546,6 @@ class CameraManager(
     private fun onBound(bound: Camera) {
         camera = bound
         val caps = selectedLens?.caps ?: CameraCapabilities.fromCameraInfo(bound.cameraInfo)
-        currentFocusDistance = currentFocusDistance.coerceIn(0f, caps.maxDiopters)
-        if (!caps.supportsManualFocus) isManualFocus = false
         camCaps = caps
         // CameraX resets these controls when the last use case is unbound.
         if (zoomRatio != 1f) setZoom(zoomRatio)
@@ -511,32 +556,42 @@ class CameraManager(
         applyCamera2Options()
     }
 
-    // A free zoom gesture leaves the optical preset on devices using a logical stream.
+    // Keep each logical preset through digital zoom. Crossing into another optical range selects Auto.
     fun dialZoom(ratio: Float) {
         if (changingLens) return
         val lens = selectedLens ?: return
-        if (lens.logicalZoom != null && ratio != zoomRatio) {
+        if (lens.logicalZoom != null && !lens.ownsZoom(ratio, lensOptions)) {
             val auto = lensOptions.firstOrNull { it.logicalId == lens.logicalId && it.physicalId == null } ?: return
             val active = activePhysical
-            val ev = exposureIndex
-            val light = isTorchOn
             useLens(auto)
             activePhysical = active
-            controls.exposure.replace(ev)
-            controls.torch.replace(light)
             settingsManager.selectedLens = auto.key
+            setExposure(exposureIndex)
+            if (auto.caps.hasFlash) setTorch(controls.torch.value)
+            applyCamera2Options()
             callback?.onLensChanged()
         }
         setZoom(ratio)
+        saveControls(dial = true)
     }
 
     private fun setZoom(ratio: Float) {
         val caps = camCaps ?: return
         val value = ratio.coerceIn(caps.minZoom, caps.maxZoom)
+        if (camera == null) {
+            controls.zoom.replace(value)
+            return
+        }
         submit(controls.zoom, value, { it.setZoomRatio(value) }, { it.zoomState.value?.zoomRatio ?: 1f })
     }
 
-    fun setExposure(index: Int) {
+    fun dialExposure(index: Int) {
+        if (changingLens) return
+        setExposure(index)
+        saveControls(dial = true)
+    }
+
+    private fun setExposure(index: Int) {
         val caps = camCaps ?: return
         val value = index.coerceIn(caps.minEv, caps.maxEv)
         submit(controls.exposure, value, { it.setExposureCompensationIndex(value) },
@@ -553,9 +608,10 @@ class CameraManager(
                            send: (CameraControl) -> ListenableFuture<*>, read: (CameraInfo) -> T) {
         val current = camera ?: return
         val generation = binding
+        val owner = controls
         val id = setting.replace(value)
         fun failed(error: Exception) {
-            if (generation != binding || current !== camera || !setting.isCurrent(id)) return
+            if (owner !== controls || generation != binding || current !== camera || !setting.isCurrent(id)) return
             // Lifecycle stop can cancel pending controls and reset the reported values.
             if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
             Log.w("CameraManager", "Camera control failed", error)
@@ -599,9 +655,10 @@ class CameraManager(
             val boost = sm.lowLight && caps.boost && sm.fps <= 30 && !sm.hdr && speed == 0
             if (boostActive != boost) {
                 boostActive = boost
+                val owner = controls
                 val pending = cam.cameraControl.enableLowLightBoostAsync(boost)
                 pending.addListener({
-                    if (cam === camera && boostActive == boost) try { pending.get() } catch (e: Exception) {
+                    if (owner === controls && cam === camera && boostActive == boost) try { pending.get() } catch (e: Exception) {
                         Log.w("CameraManager", "Low-light mode unavailable", e)
                         boostActive = false
                         sm.lowLight = false

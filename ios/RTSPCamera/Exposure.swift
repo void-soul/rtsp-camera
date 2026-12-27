@@ -1,6 +1,6 @@
 import Foundation
 
-enum CameraExposure: Equatable {
+enum CameraExposure: Equatable, Codable {
     case auto, lowLight
     case motion(Int) // Longest permitted auto exposure, in reciprocal seconds.
     case fixed(Int)  // Exposure duration and ISO are both locked.
@@ -36,7 +36,7 @@ struct ExposureLimits {
         switch mode {
         case .auto, .lowLight: return auto
         case let .fixed(speed), let .motion(speed):
-            guard speed > 0, shortest.isFinite, longest.isFinite, shortest > 0 else { return false }
+            guard speed > 0, speed <= Int(Int32.max), shortest.isFinite, longest.isFinite, shortest > 0 else { return false }
             let duration = 1 / Double(speed)
             guard duration >= shortest && duration <= longest else { return false }
             if case .motion = mode { return auto }
