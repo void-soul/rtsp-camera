@@ -5,6 +5,8 @@ A cross-platform native RTSP camera streaming app that turns your phone into a h
 - **Android** — Kotlin, `com.gld.rtsp_camera`
 - **iOS** — Swift, `RTSPCamera`
 
+[HTTP API · 相机控制与多机校时](API.md) · [RTP timestamps and synchronization](ios/SYNC.md#收流端约定)
+
 ## Highlights
 
 - **Fully native** — Kotlin on Android and Swift on iOS, with reusable buffers for encoded media.
