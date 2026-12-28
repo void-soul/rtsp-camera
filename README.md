@@ -40,6 +40,7 @@ A cross-platform native RTSP camera streaming app that turns your phone into a h
 - **GOP control** — Adjustable keyframe interval (1–120 frames)
 - **Dynamic bitrate** — 1–60 Mbps, adjustable mid-stream without restart
 - **Recommended profiles** — Endurance, Balanced and Sports select codec, bitrate, GOP and queue for the chosen size and frame rate
+- **Camera discovery** — [GET /v1/capabilities](API.md#一次查询所有镜头能力) lists all lenses, bilingual names, exposure controls and frame rates by resolution, codec and HDR mode without switching inputs.
 - **Remote streaming** — [GET and PUT /v1/stream](API.md#推流启停和参数) list supported formats, start or stop the RTSP server, and adjust FPS, bitrate, GOP and adaptive bitrate. Stop streaming before changing resolution. Keep the app in the foreground on a trusted LAN.
 - **Remote camera controls** — Query lens IDs and capabilities, switch lenses and adjust zoom, focus or white balance via [GET and PUT /v1/camera](ios/SYNC.md#远程相机控制). Use the unauthenticated HTTP service on port 9124 only on a trusted LAN.
 - **Clock interface for multi-camera setups** — A PC sets the time or NTP server of each phone over HTTP; frames then carry their capture time

@@ -6,6 +6,7 @@ import org.json.JSONObject
 
 /** Apply one control at a time, since switching lenses restores its own saved controls. */
 internal sealed class CameraCommand {
+    object Capabilities : CameraCommand()
     object Snapshot : CameraCommand()
     data class Stream(val update: StreamUpdate? = null) : CameraCommand()
     data class Lens(val id: String) : CameraCommand()
@@ -47,7 +48,9 @@ internal sealed class CameraCommand {
     }
 }
 
-internal data class CameraReply(val code: String, val body: String = "{}") {
+internal data class CameraReply(
+    val code: String, val body: String = "{}", val capabilities: CapabilityResponse? = null
+) {
     companion object {
         val busy = CameraReply("409 Conflict")
         val unsupported = CameraReply("422 Unprocessable Entity")
@@ -55,19 +58,20 @@ internal data class CameraReply(val code: String, val body: String = "{}") {
     }
 }
 
+internal val whiteBalances = mapOf(
+    "AUTO" to CaptureRequest.CONTROL_AWB_MODE_AUTO,
+    "CLOUDY" to CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT,
+    "DAYLIGHT" to CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT,
+    "FLUORESCENT" to CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT,
+    "INCANDESCENT" to CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT
+)
+
 /** Called only from the main thread, just like the controls in UiController. */
 internal class RemoteCameraControl(
     private val camera: CameraManager, private val ui: UiController, private val stream: StreamControl
 ) {
-    private val whiteBalances = mapOf(
-        "AUTO" to CaptureRequest.CONTROL_AWB_MODE_AUTO,
-        "CLOUDY" to CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT,
-        "DAYLIGHT" to CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT,
-        "FLUORESCENT" to CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT,
-        "INCANDESCENT" to CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT
-    )
-
     fun handle(command: CameraCommand): CameraReply {
+        if (command == CameraCommand.Capabilities) return stream.capabilities()
         if (command is CameraCommand.Stream) return stream.handle(command.update)
         val caps = camera.getCameraCaps()
         val lens = camera.selectedLens
@@ -106,7 +110,7 @@ internal class RemoteCameraControl(
         if (!ready) return CameraReply.busy
         if (!command.inRange(caps.minZoom, caps.maxZoom)) return CameraReply.unsupported
         when (command) {
-            CameraCommand.Snapshot, is CameraCommand.Stream -> return CameraReply.busy
+            CameraCommand.Capabilities, CameraCommand.Snapshot, is CameraCommand.Stream -> return CameraReply.busy
             is CameraCommand.Lens -> {
                 val target = camera.lensOptions.firstOrNull { it.key == command.id }
                     ?: return CameraReply.unsupported

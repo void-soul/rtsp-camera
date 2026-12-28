@@ -141,7 +141,7 @@ class H264FrameProvider {
         // Grow only while the socket is blocked. No prebuffer or delay in the healthy path.
         setRecoveryWindow(when {
             enabled -> rate * 2
-            sportsTcp && slowWifi -> rate // allow one second for the encoder to respond to backpressure
+            slowWifi -> rate // allow one second for the encoder to respond to backpressure
             sportsTcp -> (rate + 1) / 2
             else -> 0
         })

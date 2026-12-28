@@ -3,7 +3,7 @@ import Foundation
 /// One change per request. A lens change restores its own saved controls asynchronously.
 enum CameraCommand: Equatable {
     case stream(StreamUpdate?)
-    case snapshot, lens(String), zoom(Double), focus(Double?), whiteBalance(String), rotated180(Bool)
+    case capabilities, snapshot, lens(String), zoom(Double), focus(Double?), whiteBalance(String), rotated180(Bool)
 
     // JSONSerialization collapses duplicate keys. Require a single scalar before decoding.
     private static let singleField = try! NSRegularExpression(pattern: #"\A\s*\{\s*"[A-Za-z0-9]+"\s*:\s*(?:"(?:[^"\\\x00-\x1f]|\\.)*"|true|false|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[Ee][+-]?[0-9]+)?)\s*\}\s*\z"#)
@@ -41,9 +41,45 @@ enum CameraCommand: Equatable {
     }
 }
 
+/// One immutable representation per snapshot. Only the serial HTTP queue accesses the packets and rate limit.
+final class CapabilityResponse {
+    let tag = "\"\(UUID().uuidString)\""
+    private let json: Data
+    private var headers: String { "ETag: \(tag)\r\nCache-Control: private, no-cache\r\nConnection: close\r\n\r\n" }
+    private lazy var full = Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(json.count)\r\n\(headers)".utf8) + json
+    private lazy var unchanged = Data("HTTP/1.1 304 Not Modified\r\n\(headers)".utf8)
+
+    private static let limited = Data(("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nCache-Control: no-store\r\n" +
+        "Connection: close\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}").utf8)
+    private let streaming: Bool
+    private var next: UInt64 = 0
+
+    init(_ json: Data, streaming: Bool) {
+        self.json = json
+        self.streaming = streaming
+    }
+
+    func packet(_ lines: [String], now: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Data {
+        for line in lines where line.lowercased().hasPrefix("if-none-match:") {
+            for item in line.dropFirst("if-none-match:".count).split(separator: ",") {
+                let value = item.trimmingCharacters(in: .whitespaces)
+                if value == "*" || value == tag || value == "W/" + tag { return unchanged }
+            }
+        }
+        // Allow a burst of three full downloads, then ten per second during streaming.
+        if streaming {
+            let start = max(next, now)
+            guard start - now <= 200_000_000 else { return Self.limited }
+            next = start + 100_000_000
+        }
+        return full
+    }
+}
+
 struct CameraReply {
     let code: String
     var body = Data("{}".utf8)
+    var capabilities: CapabilityResponse? = nil
 
     static let busy = CameraReply(code: "409 Conflict")
     static let unsupported = CameraReply(code: "422 Unprocessable Entity")
@@ -93,6 +129,22 @@ struct StreamUpdate: Equatable {
         }
         guard !seen.isEmpty, update.streaming == nil || seen.count == 1 else { return nil }
         return update
+    }
+}
+
+struct CapabilityRates {
+    let resolution: String
+    let capture, avc, hevc, hlg: [Int]
+
+    func available(_ codec: String, hdr: Bool) -> [Int] {
+        if hdr { return codec == "h265" ? hlg : [] }
+        return codec == "h265" ? hevc : avc
+    }
+
+    func json(_ codec: String, hdr: Bool) -> [String: Any] {
+        let fps = capture.filter { avc.contains($0) || hevc.contains($0) || hlg.contains($0) }
+        return ["resolution": resolution, "fps": fps, "captureFps": capture,
+                "h264Fps": avc, "h265Fps": hevc, "hlg10Fps": hlg, "availableFps": available(codec, hdr: hdr)]
     }
 }
 
@@ -185,9 +237,15 @@ extension StreamManager {
             ready && camera.canSelect(lens, streaming: isServerRunning)
         }
 
+        if command == .capabilities {
+            guard let catalog = camera.catalog, !camera.lenses.isEmpty else { return .busy }
+            let settings = SettingsManager.shared
+            return catalog.reply(.init(lens: camera.activeLensID, ready: ready, streaming: isServerRunning,
+                resolution: settings.resolution, fps: settings.fps, codec: settings.videoCodec, hdr: camera.hdr))
+        }
         if command == .snapshot {
             let lenses: [[String: Any]] = camera.lenses.map { lens in
-                var info: [String: Any] = ["id": lens.uniqueID, "kind": camera.lensKind(lens),
+                var info: [String: Any] = ["id": lens.uniqueID, "kind": CameraManager.kind(of: lens),
                                            "selectable": selectable(lens)]
                 // On an automatic lens, a zoom request keeps the capture input open.
                 if ready, let active, active.isVirtualDevice,
@@ -231,7 +289,7 @@ extension StreamManager {
             return .unsupported
         }
         switch command {
-        case .snapshot, .stream: return .busy
+        case .capabilities, .snapshot, .stream: return .busy
         case .lens(let id):
             guard let lens = camera.lenses.first(where: { $0.uniqueID == id }), selectable(lens) else {
                 return .unsupported

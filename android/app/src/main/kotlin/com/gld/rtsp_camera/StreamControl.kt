@@ -62,6 +62,19 @@ internal class StreamControl(
     val cameraOpen: Boolean get() =
         camera.getCamera()?.cameraInfo?.cameraState?.value?.type == CameraState.Type.OPEN
 
+    fun capabilities(): CameraReply {
+        val catalog = camera.catalog ?: return CameraReply.busy
+        val lens = camera.selectedLens ?: return CameraReply.busy
+        val active = stream.isStreaming()
+        val codec = if (active) {
+            if (stream.getActiveCodecName() == "H.265") "h265" else "h264"
+        } else s.videoCodec
+        val size = if (active && camera.actualVideoWidth > 0)
+            "${camera.actualVideoWidth}x${camera.actualVideoHeight}" else s.resolution
+        return catalog.reply(CapabilityState(lens.key, controlsReady, active, size, s.fps, codec, s.hdr,
+            !active && s.autoProfile))
+    }
+
     fun handle(patch: StreamUpdate?): CameraReply {
         val active = stream.isStreaming()
         if (patch == null) {

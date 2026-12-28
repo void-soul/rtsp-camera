@@ -955,3 +955,39 @@ func checkStreamUpdates() {
 }
 checkStreamUpdates()
 Swift.print("Stream configuration, lifecycle commands and validation passed")
+
+func checkCapabilityRates() {
+    let rates = CapabilityRates(resolution: "3840x2160", capture: [120, 60, 30, 24],
+                                avc: [30, 24], hevc: [60, 30], hlg: [30])
+    let hdr = rates.json("h265", hdr: true)
+    precondition(hdr["captureFps"] as? [Int] == [120, 60, 30, 24])
+    precondition(hdr["fps"] as? [Int] == [60, 30, 24])
+    precondition(hdr["availableFps"] as? [Int] == [30])
+    precondition(rates.available("h264", hdr: true).isEmpty)
+    precondition(rates.available("h264", hdr: false) == [30, 24])
+    precondition(rates.available("h265", hdr: false) == [60, 30])
+    precondition(JSONSerialization.isValidJSONObject(hdr))
+    precondition(CameraCommand.parse(Data(#"{"capabilities":true}"#.utf8)) == nil)
+}
+checkCapabilityRates()
+Swift.print("Per-lens capability and codec filtering passed")
+
+do {
+    let response = CapabilityResponse(Data("主摄".utf8), streaming: false)
+    let validators = ["if-none-match: \"old\", W/\(response.tag)"]
+    let hit = String(decoding: response.packet(validators), as: UTF8.self)
+    precondition(hit.hasPrefix("HTTP/1.1 304 ") && hit.hasSuffix("\r\n\r\n"))
+    let full = response.packet([])
+    precondition(String(decoding: full, as: UTF8.self).contains("Content-Length: 6\r\n"))
+    precondition(response.packet(["If-None-Match: \"old\""]) == full)
+    let changed = CapabilityResponse(Data("长焦".utf8), streaming: true)
+    precondition(String(decoding: changed.packet(validators), as: UTF8.self).hasPrefix("HTTP/1.1 200 "))
+
+    let live = CapabilityResponse(Data("{}".utf8), streaming: true)
+    for _ in 0..<12 { precondition(response.packet([], now: 0) == full) }
+    let ok = live.packet([], now: 0)
+    for _ in 0..<2 { precondition(live.packet([], now: 0) == ok) }
+    precondition(String(decoding: live.packet([], now: 99_999_999), as: UTF8.self).hasPrefix("HTTP/1.1 429 "))
+    precondition(String(decoding: live.packet(["If-None-Match: *"], now: 99_999_999), as: UTF8.self).hasPrefix("HTTP/1.1 304 "))
+    precondition(live.packet([], now: 100_000_000) == ok)
+}

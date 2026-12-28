@@ -43,7 +43,10 @@ internal data class CameraLens(
     val kind: LensKind,
     val caps: CameraCapabilities,
     val mm: Double?,
-    val logicalZoom: Float? = null
+    val logicalZoom: Float? = null,
+    val position: String = "back",
+    val focalMm: Float? = null,
+    val evStep: Float? = null
 ) {
     val pinned get() = physicalId != null && logicalZoom == null
     val key = if (physicalId == null) logicalId else "$logicalId/$physicalId"
@@ -75,6 +78,9 @@ internal data class CameraLens(
                 val logical = runCatching { manager.getCameraCharacteristics(id) }.getOrNull()
                 val mm = runCatching { equivalent(logical) }.getOrNull()
                 val back = info.lensFacing == CameraSelector.LENS_FACING_BACK
+                val step = info.exposureState.exposureCompensationStep.toFloat().takeIf { it.isFinite() && it > 0 }
+                fun focalMm(c: C?) = c?.get(C.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+                    ?.takeIf { it.isFinite() && it > 0 }
                 val physical = if (back && Build.VERSION.SDK_INT >= 28 && logical != null)
                     logical.physicalCameraIds.sorted().mapNotNull { pid ->
                         runCatching {
@@ -95,7 +101,7 @@ internal data class CameraLens(
                             } else null
                             val effective = if (zoom == null) caps else base.copy(
                                 durations = caps.durations, supportedFps = caps.supportedFps, hlg = caps.hlg)
-                            CameraLens(id, pid, selector, role, effective, focal, zoom)
+                            CameraLens(id, pid, selector, role, effective, focal, zoom, focalMm = focalMm(raw), evStep = step)
                         }.onFailure { Log.w("CameraLens", "Unavailable physical camera $pid", it) }.getOrNull()
                     } else emptyList()
                 val kind = when {
@@ -104,7 +110,9 @@ internal data class CameraLens(
                     physical.isNotEmpty() || info.isLogicalMultiCameraSupported -> LensKind.AUTO
                     else -> LensPolicy.classify(mm, null)
                 }
-                result.add(CameraLens(id, null, selector, kind, base, mm))
+                val position = if (back) "back" else if (kind == LensKind.FRONT) "front" else "other"
+                result.add(CameraLens(id, null, selector, kind, base, mm, position = position,
+                    focalMm = if (kind == LensKind.AUTO) null else focalMm(logical), evStep = step))
                 result.addAll(physical)
             }
             return result.sortedBy { it.kind.ordinal }

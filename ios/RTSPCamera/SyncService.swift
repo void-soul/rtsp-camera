@@ -376,6 +376,9 @@ private final class ClockWorker {
             let code: String
             var body = Data("{}".utf8)
             switch lines.first {
+            case "GET /v1/capabilities HTTP/1.1":
+                self.camera(.capabilities, to: c, lines: lines)
+                return
             case "GET /v1/stream HTTP/1.1":
                 self.camera(.stream(nil), to: c)
                 return
@@ -427,7 +430,7 @@ private final class ClockWorker {
         }
     }
 
-    private func camera(_ command: CameraCommand, to c: NWConnection) {
+    private func camera(_ command: CameraCommand, to c: NWConnection, lines: [String] = []) {
         let deadline = DispatchTime.now() + 1
         DispatchQueue.main.async { [weak self, weak c] in
             guard let self, let c else { return }
@@ -435,7 +438,11 @@ private final class ClockWorker {
                 ? (SyncService.shared.cameraHandler?(command) ?? .busy) : .busy
             self.queue.async {
                 guard self.running, self.clients[ObjectIdentifier(c)] === c else { return }
-                self.respond(result.code, result.body, to: c)
+                if let capabilities = result.capabilities {
+                    self.reply(capabilities.packet(lines), to: c)
+                } else {
+                    self.respond(result.code, result.body, to: c)
+                }
             }
         }
     }

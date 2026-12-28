@@ -69,6 +69,10 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         return 0
     }
 
+    static func isSDR(_ format: AVCaptureDevice.Format) -> Bool {
+        CMFormatDescriptionGetMediaSubType(format.formatDescription) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    }
+
     static func isHLG(_ f: AVCaptureDevice.Format) -> Bool {
         CMFormatDescriptionGetMediaSubType(f.formatDescription) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange &&
             f.supportedColorSpaces.contains(.HLG_BT2020)
@@ -115,7 +119,9 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         return physical
     }()
 
-    func lensKind(_ device: AVCaptureDevice) -> String {
+    private(set) var catalog: CapabilityCatalog?
+
+    static func kind(of device: AVCaptureDevice) -> String {
         if device.position == .front { return "front" }
         if device.isVirtualDevice { return "auto" }
         switch device.deviceType {
@@ -126,7 +132,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     }
 
     func lensName(_ device: AVCaptureDevice) -> LocalizedMessage {
-        LocalizedMessage("lens_" + lensKind(device))
+        LocalizedMessage("lens_" + Self.kind(of: device))
     }
 
     private var primaryObservation: NSKeyValueObservation?
@@ -191,6 +197,10 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         sessionQueue.async {
             let devices = self.sessionLenses
             DispatchQueue.main.async { self.lenses = devices }
+            DispatchQueue.global(qos: .utility).async {
+                let catalog = CapabilityCatalog(devices)
+                DispatchQueue.main.async { self.catalog = catalog }
+            }
         }
     }
 
@@ -548,7 +558,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private func streamFormat(_ device: AVCaptureDevice, width: Int, height: Int, fps: Int) -> AVCaptureDevice.Format? {
         device.formats.first {
             CameraCapabilities.matches($0, width: width, height: height, fps: fps) &&
-                (hdr ? Self.isHLG($0) : CMFormatDescriptionGetMediaSubType($0.formatDescription) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+                (hdr ? Self.isHLG($0) : Self.isSDR($0))
         }
     }
 

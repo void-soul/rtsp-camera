@@ -163,3 +163,157 @@ class CameraCapabilities {
         resolvedResolutions.first { $0.resolutionKey == key } ?? defaultResolution
     }
 }
+
+#if os(iOS)
+import VideoToolbox
+import UIKit
+
+/// A read-only snapshot built off the capture queues. Never create an input or a
+/// compression session to probe inactive cameras while another camera is live.
+final class CapabilityCatalog {
+    struct State: Equatable {
+        let lens: String
+        let ready, streaming: Bool
+        let resolution: String
+        let fps: Int
+        let codec: String
+        let hdr: Bool
+    }
+
+    private struct Entry {
+        let info: [String: Any]
+        let formats: [CapabilityRates]
+    }
+    private let entries: [Entry]
+    private let model: String
+    private var cached: (State, CameraReply)?
+
+    init(_ devices: [AVCaptureDevice]) {
+        var system = utsname()
+        uname(&system)
+        model = withUnsafeBytes(of: &system.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        var list: CFArray?
+        VTCopyVideoEncoderList(nil, &list)
+        let codecs = Set((list as? [[String: Any]] ?? []).compactMap {
+            ($0[kVTVideoEncoderList_CodecType as String] as? NSNumber)?.uint32Value
+        })
+        var switches: [String: Double] = [:]
+        if let auto = devices.first(where: { $0.isVirtualDevice }) {
+            let caps = CameraCapabilities(device: auto)
+            let factors = auto.virtualDeviceSwitchOverVideoZoomFactors
+            for (i, lens) in auto.constituentDevices.enumerated() where i <= factors.count {
+                let z = i == 0 ? caps.minZoom : CGFloat(factors[i - 1].doubleValue) * caps.zoomScale
+                if z >= caps.minZoom && z <= caps.maxZoom { switches[lens.uniqueID] = Double(z) }
+            }
+        }
+        let discovered: [Entry] = devices.map { device in
+            let caps = CameraCapabilities(device: device)
+            let kind = CameraManager.kind(of: device)
+            let names: (String, String)
+            switch kind {
+            case "auto": names = ("自动多摄", "Auto")
+            case "front": names = ("前置摄像头", "Front")
+            case "ultra": names = ("超广角", "Ultra Wide")
+            case "tele": names = ("长焦", "Telephoto")
+            default: names = ("后置主摄", "Wide")
+            }
+            let all = device.formats
+            var usable: [AVCaptureDevice.Format] = []
+            let formats = caps.resolvedResolutions.compactMap { size -> CapabilityRates? in
+                let matches = all.filter {
+                    let dim = CMVideoFormatDescriptionGetDimensions($0.formatDescription)
+                    return dim.width == size.width && dim.height == size.height
+                }
+                let sdr = matches.filter { CameraManager.isSDR($0) }
+                let hdr = matches.filter { CameraManager.isHLG($0) }
+                usable += sdr + hdr
+                func rates(_ candidates: [AVCaptureDevice.Format]) -> [Int] {
+                    caps.frameRates(for: size.resolutionKey).filter { rate in
+                        candidates.contains { CameraCapabilities.matches($0, width: size.width, height: size.height, fps: rate) }
+                    }
+                }
+                let normal = rates(sdr), ten = rates(hdr)
+                let capture = caps.frameRates(for: size.resolutionKey).filter { normal.contains($0) || ten.contains($0) }
+                guard !capture.isEmpty else { return nil }
+                let hevc = codecs.contains(kCMVideoCodecType_HEVC)
+                return CapabilityRates(resolution: size.resolutionKey, capture: capture,
+                    avc: codecs.contains(kCMVideoCodecType_H264) ? normal : [],
+                    hevc: hevc ? normal : [], hlg: hevc ? ten : [])
+            }
+            var info: [String: Any] = [
+                "id": device.uniqueID, "kind": kind, "name": names.0, "nameEn": names.1,
+                "position": device.position == .front ? "front" : "back",
+                "minZoom": caps.minZoom, "maxZoom": caps.maxZoom,
+                "manualFocus": caps.manualFocus, "autoFocus": device.isFocusModeSupported(.continuousAutoFocus),
+                "whiteBalances": caps.supportedWbPresets.sorted(), "torch": caps.torch,
+                "hdr": formats.contains { !$0.hlg.isEmpty },
+                "stabilization": usable.contains { $0.isVideoStabilizationModeSupported(.standard) },
+                "lowLightBoost": device.isLowLightBoostSupported, "manualExposure": device.isExposureModeSupported(.custom),
+                "minEV": caps.minEV, "maxEV": caps.maxEV
+            ]
+            info["switchZoom"] = switches[device.uniqueID]
+            if !device.isVirtualDevice {
+                let field = usable.map(\.videoFieldOfView).filter { $0.isFinite && $0 > 0 && $0 < 180 }.max()
+                if let field {
+                    info["horizontalFovDegrees"] = field
+                    info["equivalentFocalLengthMm"] = 18 / tan(Double(field) * .pi / 360)
+                    info["focalLengthEstimated"] = true
+                }
+                #if compiler(>=6.2)
+                if #available(iOS 26, *) {
+                    let mm = device.nominalFocalLengthIn35mmFilm
+                    if mm.isFinite && mm > 0 {
+                        info["equivalentFocalLengthMm"] = mm
+                        info["focalLengthEstimated"] = false
+                    }
+                }
+                #endif
+            }
+            info["minISO"] = usable.map(\.minISO).filter { $0.isFinite && $0 > 0 }.min()
+            info["maxISO"] = usable.map(\.maxISO).filter { $0.isFinite && $0 > 0 }.max()
+            func nanos(_ t: CMTime) -> Int64? {
+                guard t.isNumeric && t.seconds > 0 else { return nil }
+                return CMTimeConvertScale(t, timescale: 1_000_000_000, method: .default).value
+            }
+            info["minExposureNs"] = usable.compactMap { nanos($0.minExposureDuration) }.min()
+            info["maxExposureNs"] = usable.compactMap { nanos($0.maxExposureDuration) }.max()
+            return Entry(info: info, formats: formats)
+        }
+        let wide = discovered.first { $0.info["kind"] as? String == "wide" }
+        let reference = (wide?.info["equivalentFocalLengthMm"] as? NSNumber)?.doubleValue
+        entries = discovered.map { entry in
+            guard let reference, reference > 0, entry.info["position"] as? String == "back",
+                  let mm = entry.info["equivalentFocalLengthMm"] as? NSNumber else { return entry }
+            var info = entry.info
+            info["opticalZoom"] = mm.doubleValue / reference
+            return Entry(info: info, formats: entry.formats)
+        }
+    }
+
+    // Main thread after discovery. Keep only the most recent configuration.
+    func reply(_ state: State) -> CameraReply {
+        if let (key, response) = cached, key == state { return response }
+        let list = entries.map { entry -> [String: Any] in
+            var info = entry.info
+            let matches = entry.formats.contains {
+                $0.resolution == state.resolution && $0.available(state.codec, hdr: state.hdr).contains(state.fps)
+            }
+            info["selectable"] = state.ready && ((!state.streaming && !state.hdr) || matches)
+            info["formats"] = entry.formats.map { $0.json(state.codec, hdr: state.hdr) }
+            return info
+        }
+        let body: [String: Any] = [
+            "cameraID": SyncService.shared.cameraID, "platform": "ios", "model": model,
+            "deviceName": UIDevice.current.model, "osVersion": UIDevice.current.systemVersion,
+            "appVersion": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
+            "lens": state.lens, "ready": state.ready, "streaming": state.streaming,
+            "resolution": state.resolution, "fps": state.fps, "codec": state.codec,
+            "hdr": state.hdr, "lenses": list
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: body) else { return .busy }
+        let reply = CameraReply(code: "200 OK", capabilities: CapabilityResponse(data, streaming: state.streaming))
+        cached = (state, reply)
+        return reply
+    }
+}
+#endif

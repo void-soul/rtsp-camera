@@ -84,6 +84,8 @@ class CameraManager(
 
     internal var lensOptions = emptyList<CameraLens>()
         private set
+    internal var catalog: CapabilityCatalog? = null
+        private set
     internal var selectedLens: CameraLens? = null
         private set
     internal var activePhysical: CameraLens? = null
@@ -265,6 +267,16 @@ class CameraManager(
                 val provider = future.get()
                 cameraProvider = provider
                 lensOptions = CameraLens.discover(activity, provider.availableCameraInfos)
+                val discovered = lensOptions
+                catalog = null
+                val catalogSizes = activity.resources.getStringArray(R.array.resolution_values).toList()
+                cameraExecutor.execute {
+                    val result = runCatching { CapabilityCatalog(activity.applicationContext, discovered, catalogSizes) }
+                        .onFailure { Log.w("CameraLens", "Capability discovery failed", it) }.getOrNull()
+                    main.post {
+                        if (!activity.isDestroyed && lensOptions === discovered) catalog = result
+                    }
+                }
                 val saved = settingsManager.selectedLens
                 val lens = lensOptions.firstOrNull { it.key == saved }
                     ?: lensOptions.firstOrNull() ?: error("No available camera")

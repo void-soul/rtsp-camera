@@ -511,7 +511,7 @@ class StreamManager(
         val recover = wantsRecoveryWindow && healthy
         videoProvider.updateRecoveryWindow(recover, settingsManager.fps,
             sportsTcp = healthy && tcpPlayback && settingsManager.streamMode == StreamMode.SPORTS,
-            slowWifi = slowWifi && settingsManager.adaptiveBitrate)
+            slowWifi = healthy && tcpPlayback && slowWifi && settingsManager.adaptiveBitrate)
         audioProvider.limit = if (recover) 87 else 12
     }
 

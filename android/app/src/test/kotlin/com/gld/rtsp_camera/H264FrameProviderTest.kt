@@ -513,8 +513,11 @@ class H264FrameProviderTest {
         assertEquals((1..24).toList(), drain())
         provider.updateRecoveryWindow(enabled = false, fps = 60, sportsTcp = true, slowWifi = true)
         assertEquals(60, provider.effectiveCapacity())
-        provider.updateRecoveryWindow(enabled = false, fps = 60, slowWifi = true)
-        assertEquals(10, provider.effectiveCapacity())
+        // Even manual mode needs time for adaptive bitrate to react on 2.4 GHz.
+        provider.updateRecoveryWindow(enabled = false, fps = 30, slowWifi = true)
+        assertEquals(30, provider.effectiveCapacity())
+        for (i in 1..18) add(i, i % 5 == 1)
+        assertEquals((1..18).toList(), drain())
         provider.updateRecoveryWindow(enabled = true, fps = 60, sportsTcp = true, slowWifi = true)
         assertEquals(120, provider.effectiveCapacity())
         provider.updateRecoveryWindow(enabled = false, fps = 60)

@@ -19,7 +19,9 @@ import java.util.UUID
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.RejectedExecutionException
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -300,7 +302,10 @@ object SyncService {
         @Volatile var error: String? = null; private set
         @Volatile private var stopped = false
         @Volatile private var listener: ServerSocket? = null
-        private val clients = AtomicInteger(0)
+        // Bound concurrent connections as before, but reuse workers during polling.
+        private val workers = ThreadPoolExecutor(0, 32, 10L, TimeUnit.SECONDS, SynchronousQueue()) { task ->
+            Thread(task, "SyncHttpClient").apply { isDaemon = true }
+        }
 
         fun start() {
             Thread({
@@ -328,23 +333,23 @@ object SyncService {
 
         fun stop() {
             stopped = true
+            workers.shutdown()
             try { listener?.close() } catch (_: Exception) {}
         }
 
         private fun accept(client: Socket) {
             val address = client.inetAddress
-            if (address !is Inet4Address || !isLocal(address.hostAddress ?: "") || clients.get() >= 32) {
+            if (address !is Inet4Address || !isLocal(address.hostAddress ?: "")) {
                 try { client.close() } catch (_: Exception) {}
                 return
             }
-            clients.incrementAndGet()
-            Thread({
-                try { serve(client, address.hostAddress ?: "") } catch (_: Exception) {
-                } finally {
-                    try { client.close() } catch (_: Exception) {}
-                    clients.decrementAndGet()
+            try {
+                workers.execute {
+                    try { client.use { serve(it, address.hostAddress ?: "") } } catch (_: Exception) {}
                 }
-            }, "SyncHttpClient").apply { isDaemon = true }.start()
+            } catch (_: RejectedExecutionException) {
+                try { client.close() } catch (_: Exception) {}
+            }
         }
 
         // Wait only on this socket's worker. Expired requests must not mutate a later session.
@@ -383,16 +388,21 @@ object SyncService {
             var body = "{}"
             val code = when (request.line) {
                 "GET /v1/status HTTP/1.1" -> { body = status().toJson(); "200 OK" }
-                "GET /v1/camera HTTP/1.1", ControlRequest.PUT_CAMERA,
+                "GET /v1/capabilities HTTP/1.1", "GET /v1/camera HTTP/1.1", ControlRequest.PUT_CAMERA,
                 "GET /v1/stream HTTP/1.1", ControlRequest.PUT_STREAM -> {
                     val command = when (request.line) {
                         ControlRequest.PUT_CAMERA -> request.body?.let { CameraCommand.parse(it) }
                         ControlRequest.PUT_STREAM -> request.body?.let { StreamUpdate.parse(it) }?.let { CameraCommand.Stream(it) }
+                        "GET /v1/capabilities HTTP/1.1" -> CameraCommand.Capabilities
                         "GET /v1/stream HTTP/1.1" -> CameraCommand.Stream()
                         else -> CameraCommand.Snapshot
                     }
                     if (command == null) "400 Bad Request" else {
                         val reply = camera(command, deadline)
+                        reply.capabilities?.let {
+                            client.getOutputStream().write(it.packet(request.validators))
+                            return
+                        }
                         body = reply.body
                         reply.code
                     }
@@ -413,7 +423,7 @@ object SyncService {
 }
 
 /** A parsed HTTP control request. [body] is null when a PUT has no usable body. */
-class ControlRequest(val line: String, val body: ByteArray?) {
+class ControlRequest(val line: String, val body: ByteArray?, val validators: List<String> = emptyList()) {
     companion object {
         const val MAX_BYTES = 4096
         const val PUT_STREAM = "PUT /v1/stream HTTP/1.1"
@@ -434,6 +444,9 @@ class ControlRequest(val line: String, val body: ByteArray?) {
             val lines = String(data, 0, end, Charsets.ISO_8859_1).split("\r\n")
             fun header(name: String) = lines.drop(1).filter { it.startsWith("$name:", ignoreCase = true) }
                 .map { it.substring(name.length + 1).trim() }
+            if (lines[0] == "GET /v1/capabilities HTTP/1.1") {
+                return ControlRequest(lines[0], null, header("If-None-Match"))
+            }
             if (lines[0] != PUT_NTP && lines[0] != PUT_TIME && lines[0] != PUT_CAMERA && lines[0] != PUT_STREAM) return ControlRequest(lines[0], null)
 
             val start = end + 4
