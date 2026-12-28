@@ -41,15 +41,12 @@ class SettingsManager(context: Context) {
 
     var gop: Int
         get() = try {
-            val v = prefs.getString("gop", "30")?.toInt() ?: 30
-            // 兼容旧版本：旧版以秒存储(如2表示2秒)，新版以帧数存储(1-120)
-            // 旧版典型值: 2,3 等(秒)，新版典型值: 1,5,10,15,...,120
-            // 若值<=10且不是5的倍数(即1除外)，视为旧版秒数，按30fps换算
-            if (v in 2..10 && v != 5 && v != 10) v * 30 else v
+            val value = prefs.getString("gop", "30")?.toIntOrNull() ?: 30
+            gopFrames(value, prefs.getBoolean("gop_frames", false))
         } catch (e: Exception) {
             prefs.getInt("gop", 30)
         }
-        set(value) = prefs.edit().putString("gop", value.toString()).apply()
+        set(value) = prefs.edit().putString("gop", value.toString()).putBoolean("gop_frames", true).apply()
 
     var queueCapacity: Int
         get() = try {
@@ -184,6 +181,11 @@ class SettingsManager(context: Context) {
     } catch(e: Exception) { 1 }
 
     companion object {
+        // Legacy builds stored short intervals in seconds. New writes explicitly
+        // use frames so an API value such as 3 survives a restart unchanged.
+        internal fun gopFrames(value: Int, inFrames: Boolean) =
+            if (!inFrames && value in 2..9 && value != 5) value * 30 else value
+
         internal fun bitrateMbps(saved: Any?, fallback: Int = 10): Int {
             val rate = saved?.toString()?.toIntOrNull() ?: return fallback
             return when {

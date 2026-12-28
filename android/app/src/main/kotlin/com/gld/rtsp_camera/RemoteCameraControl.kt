@@ -1,13 +1,13 @@
 package com.gld.rtsp_camera
 
 import android.hardware.camera2.CaptureRequest
-import androidx.camera.core.CameraState
 import org.json.JSONArray
 import org.json.JSONObject
 
 /** Apply one control at a time, since switching lenses restores its own saved controls. */
 internal sealed class CameraCommand {
     object Snapshot : CameraCommand()
+    data class Stream(val update: StreamUpdate? = null) : CameraCommand()
     data class Lens(val id: String) : CameraCommand()
     data class Zoom(val ratio: Double) : CameraCommand()
     data class Focus(val position: Double?) : CameraCommand()
@@ -56,7 +56,9 @@ internal data class CameraReply(val code: String, val body: String = "{}") {
 }
 
 /** Called only from the main thread, just like the controls in UiController. */
-internal class RemoteCameraControl(private val camera: CameraManager, private val ui: UiController) {
+internal class RemoteCameraControl(
+    private val camera: CameraManager, private val ui: UiController, private val stream: StreamControl
+) {
     private val whiteBalances = mapOf(
         "AUTO" to CaptureRequest.CONTROL_AWB_MODE_AUTO,
         "CLOUDY" to CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT,
@@ -66,11 +68,10 @@ internal class RemoteCameraControl(private val camera: CameraManager, private va
     )
 
     fun handle(command: CameraCommand): CameraReply {
+        if (command is CameraCommand.Stream) return stream.handle(command.update)
         val caps = camera.getCameraCaps()
         val lens = camera.selectedLens
-        val ready = lens != null && caps != null &&
-            camera.getCamera()?.cameraInfo?.cameraState?.value?.type == CameraState.Type.OPEN &&
-            !camera.changingLens && camera.streamManager?.isStarting() == false
+        val ready = lens != null && caps != null && stream.controlsReady
         val manual = caps?.supportsManualFocus == true && caps.maxDiopters > 0f
         if (command == CameraCommand.Snapshot) {
             val lenses = JSONArray()
@@ -88,7 +89,7 @@ internal class RemoteCameraControl(private val camera: CameraManager, private va
                 .put("switching", camera.changingLens).put("lens", lens?.key ?: "").put("lenses", lenses)
             if (ready) {
                 val physical = camera.activePhysical ?: lens.takeUnless { it.kind == LensKind.AUTO }
-                state.put("physicalLens", physical?.key)
+                state.put("physicalLens", physical?.key?.takeIf { stream.cameraOpen })
                     .put("zoom", camera.zoomRatio).put("minZoom", caps.minZoom).put("maxZoom", caps.maxZoom)
                     .put("manualFocusSupported", manual).put("autoFocusSupported", caps.supportsAutoFocus)
                     .put("focus", when {
@@ -105,7 +106,7 @@ internal class RemoteCameraControl(private val camera: CameraManager, private va
         if (!ready) return CameraReply.busy
         if (!command.inRange(caps.minZoom, caps.maxZoom)) return CameraReply.unsupported
         when (command) {
-            CameraCommand.Snapshot -> return CameraReply.busy
+            CameraCommand.Snapshot, is CameraCommand.Stream -> return CameraReply.busy
             is CameraCommand.Lens -> {
                 val target = camera.lensOptions.firstOrNull { it.key == command.id }
                     ?: return CameraReply.unsupported
@@ -133,6 +134,8 @@ internal class RemoteCameraControl(private val camera: CameraManager, private va
             }
             is CameraCommand.Rotated180 -> return CameraReply.unsupported
         }
+        // HTTP updates are discrete, unlike continuous dial gestures.
+        camera.flushControls()
         ui.deactivateDial()
         ui.updateCameraControls()
         ui.updateLensLabel()

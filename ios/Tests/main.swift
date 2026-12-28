@@ -931,3 +931,27 @@ func checkCameraCommands() {
 }
 checkCameraCommands()
 Swift.print("Remote camera controls and command validation passed")
+
+func checkStreamUpdates() {
+    func parse(_ text: String) -> StreamUpdate? { StreamUpdate.parse(Data(text.utf8)) }
+    precondition(parse(#"{"streaming":true}"#) == StreamUpdate(streaming: true))
+    precondition(parse(#"{"streaming":false}"#) == StreamUpdate(streaming: false))
+    let batch = parse(#" { "gop" : 3, "fps":60, "resolution":"1920x1080", "adaptiveBitrate":false,"bitrate":25 } "#)
+    precondition(batch == StreamUpdate(resolution: "1920x1080", fps: 60, bitrate: 25, gop: 3, adaptiveBitrate: false))
+    precondition(parse(#"{"fps":30}"#)?.manual == false)
+    precondition(parse(#"{"adaptiveBitrate":true}"#)?.manual == true)
+    for text in ["{}", "[]", #"{"fps":30,}"#, #"{"fps":"30"}"#, #"{"fps":1e2}"#,
+                 #"{"fps":30,"fps":60}"#, #"{"streaming":true,"gop":1}"#, #"{"unknown":1}"#,
+                 #"{"streaming":1}"#, #"{"bitrate":01}"#, #"{"resolution":"4K"}"#,
+                 #"{"fps":true}"#, #"{"gop":null}"#, #"{"gop":2147483648}"#] {
+        precondition(parse(text) == nil, text)
+    }
+    for text in [#"{"bitrate":1,"gop":120}"#, #"{"bitrate":60,"gop":1}"#] {
+        precondition(parse(text)?.valid == true, text)
+    }
+    for text in [#"{"bitrate":0}"#, #"{"bitrate":61}"#, #"{"gop":0}"#, #"{"fps":-1}"#, #"{"bitrate":26,"gop":121}"#] {
+        precondition(parse(text)?.valid == false, text)
+    }
+}
+checkStreamUpdates()
+Swift.print("Stream configuration, lifecycle commands and validation passed")

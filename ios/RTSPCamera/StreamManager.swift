@@ -10,6 +10,8 @@ class StreamManager: NSObject, ObservableObject {
     static let shared = StreamManager()
 
     @Published private(set) var isStopping = false
+    @Published var remoteSettingsRevision = 0
+    private(set) var listening = false
     @Published var isServerRunning = false
     @Published var isClientConnected = false
     @Published var clientIp: String?
@@ -130,13 +132,13 @@ class StreamManager: NSObject, ObservableObject {
         }
     }
     
-    func applyCaptureSettings() {
+    func applyCaptureSettings(resetNetwork: Bool = false) {
         let s = SettingsManager.shared
         s.fps = cameraManager.cameraCaps.validatedFPS(s.fps, for: s.resolution)
         let reset = s.applyRecommendation(hdr: cameraManager.hdr)
         cameraManager.configureSession(width: s.getWidth(), height: s.getHeight(),
                                        fps: s.fps, audioEnabled: isServerRunning && s.audioEnabled, streaming: isServerRunning)
-        applyEncoderSettings(resetNetwork: reset)
+        applyEncoderSettings(resetNetwork: reset || resetNetwork)
     }
 
     func applyEncoderSettings(resetNetwork: Bool, wifiStart: Bool = false) {
@@ -208,6 +210,12 @@ class StreamManager: NSObject, ObservableObject {
         guard let server = rtspServer else { return }
         server.bindIP = settings.bindIP
         server.cameraID = SyncService.shared.cameraID
+        server.onListening = { [weak self, weak server] in
+            DispatchQueue.main.async {
+                guard let self, let server, self.rtspServer === server else { return }
+                self.listening = true
+            }
+        }
         server.onFailure = { [weak self, weak server] message in
             DispatchQueue.main.async {
                 guard let self, let server, self.rtspServer === server else { return }
@@ -349,6 +357,7 @@ class StreamManager: NSObject, ObservableObject {
         previewPaused = false
         rtspServer?.stop()
         rtspServer = nil
+        listening = false
         isStopping = true
         isServerRunning = false
         thermalPolicy = ThermalPolicy()

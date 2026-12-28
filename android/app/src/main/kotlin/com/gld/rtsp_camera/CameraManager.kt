@@ -141,13 +141,13 @@ class CameraManager(
         settingsManager.shutter == 0 && camCaps?.sportsScene == true && !settingsManager.lowLight &&
         currentWbMode == CaptureRequest.CONTROL_AWB_MODE_AUTO && !isManualFocus
 
-    fun rates(size: String = settingsManager.resolution): List<Int> {
+    fun rates(size: String = settingsManager.resolution, allowAlternate: Boolean = true): List<Int> {
         val caps = camCaps ?: return emptyList()
         val hevc = if (isStreaming) streamManager?.getActiveCodecName() == "H.265"
             else settingsManager.videoCodec == "h265"
         return caps.rates(size).filter { fps ->
             caps.encoderSupports(size, fps, hevc, settingsManager.hdr) ||
-                (!isStreaming && settingsManager.autoProfile && !settingsManager.hdr &&
+                (allowAlternate && !isStreaming && settingsManager.autoProfile && !settingsManager.hdr &&
                     caps.encoderSupports(size, fps, !hevc))
         }
     }

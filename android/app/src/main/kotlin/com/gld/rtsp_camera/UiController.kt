@@ -298,7 +298,7 @@ class UiController(
         }
     }
 
-    private fun applyAutoProfile() {
+    internal fun applyAutoProfile() {
         val s = settingsManager
         if (!s.autoProfile) return
         val p = profile(s.streamMode)

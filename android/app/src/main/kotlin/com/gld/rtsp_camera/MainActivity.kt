@@ -60,7 +60,8 @@ class MainActivity : AppCompatActivity() {
         streamManager = StreamManager(this, settingsManager, videoProvider, audioProvider, cameraManager)
         cameraManager.streamManager = streamManager
         uiController = UiController(this, cameraManager, settingsManager)
-        cameraControl = RemoteCameraControl(cameraManager, uiController)
+        cameraControl = RemoteCameraControl(cameraManager, uiController,
+            StreamControl(this, settingsManager, cameraManager, streamManager, uiController))
         eventHandlers = MainEventHandlers(this, cameraManager, streamManager, uiController, settingsManager, videoProvider)
 
         if (savedInstanceState != null) {

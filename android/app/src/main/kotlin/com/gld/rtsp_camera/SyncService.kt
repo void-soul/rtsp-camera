@@ -383,9 +383,14 @@ object SyncService {
             var body = "{}"
             val code = when (request.line) {
                 "GET /v1/status HTTP/1.1" -> { body = status().toJson(); "200 OK" }
-                "GET /v1/camera HTTP/1.1", ControlRequest.PUT_CAMERA -> {
-                    val command = if (request.line == ControlRequest.PUT_CAMERA)
-                        request.body?.let { CameraCommand.parse(it) } else CameraCommand.Snapshot
+                "GET /v1/camera HTTP/1.1", ControlRequest.PUT_CAMERA,
+                "GET /v1/stream HTTP/1.1", ControlRequest.PUT_STREAM -> {
+                    val command = when (request.line) {
+                        ControlRequest.PUT_CAMERA -> request.body?.let { CameraCommand.parse(it) }
+                        ControlRequest.PUT_STREAM -> request.body?.let { StreamUpdate.parse(it) }?.let { CameraCommand.Stream(it) }
+                        "GET /v1/stream HTTP/1.1" -> CameraCommand.Stream()
+                        else -> CameraCommand.Snapshot
+                    }
                     if (command == null) "400 Bad Request" else {
                         val reply = camera(command, deadline)
                         body = reply.body
@@ -411,6 +416,7 @@ object SyncService {
 class ControlRequest(val line: String, val body: ByteArray?) {
     companion object {
         const val MAX_BYTES = 4096
+        const val PUT_STREAM = "PUT /v1/stream HTTP/1.1"
         const val PUT_CAMERA = "PUT /v1/camera HTTP/1.1"
         const val PUT_NTP = "PUT /v1/ntp HTTP/1.1"
         const val PUT_TIME = "PUT /v1/time HTTP/1.1"
@@ -428,7 +434,7 @@ class ControlRequest(val line: String, val body: ByteArray?) {
             val lines = String(data, 0, end, Charsets.ISO_8859_1).split("\r\n")
             fun header(name: String) = lines.drop(1).filter { it.startsWith("$name:", ignoreCase = true) }
                 .map { it.substring(name.length + 1).trim() }
-            if (lines[0] != PUT_NTP && lines[0] != PUT_TIME && lines[0] != PUT_CAMERA) return ControlRequest(lines[0], null)
+            if (lines[0] != PUT_NTP && lines[0] != PUT_TIME && lines[0] != PUT_CAMERA && lines[0] != PUT_STREAM) return ControlRequest(lines[0], null)
 
             val start = end + 4
             val size = header("Content-Length").singleOrNull()?.toIntOrNull()

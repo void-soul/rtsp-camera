@@ -536,6 +536,15 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         return streamFormat(device, width: s.getWidth(), height: s.getHeight(), fps: s.fps) != nil
     }
 
+    func streamRates(_ device: AVCaptureDevice, _ size: ResolutionEntry) -> [Int] {
+        cameraCaps.frameRates(for: size.resolutionKey).filter {
+            streamFormat(device, width: size.width, height: size.height, fps: $0) != nil
+        }
+    }
+
+    // configureSession clears changingLens after it publishes the new capabilities.
+    func beginRemoteFormatChange() { changingLens = true }
+
     private func streamFormat(_ device: AVCaptureDevice, width: Int, height: Int, fps: Int) -> AVCaptureDevice.Format? {
         device.formats.first {
             CameraCapabilities.matches($0, width: width, height: height, fps: fps) &&

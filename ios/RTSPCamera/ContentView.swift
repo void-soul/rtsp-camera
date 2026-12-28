@@ -395,6 +395,16 @@ struct ContentView: View {
                 SyncService.shared.pause()
             }
         }
+        .onChange(of: streamManager.remoteSettingsRevision) { _ in
+            let s = SettingsManager.shared
+            resolution = s.resolution
+            fps = String(s.fps)
+            bitrate = String(s.bitrate)
+            gop = String(s.gop)
+            streamMode = s.streamMode
+            codec = s.videoCodec
+            adaptive = s.adaptiveBitrate
+        }
         .onReceive(cameraManager.$cameraCaps) { _ in
             // The camera may have replaced an unsupported saved resolution; keep RES in sync
             resolution = SettingsManager.shared.resolution

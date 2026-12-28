@@ -2,6 +2,7 @@ import Foundation
 
 /// One change per request. A lens change restores its own saved controls asynchronously.
 enum CameraCommand: Equatable {
+    case stream(StreamUpdate?)
     case snapshot, lens(String), zoom(Double), focus(Double?), whiteBalance(String), rotated180(Bool)
 
     // JSONSerialization collapses duplicate keys. Require a single scalar before decoding.
@@ -49,12 +50,132 @@ struct CameraReply {
     static let accepted = CameraReply(code: "202 Accepted")
 }
 
+/// A nil update reads the stream. A lifecycle change must be sent separately.
+struct StreamUpdate: Equatable {
+    var streaming: Bool?
+    var resolution: String?
+    var fps: Int?
+    var bitrate: Int?
+    var gop: Int?
+    var adaptiveBitrate: Bool?
+    var manual: Bool { bitrate != nil || gop != nil || adaptiveBitrate != nil }
+
+    var valid: Bool {
+        (fps ?? 1) > 0 && (1...60).contains(bitrate ?? 1) && (1...120).contains(gop ?? 1)
+    }
+
+    // Accept only flat, typed scalar fields, including no duplicate keys.
+    static func parse(_ data: Data) -> Self? {
+        let ws = CharacterSet(charactersIn: " \t\r\n")
+        guard let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: ws),
+              text.first == "{", text.last == "}" else { return nil }
+        var update = Self()
+        var seen = Set<String>()
+        for entry in text.dropFirst().dropLast().split(separator: ",", omittingEmptySubsequences: false) {
+            let pair = entry.split(separator: ":", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: ws) }
+            guard pair.count == 2, seen.insert(pair[0]).inserted else { return nil }
+            let value = pair[1]
+            switch pair[0] {
+            case #""streaming""#, #""adaptiveBitrate""#:
+                guard let flag = Bool(value) else { return nil }
+                if pair[0] == #""streaming""# { update.streaming = flag } else { update.adaptiveBitrate = flag }
+            case #""resolution""#:
+                guard value.range(of: #"\A"[0-9]+x[0-9]+"\z"#, options: .regularExpression) != nil else { return nil }
+                update.resolution = String(value.dropFirst().dropLast())
+            case #""fps""#, #""bitrate""#, #""gop""#:
+                guard value.range(of: #"\A-?(0|[1-9][0-9]*)\z"#, options: .regularExpression) != nil,
+                      let number = Int32(value) else { return nil }
+                if pair[0] == #""fps""# { update.fps = Int(number) }
+                else if pair[0] == #""bitrate""# { update.bitrate = Int(number) }
+                else { update.gop = Int(number) }
+            default: return nil
+            }
+        }
+        guard !seen.isEmpty, update.streaming == nil || seen.count == 1 else { return nil }
+        return update
+    }
+}
+
 #if os(iOS)
 import AVFoundation
+import UIKit
+
+extension StreamManager {
+    private func controlStream(_ patch: StreamUpdate?) -> CameraReply {
+        let s = SettingsManager.shared
+        let capture = cameraManager
+        let active = capture.lenses.first { $0.uniqueID == capture.activeLensID }
+        let starting = isServerRunning && !listening
+        let ready = UIApplication.shared.applicationState == .active && !starting && !isStopping &&
+            capture.isRunning && !capture.changingLens && active != nil &&
+            AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+        guard let patch else {
+            var formats = [[String: Any]]()
+            if let active {
+                for size in capture.cameraCaps.resolvedResolutions {
+                    let rates = capture.streamRates(active, size)
+                    if !rates.isEmpty { formats.append(["resolution": size.resolutionKey, "fps": rates]) }
+                }
+            }
+            let status: [String: Any] = [
+                "cameraID": SyncService.shared.cameraID, "ready": ready, "streaming": listening,
+                "starting": starting, "stopping": isStopping, "resolution": s.resolution, "fps": s.fps,
+                "bitrate": s.bitrate, "gop": s.gop, "adaptiveBitrate": s.adaptiveBitrate,
+                "mode": s.streamMode.rawValue, "formats": formats
+            ]
+            guard let body = try? JSONSerialization.data(withJSONObject: status) else { return .busy }
+            return CameraReply(code: "200 OK", body: body)
+        }
+
+        let ok = CameraReply(code: "200 OK")
+        if patch.streaming == false {
+            if isStopping { return .accepted }
+            guard isServerRunning else { return ok }
+            stopServer()
+            return .accepted
+        }
+        if patch.streaming == true && isServerRunning { return starting ? .accepted : ok }
+        guard ready, let active else { return .busy }
+        if patch.streaming == true {
+            guard !s.audioEnabled || AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return .busy }
+            startServer()
+            return isServerRunning ? .accepted : .busy
+        }
+
+        let key = patch.resolution ?? s.resolution
+        let fps = patch.fps ?? s.fps
+        if isServerRunning && key != s.resolution { return .busy }
+        guard patch.valid, let size = capture.cameraCaps.resolvedResolutions.first(where: { $0.resolutionKey == key }),
+              capture.streamRates(active, size).contains(fps) else { return .unsupported }
+
+        let formatChanged = key != s.resolution || fps != s.fps
+        let resetRate = (patch.bitrate ?? s.bitrate) != s.bitrate ||
+            (patch.adaptiveBitrate ?? s.adaptiveBitrate) != s.adaptiveBitrate
+        let leaveProfile = patch.manual && s.streamMode != .manual
+        guard formatChanged || resetRate || leaveProfile || (patch.gop ?? s.gop) != s.gop else { return ok }
+        if leaveProfile { s.streamMode = .manual }
+        s.resolution = key
+        s.fps = fps
+        if let bitrate = patch.bitrate { s.bitrate = bitrate }
+        if let gop = patch.gop { s.gop = gop }
+        if let adaptive = patch.adaptiveBitrate { s.adaptiveBitrate = adaptive }
+        if formatChanged {
+            capture.beginRemoteFormatChange()
+            applyCaptureSettings(resetNetwork: resetRate)
+        } else {
+            if leaveProfile { capture.restoreManualSettings(exposure: true) }
+            applyEncoderSettings(resetNetwork: resetRate)
+        }
+        remoteSettingsRevision &+= 1
+        return .accepted
+    }
+}
+
 
 extension StreamManager {
     /// Runs on the main queue alongside local UI events, never on the clock or video queue.
     func controlCamera(_ command: CameraCommand) -> CameraReply {
+        if case .stream(let update) = command { return controlStream(update) }
         let camera = cameraManager
         let caps = camera.cameraCaps
         let active = camera.lenses.first { $0.uniqueID == camera.activeLensID }
@@ -110,7 +231,7 @@ extension StreamManager {
             return .unsupported
         }
         switch command {
-        case .snapshot: return .busy
+        case .snapshot, .stream: return .busy
         case .lens(let id):
             guard let lens = camera.lenses.first(where: { $0.uniqueID == id }), selectable(lens) else {
                 return .unsupported

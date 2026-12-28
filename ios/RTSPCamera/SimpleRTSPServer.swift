@@ -109,6 +109,7 @@ final class SimpleRTSPServer {
     var bindIP = ""
     var cameraID = ""
     var onTransportEvent: ((String) -> Void)?
+    var onListening: (() -> Void)?
     var onFailure: ((String) -> Void)?
     var onLocalAddress: ((String) -> Void)?
     private var listener: NWListener?
@@ -150,6 +151,7 @@ final class SimpleRTSPServer {
                 guard let self else { return }
                 switch state {
                 case .ready:
+                    self.onListening?()
                     print("RTSP Server listening on port \(self.port)")
                 case .waiting(let error):
                     // A temporary path change does not invalidate existing connections.

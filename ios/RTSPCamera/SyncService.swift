@@ -376,6 +376,9 @@ private final class ClockWorker {
             let code: String
             var body = Data("{}".utf8)
             switch lines.first {
+            case "GET /v1/stream HTTP/1.1":
+                self.camera(.stream(nil), to: c)
+                return
             case "GET /v1/camera HTTP/1.1":
                 self.camera(.snapshot, to: c)
                 return
@@ -383,7 +386,7 @@ private final class ClockWorker {
                 self.refresh()
                 code = "200 OK"
                 body = (try? JSONEncoder().encode(self.status)) ?? body
-            case "PUT /v1/ntp HTTP/1.1", "PUT /v1/time HTTP/1.1", "PUT /v1/camera HTTP/1.1":
+            case "PUT /v1/ntp HTTP/1.1", "PUT /v1/time HTTP/1.1", "PUT /v1/camera HTTP/1.1", "PUT /v1/stream HTTP/1.1":
                 let lengths = lines.dropFirst().filter { $0.lowercased().hasPrefix("content-length:") }
                 guard lengths.count == 1, let length = Int(lengths[0].dropFirst(15).trimmingCharacters(in: .whitespaces)),
                       (1...512).contains(length), length <= 4096-end.upperBound,
@@ -397,6 +400,14 @@ private final class ClockWorker {
                     return
                 }
                 if payload.count != length { code = "400 Bad Request" }
+                else if lines[0] == "PUT /v1/stream HTTP/1.1" {
+                    guard let update = StreamUpdate.parse(payload) else {
+                        code = "400 Bad Request"
+                        break
+                    }
+                    self.camera(.stream(update), to: c)
+                    return
+                }
                 else if lines[0] == "PUT /v1/camera HTTP/1.1" {
                     guard let command = CameraCommand.parse(payload) else {
                         code = "400 Bad Request"
