@@ -1,6 +1,31 @@
 import Foundation
 import CoreMedia
 
+// Store enabled/host/port as one value so an interrupted app update cannot
+// combine a new host with the previous port. An empty host disables NTP.
+enum SavedTimeSource {
+    private static let key = "syncEndpoint"
+
+    static func load(_ defaults: UserDefaults) -> (host: String, port: UInt16) {
+        if let value = defaults.dictionary(forKey: key),
+           let host = value["host"] as? String, let raw = value["port"] as? Int,
+           let port = UInt16(exactly: raw), port > 0 {
+            return (host, port)
+        }
+        let port = UInt16(exactly: defaults.integer(forKey: "syncPort")) ?? 123
+        let host = defaults.bool(forKey: "syncEnabled") ? defaults.string(forKey: "syncSource") ?? "" : ""
+        return (host, port == 0 ? 123 : port)
+    }
+
+    static func save(_ defaults: UserDefaults, host: String, port: UInt16) {
+        defaults.set(["host": host, "port": Int(port)] as [String: Any], forKey: key)
+        // Older builds still use the original three keys.
+        defaults.set(!host.isEmpty, forKey: "syncEnabled")
+        defaults.set(host, forKey: "syncSource")
+        defaults.set(Int(port), forKey: "syncPort")
+    }
+}
+
 enum NetworkTime {
     static func pack(_ unix: Double) -> UInt64 {
         let seconds = floor(unix)
@@ -89,19 +114,60 @@ struct ClockFit {
         correction = target - origin
     }
 
-    mutating func update(_ batch: [ClockSample], now: Double, live: Bool) {
-        guard batch.count >= 3 else { return }
-        let best = batch.sorted { $0.delay < $1.delay }.prefix(3).sorted { $0.offset < $1.offset }
+    private(set) var candidate: ClockSample?
+    private var confirmations = 0
+    private(set) var rejectedBatches = 0
+
+    // With asymmetric Wi-Fi congestion even a tight cluster can be tens of ms
+    // wrong. Preserve the last good timeline and its age until a probe passes.
+    @discardableResult
+    mutating func update(_ batch: [ClockSample], now: Double, live: Bool) -> Bool {
+        if accept(batch, now: now, live: live) { return true }
+        rejectedBatches += 1
+        return false
+    }
+
+    private mutating func accept(_ batch: [ClockSample], now: Double, live: Bool) -> Bool {
+        let recent = points.filter { now - $0.time < 120 }
+        let floorRTT = recent.map(\.delay).min()
+        let limit = floorRTT.map { min(0.035, max(0.016, $0 + 0.012)) } ?? 0.035
+        let fast = batch.filter { $0.delay <= limit }.sorted { $0.delay < $1.delay }
+        guard fast.count >= 3 else { return false }
+        // Permit a single asymmetric outlier among the fastest replies.
+        let ordered = fast.sorted { $0.offset < $1.offset }
+        let triples = (2..<ordered.count).map { Array(ordered[($0-2)...$0]) }
+        guard let best = triples.filter({ $0[2].offset - $0[0].offset <= 0.006 })
+            .min(by: { $0.map(\.delay).reduce(0,+) < $1.map(\.delay).reduce(0,+) }) else { return false }
         let sample = best[1]
         let spread = best[2].offset - best[0].offset
-        guard spread < 0.01 else { return }
         let current = offset(at: now)
-        // The host clock stops while the phone sleeps, and the PC clock can be set. Neither
-        // is oscillator drift, so do not fit a line through such a step.
-        if let last = points.last, now - last.time > 120 || abs(sample.offset - last.offset) > 0.2 {
-            points.removeAll()
-            drift = 0
+        if let last = points.last {
+            guard sample.time > last.time else { return false }
+            let age = sample.time - last.time
+            let predicted = origin + correction + (sample.time - anchor) * drift
+            let error = abs(sample.offset - predicted)
+            if error > 0.005 + min(age, 120) * 0.00008 {
+                // A sleeping phone can resume with a very large host-time step.
+                // For smaller changes and during PLAY require confirmation on
+                // three separate low-delay polls before replacing the fit.
+                if live || error < 0.2 {
+                    guard sample.delay <= min(0.018, (floorRTT ?? 0.012) + 0.006) else { return false }
+                    if let prior = candidate, sample.time - prior.time <= 15,
+                       abs(prior.offset - sample.offset) < 0.003 {
+                        confirmations += 1
+                    } else { confirmations = 1 }
+                    candidate = sample
+                    guard confirmations >= 3 else { return false }
+                }
+                points.removeAll()
+                drift = 0
+            } else if age > 120 {
+                points.removeAll()
+                drift = 0
+            }
         }
+        candidate = nil
+        confirmations = 0
         points.append(sample)
         points.removeAll { now - $0.time > 300 }
         if points.count > 32 { points.removeFirst() }
@@ -117,10 +183,14 @@ struct ClockFit {
             }
             drift = min(0.00015, max(-0.00015, xy / xx))
         }
-        let target = sample.offset + drift * (now - sample.time)
+        // Project recent accepted observations to the same instant before
+        // taking their median. One delayed poll cannot move the whole stream.
+        let projected = points.suffix(5).map { $0.offset + drift * (now - $0.time) }.sorted()
+        let target = (projected[(projected.count - 1) / 2] + projected[projected.count / 2]) / 2
         anchor = now
         origin = live ? current : target
         correction = target - origin
+        return true
     }
 }
 
@@ -165,9 +235,9 @@ final class SyncClock {
         } else { fit = ClockFit() }
     }
 
-    func update(_ samples: [ClockSample]) {
+    func update(_ samples: [ClockSample]) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        fit.update(samples, now: Self.now, live: live)
+        return fit.update(samples, now: Self.now, live: live)
     }
 
     func snapshot() -> ClockFit {

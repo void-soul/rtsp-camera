@@ -191,3 +191,41 @@ final class PreviewStream {
         resumeAfter = 0
     }
 }
+
+/// Transient 180° correction while the active capture connection stays fixed.
+@available(iOS 16, macOS 13, *)
+final class LiveRotation {
+    private var session: VTPixelRotationSession?
+    private var pool: CVPixelBufferPool?
+    private var layout: (Int, Int, OSType)?
+    private let limit = [kCVPixelBufferPoolAllocationThresholdKey: 4] as CFDictionary
+
+    deinit {
+        if let session { VTPixelRotationSessionInvalidate(session) }
+    }
+
+    func rotate(_ source: CVPixelBuffer) -> CVPixelBuffer? {
+        let format = CVPixelBufferGetPixelFormatType(source)
+        let w = CVPixelBufferGetWidth(source), h = CVPixelBufferGetHeight(source)
+        if session == nil {
+            guard VTPixelRotationSessionCreate(nil, &session) == noErr,
+                  let session, VTSessionSetProperty(session, key: kVTPixelRotationPropertyKey_Rotation,
+                                                    value: kVTRotation_180) == noErr else { return nil }
+        }
+        if layout?.0 != w || layout?.1 != h || layout?.2 != format {
+            let attributes: [CFString: Any] = [
+                kCVPixelBufferWidthKey: w, kCVPixelBufferHeightKey: h,
+                kCVPixelBufferPixelFormatTypeKey: format, kCVPixelBufferIOSurfacePropertiesKey: [:] as NSDictionary
+            ]
+            guard CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &pool) == kCVReturnSuccess else { return nil }
+            layout = (w, h, format)
+        }
+        var output: CVPixelBuffer?
+        guard let pool, let session,
+              CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, limit, &output) == kCVReturnSuccess,
+              let output, VTPixelRotationSessionRotateImage(session, source, output) == noErr
+        else { return nil }
+        CVBufferPropagateAttachments(source, output)
+        return output
+    }
+}

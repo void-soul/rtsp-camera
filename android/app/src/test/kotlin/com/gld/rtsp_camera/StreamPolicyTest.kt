@@ -144,4 +144,54 @@ class StreamPolicyTest {
         assertEquals(0.5f, EncoderTuning.keyframeSeconds(30, 60), 0f)
         assertEquals(2f, EncoderTuning.keyframeSeconds(60, 30), 0f)
     }
+
+    @Test
+    fun tcpProbesAndRespondsToBacklogWithoutReports() {
+        val c = BitrateController()
+        c.reset(24_000_000, true, 0, tcp = true, slowBand = true)
+        assertEquals(8_000_000, c.target)
+        c.onTcpTick(8000, 0, 0, 30, true)
+        assertEquals(9_200_000, c.target)
+        c.onTcpTick(8200, 4, 0, 30, true)
+        assertEquals(9_200_000, c.target)
+        c.onTcpTick(8400, 4, 0, 30, true)
+        assertEquals(7_360_000, c.target)
+        c.onTcpTick(8600, 0, 3, 30, true)
+        assertEquals(7_360_000, c.target)
+        c.onTcpTick(9600, 0, 5, 30, true)
+        assertEquals(4_800_000, c.target)
+        c.onTcpTick(24600, 0, 5, 30, true)
+        assertEquals(5_280_000, c.target)
+    }
+
+    @Test
+    fun tcpDeepBacklogDrainsBeforeTheTwoSecondLimit() {
+        val c = BitrateController()
+        c.reset(16_000_000, true, 0, tcp = true)
+        c.onTcpTick(200, 45, 0, 60, true)
+        assertEquals(8_000_000, c.target)
+        c.onTcpTick(400, 83, 54, 60, true)
+        assertEquals(8_000_000, c.target)
+        c.onTcpTick(1200, 83, 54, 60, true)
+        assertEquals(4_000_000, c.target)
+        c.onTcpTick(2200, 120, 55, 60, false)
+        assertEquals(3_200_000, c.target)
+        c.onTcpTick(17200, 0, 55, 60, true)
+        assertEquals(3_520_000, c.target)
+    }
+
+    @Test
+    fun tcpIgnoresCaptureStallsAndRespectsFixedModeAndHeat() {
+        val c = BitrateController()
+        c.reset(24_000_000, true, 0, tcp = true)
+        c.onTcpTick(1000, 0, 0, 60, false)
+        assertEquals(24_000_000, c.target)
+        c.onTcpTick(1200, 15, 0, 60, false)
+        assertEquals(19_200_000, c.target)
+        c.reset(24_000_000, false, 2000, tcp = true, slowBand = true)
+        c.onTcpTick(3000, 30, 6, 60, true)
+        assertEquals(24_000_000, c.target)
+        c.setThermal(0.5)
+        assertEquals(12_000_000, c.target)
+    }
 }

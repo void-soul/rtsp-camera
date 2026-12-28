@@ -4,6 +4,50 @@ import UIKit
 
 class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     @Published var isRunning = false
+    @Published private(set) var rotated180 = UserDefaults.standard.bool(forKey: "rotated180")
+
+    // Mount orientation belongs to the phone, including when switching lenses.
+    // Both RTSP renditions consume the same hardware-rotated pixel buffer.
+    func setRotated180(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: "rotated180")
+        rotated180 = enabled
+        if #available(iOS 16, *) {
+            // Changing the capture connection during PLAY stops delivery for
+            // several frames. Apply the change at the next video callback.
+            videoDataQueue.async {
+                self.requestedRotation = enabled
+                self.onLensFrame?()
+            }
+        } else { applyCaptureRotation() }
+    }
+
+    private var requestedRotation = UserDefaults.standard.bool(forKey: "rotated180")
+    private var rotation: ((CVPixelBuffer) -> CVPixelBuffer?)?
+
+    private func applyCaptureRotation() {
+        sessionQueue.async { [weak self] in
+            guard let connection = self?.videoOutput.connection(with: .video),
+                  connection.isVideoOrientationSupported else { return }
+            connection.videoOrientation = UserDefaults.standard.bool(forKey: "rotated180") ? .landscapeLeft : .landscapeRight
+        }
+    }
+
+    // Runs only on videoDataQueue. Normal startup, lens changes and session
+    // rebuilds use the native capture orientation and need no extra surfaces.
+    private func oriented(_ source: CVPixelBuffer, connection: AVCaptureConnection) -> CVPixelBuffer? {
+        guard #available(iOS 16, *), connection.isVideoOrientationSupported,
+              (connection.videoOrientation == .landscapeLeft) != requestedRotation else {
+            rotation = nil
+            return source
+        }
+        if rotation == nil { rotation = LiveRotation().rotate }
+        if let result = rotation?(source) { return result }
+        // Unsupported pixel format or memory pressure: fall back to capture.
+        rotation = nil
+        applyCaptureRotation()
+        onVideoDrop?("Rotation")
+        return nil
+    }
     @Published var activeCameraPosition: AVCaptureDevice.Position = .back
     @Published var zoomFactor: CGFloat = 1.0
     @Published var exposureBias: Float = 0.0
@@ -71,14 +115,18 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         return physical
     }()
 
-    func lensName(_ device: AVCaptureDevice) -> LocalizedMessage {
-        if device.position == .front { return LocalizedMessage("lens_front") }
-        if device.isVirtualDevice { return LocalizedMessage("lens_auto") }
+    func lensKind(_ device: AVCaptureDevice) -> String {
+        if device.position == .front { return "front" }
+        if device.isVirtualDevice { return "auto" }
         switch device.deviceType {
-        case .builtInUltraWideCamera: return LocalizedMessage("lens_ultra")
-        case .builtInTelephotoCamera: return LocalizedMessage("lens_tele")
-        default: return LocalizedMessage("lens_wide")
+        case .builtInUltraWideCamera: return "ultra"
+        case .builtInTelephotoCamera: return "tele"
+        default: return "wide"
         }
+    }
+
+    func lensName(_ device: AVCaptureDevice) -> LocalizedMessage {
+        LocalizedMessage("lens_" + lensKind(device))
     }
 
     private var primaryObservation: NSKeyValueObservation?
@@ -102,6 +150,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     /// Short user-facing reason the camera is not running, or nil when everything is fine.
     @Published private(set) var cameraError: LocalizedMessage?
+    // Main queue, alongside cameraError. An interruption leaves the inputs intact.
+    private var interruptedSession = false
     /// True when the error is a permission problem (the UI then offers "Open Settings").
     @Published var cameraErrorIsPermission = false
     /// Recent camera log lines, newest last.
@@ -126,7 +176,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private var position: AVCaptureDevice.Position = .back
 
     var onVideoDrop: ((String?) -> Void)?
-    var onVideoSampleBuffer: ((CMSampleBuffer) -> Void)?
+    var onVideoSampleBuffer: ((CVPixelBuffer, CMTime) -> Void)?
     var onAudioSampleBuffer: ((CMSampleBuffer) -> Void)?
 
     private static let timeFormatter: DateFormatter = {
@@ -158,6 +208,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private func setError(_ message: LocalizedMessage?, permission: Bool = false) {
         if let message = message { log("ERROR: \(message.key) \(message.detail ?? "")") }
         DispatchQueue.main.async {
+            self.interruptedSession = false
             self.cameraError = message
             self.cameraErrorIsPermission = permission
         }
@@ -395,7 +446,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             // pixel buffers to the CPU while only the viewfinder is in use.
             connection.isEnabled = streaming
             if connection.isVideoOrientationSupported {
-                connection.videoOrientation = .landscapeRight
+                connection.videoOrientation = UserDefaults.standard.bool(forKey: "rotated180") ? .landscapeLeft : .landscapeRight
             }
             if connection.isVideoStabilizationSupported && videoDevice.activeFormat.isVideoStabilizationModeSupported(.standard) {
                 let enabled = SettingsManager.shared.streamMode == .manual && LensSettings(videoDevice.uniqueID).stabilization
@@ -587,6 +638,24 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
     }
 
+    func resumeAfterForeground(streaming: Bool) {
+        guard !isRunning, cameraError != nil else { return }
+        guard interruptedSession else {
+            retry(streaming: streaming)
+            return
+        }
+        // The scene may become active before or after interruptionEnded. Never
+        // tear down an input that AVFoundation has just resumed for a live client.
+        resumeInterruptedSession()
+    }
+
+    private func resumeInterruptedSession() {
+        sessionQueue.async { [weak self] in
+            guard let self, !self.captureSession.isInterrupted else { return }
+            self.startRunningLocked()
+        }
+    }
+
     /// Re-run the whole setup with the current settings (used by the "Retry" button).
     func retry(streaming: Bool = false) {
         DispatchQueue.main.async {
@@ -600,11 +669,15 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
     }
 
+    func canSelect(_ device: AVCaptureDevice, streaming: Bool) -> Bool {
+        if streaming { return supportsStream(device) } // includes the active HDR requirement
+        return !hdr || supportsHDR(device, fps: SettingsManager.shared.fps)
+    }
+
     func selectLens(_ device: AVCaptureDevice, streaming: Bool) {
         guard !changingLens, device.uniqueID != activeLensID else { return }
         let s = SettingsManager.shared
-        if hdr && !supportsHDR(device, fps: s.fps) { return }
-        guard !streaming || supportsStream(device) else { return }
+        guard canSelect(device, streaming: streaming) else { return }
         changingLens = true
         lensWarning = nil
         if streaming {
@@ -933,7 +1006,9 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         if output == videoOutput {
             firstFrame?(connection, sampleBuffer)
-            onVideoSampleBuffer?(sampleBuffer)
+            guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+                  let frame = oriented(buffer, connection: connection) else { return }
+            onVideoSampleBuffer?(frame, CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
         } else if output == audioOutput {
             onAudioSampleBuffer?(sampleBuffer)
         }
@@ -958,6 +1033,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @objc private func sessionDidStartRunning(_ notification: Notification) {
         log("Capture session running")
         DispatchQueue.main.async {
+            self.interruptedSession = false
             self.isRunning = true
             self.cameraError = nil
         }
@@ -981,6 +1057,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
         log("Session interrupted: \(message.key)")
         DispatchQueue.main.async {
+            self.interruptedSession = true
             self.isRunning = false
             self.cameraError = message
             self.cameraErrorIsPermission = false
@@ -989,9 +1066,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     @objc private func sessionInterruptionEnded(_ notification: Notification) {
         log("Session interruption ended")
-        sessionQueue.async { [weak self] in
-            self?.startRunningLocked()
-        }
+        resumeInterruptedSession()
     }
 
     @objc private func sessionRuntimeError(_ notification: Notification) {

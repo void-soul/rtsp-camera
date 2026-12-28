@@ -89,6 +89,10 @@ class ClockFit {
     private var anchor = 0.0
     private var origin = 0.0
     private var correction = 0.0
+    private var candidate: ClockSample? = null
+    private var confirmations = 0
+    var rejectedBatches = 0
+        private set
 
     fun offset(t: Double): Double {
         val elapsed = t - anchor
@@ -98,6 +102,9 @@ class ClockFit {
 
     fun reset() {
         samples.clear()
+        candidate = null
+        confirmations = 0
+        rejectedBatches = 0
         drift = 0.0; jitter = 0.0; anchor = 0.0; origin = 0.0; correction = 0.0
     }
 
@@ -118,17 +125,51 @@ class ClockFit {
         correction = target - origin
     }
 
-    fun update(batch: List<ClockSample>, now: Double, live: Boolean) {
-        if (batch.size < 3) return
-        val best = batch.sortedBy { it.delay }.take(3).sortedBy { it.offset }
+    fun update(batch: List<ClockSample>, now: Double, live: Boolean): Boolean {
+        if (accept(batch, now, live)) return true
+        rejectedBatches++
+        return false
+    }
+
+    // A busy uplink can give three consistent but equally late replies. Bound RTT
+    // before choosing the tightest low-delay cluster, as on iOS.
+    private fun accept(batch: List<ClockSample>, now: Double, live: Boolean): Boolean {
+        val floorRtt = samples.filter { now - it.time < 120 }.minOfOrNull { it.delay }
+        val limit = floorRtt?.let { (it + 0.012).coerceIn(0.016, 0.035) } ?: 0.035
+        val best = batch.filter { it.delay in 0.0..limit }
+            .sortedBy { it.offset }.windowed(3)
+            .filter { it.last().offset - it.first().offset <= 0.006 }
+            .minByOrNull { triple -> triple.sumOf { it.delay } } ?: return false
         val sample = best[1]
         val spread = best[2].offset - best[0].offset
-        if (spread >= 0.01) return
         val current = offset(now)
-        // A long gap, or a step because the phone slept or the PC clock was set, is not
-        // oscillator drift: do not fit a line through it.
         val last = samples.lastOrNull()
-        if (last != null && (now - last.time > 120 || abs(sample.offset - last.offset) > 0.2)) samples.clear()
+        if (last != null) {
+            val age = sample.time - last.time
+            if (age <= 0) return false
+            val predicted = origin + correction + drift * (sample.time - anchor)
+            val error = abs(sample.offset - predicted)
+            if (error > 0.005 + min(age, 120.0) * 0.00008) {
+                // Confirm a step in an established clock using three independent polls.
+                // A large idle step after sleep must be adopted before PLAY.
+                if (samples.size >= 2 && (live || error < 0.2)) {
+                    if (sample.delay > min(0.018, (floorRtt ?: 0.012) + 0.006)) return false
+                    val prior = candidate
+                    if (prior != null && sample.time <= prior.time) return false
+                    confirmations = if (prior != null && sample.time - prior.time <= 15 &&
+                        abs(prior.offset - sample.offset) < 0.003) confirmations + 1 else 1
+                    candidate = sample
+                    if (confirmations < 3) return false
+                }
+                samples.clear()
+                drift = 0.0
+            } else if (age > 120) {
+                samples.clear()
+                drift = 0.0
+            }
+        }
+        candidate = null
+        confirmations = 0
         samples.add(sample)
         samples.removeAll { now - it.time > 300 }
         if (samples.size > 32) samples.removeAt(0)
@@ -145,10 +186,12 @@ class ClockFit {
             }
             drift = (xy / xx).coerceIn(-0.00015, 0.00015)
         }
-        val target = sample.offset + drift * (now - sample.time)
+        val projected = samples.takeLast(5).map { it.offset + drift * (now - it.time) }.sorted()
+        val target = (projected[(projected.size - 1) / 2] + projected[projected.size / 2]) / 2
         anchor = now
         origin = if (live) current else target
         correction = target - origin
+        return true
     }
 }
 
@@ -210,7 +253,7 @@ object SyncClock {
     @Synchronized fun setLive(value: Boolean) { live = value }
     @Synchronized fun changeSource() { fit.changeSource(now()) }
     @Synchronized fun reset() { if (!live) fit.reset() }
-    @Synchronized fun update(batch: List<ClockSample>) { fit.update(batch, now(), live) }
+    @Synchronized fun update(batch: List<ClockSample>) = fit.update(batch, now(), live)
     @Synchronized fun <T> read(block: (ClockFit) -> T): T = block(fit)
 
     /** NTP timestamp of the instant [host] (seconds on the phone clock). */

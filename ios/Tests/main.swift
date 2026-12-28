@@ -747,3 +747,187 @@ func checkExposureLimits() {
     precondition(!ExposureLimits().allows(.fixed(500)))
 }
 checkExposureLimits()
+
+func checkCongestedClock() {
+    var fit = ClockFit()
+    func batch(_ time: Double, _ offset: Double, _ delay: Double) -> [ClockSample] {
+        (0..<5).map { i in
+            ClockSample(time: time, offset: offset, delay: delay + Double(i) * 0.0002)
+        }
+    }
+    precondition(fit.update(batch(0, 0.25, 0.007), now: 0, live: false))
+    // Same bias on every packet in a congested burst must not reset clock age.
+    precondition(!fit.update(batch(10, 0.230, 0.065), now: 10, live: true))
+    precondition(!fit.update(batch(14, 0.230, 0.009), now: 14, live: true))
+    precondition(fit.points.last?.time == 0 && fit.offset(at: 15) == 0.25)
+    var replies = batch(18, 0.25, 0.007)
+    replies[0] = ClockSample(time: 18, offset: 0.27, delay: 0.006)
+    precondition(fit.update(replies, now: 18, live: true))
+    precondition(fit.rejectedBatches == 2 && fit.points.count == 2)
+    // A genuine PC clock change needs independent low-delay confirmation.
+    for n in 1...3 {
+        let t = 18 + Double(n) * 4
+        precondition(fit.update(batch(t, 0.2, 0.008), now: t, live: true) == (n == 3))
+    }
+    precondition(fit.offset(at: 30) == 0.25 && abs(fit.offset(at: 31) - 0.249) < 1e-8)
+    precondition(fit.points.count == 1 && fit.drift == 0)
+    precondition(fit.update(batch(40, 0.2, 0.008), now: 40, live: true))
+    precondition(abs(fit.offset(at: 81) - 0.2) < 1e-8)
+}
+checkCongestedClock()
+
+func checkBackpressure() {
+    var policy = TCPBackpressure(wifiStart: true)
+    func tick(_ now: Double, _ queue: Double, _ latency: Double = 50, grow: Bool = true) -> Bool {
+        let rate = min(policy.ceiling, 40_000_000)
+        return policy.sample(now: now, pendingMS: queue, deliveryMS: latency, target: rate,
+                             user: 40_000_000, canGrow: grow)
+    }
+    precondition(policy.ceiling == 13_000_000 && !tick(0, 0))
+    precondition(!tick(6, 0, grow: false) && !tick(7, 0))
+    precondition(tick(13, 0) && policy.ceiling == 16_250_000)
+    precondition(!tick(14, 150) && !tick(14.25, 0)) // transient
+    precondition(!tick(15, 0, 200) && tick(15.25, 0, 210))
+    precondition(policy.ceiling == 12_187_500)
+    precondition(!tick(15.5, 450) && tick(16, 450))
+    precondition(policy.ceiling == 8_000_000 && !tick(17, 800))
+    precondition(!tick(18, 0) && !tick(37, 0) && tick(38, 0))
+    precondition(policy.ceiling == 8_800_000)
+    precondition(tick(39, 400) && policy.ceiling == 8_000_000)
+    precondition(!tick(40, 900) && !tick(40.75, 600))
+    precondition(!tick(41, 0, 1200) && !tick(41.75, 900))
+    precondition(tick(42, 950) && policy.ceiling == 4_000_000)
+    precondition(!tick(43, 1500) && !tick(44, 1500))
+    precondition(!tick(45, 40) && tick(65, 40) && policy.ceiling == 4_400_000)
+    precondition(TCPBackpressure().ceiling == Int.max)
+}
+checkBackpressure()
+Swift.print("NTP burst rejection, confirmation, slew and synchronized TCP rate control passed")
+
+@available(macOS 13, *)
+func checkLiveRotation() {
+    let rotation = LiveRotation()
+    func check(width: Int, height: Int) {
+        var source: CVPixelBuffer?
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
+        precondition(CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                         attributes, &source) == kCVReturnSuccess)
+        let input = source!
+        CVPixelBufferLockBaseAddress(input, [])
+        let bytes = CVPixelBufferGetBaseAddressOfPlane(input, 0)!.assumingMemoryBound(to: UInt8.self)
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(input, 0)
+        bytes[0] = 32
+        bytes[width - 1] = 70
+        bytes[stride * (height - 1)] = 120
+        bytes[stride * (height - 1) + width - 1] = 210
+        CVPixelBufferUnlockBaseAddress(input, [])
+        CVBufferSetAttachment(input, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2,
+                              .shouldPropagate)
+        guard let result = rotation.rotate(input) else { fatalError("Failed to rotate NV12") }
+        precondition(CVPixelBufferGetWidth(result) == width && CVPixelBufferGetHeight(result) == height)
+        precondition(CVBufferCopyAttachment(result, kCVImageBufferColorPrimariesKey, nil) != nil)
+        CVPixelBufferLockBaseAddress(result, .readOnly)
+        let out = CVPixelBufferGetBaseAddressOfPlane(result, 0)!.assumingMemoryBound(to: UInt8.self)
+        let last = CVPixelBufferGetBytesPerRowOfPlane(result, 0) * (height - 1)
+        precondition(out[0] == 210 && out[width - 1] == 120 && out[last] == 70 && out[last + width - 1] == 32)
+        CVPixelBufferUnlockBaseAddress(result, .readOnly)
+    }
+    check(width: 640, height: 360)
+    check(width: 1280, height: 720)
+}
+if #available(macOS 13, *) { checkLiveRotation() }
+Swift.print("180-degree live rotation and color attachment propagation passed")
+
+// A capture callback during session setup must return immediately. Holding
+// the encoder lock here would deadlock a blocking priming check.
+func checkPrimingDuringSetup() {
+    let encoder = H264Encoder()
+    encoder.lock.lock()
+    let done = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        precondition(!encoder.needsParameterSets)
+        done.signal()
+    }
+    let status = done.wait(timeout: .now() + 2)
+    encoder.lock.unlock()
+    precondition(status == .success)
+}
+checkPrimingDuringSetup()
+Swift.print("Nonblocking SDP priming during PLAY setup passed")
+
+func checkTimingPressure() {
+    var pressure = TCPBackpressure()
+    func report(_ t: Double, _ target: Int) -> Bool {
+        pressure.sample(now: t, pendingMS: 0, deliveryMS: 45, target: target, user: 40_000_000,
+                        canGrow: false, timingCongested: true)
+    }
+    precondition(report(18, 30_000_000) && pressure.ceiling == 24_000_000)
+    precondition(!report(20, 24_000_000))
+    precondition(report(26, 24_000_000) && pressure.ceiling == 19_200_000)
+    precondition(report(34, 15_000_000) && pressure.ceiling == 13_000_000)
+    precondition(!report(42, 13_000_000))
+    // Replay the measured 22 ms common reference change, with one route
+    // missing every valid sample until the other camera has already recovered.
+    var fit = ClockFit()
+    func group(_ t: Double, _ offset: Double, _ rtt: Double) -> [ClockSample] {
+        (0..<8).map { i in
+            ClockSample(time: t + Double(i) * 0.13, offset: offset, delay: rtt + Double(i) * 0.0001)
+        }
+    }
+    precondition(fit.update(group(600, 0, 0.008), now: 601, live: false))
+    for s in stride(from: 605, through: 695, by: 5) {
+        precondition(!fit.update(group(Double(s), 0.022, 0.08), now: Double(s)+1, live: true))
+    }
+    for i in 0..<3 {
+        let t = 703.0 + Double(i) * 1.6
+        let accepted = fit.update(group(t, 0.022, 0.008), now: t + 1, live: true)
+        precondition(accepted == (i == 2))
+        precondition((fit.candidate != nil) == (i < 2))
+    }
+    precondition(abs(fit.offset(at: 730) - 0.022) < 1e-8)
+}
+checkTimingPressure()
+Swift.print("Congested NTP path and common time source correction passed")
+
+func checkSavedTimeSource() {
+    let suite = "RTSPCamera.sync.tests." + UUID().uuidString
+    let d = UserDefaults(suiteName: suite)!
+    defer { d.removePersistentDomain(forName: suite) }
+    precondition(SavedTimeSource.load(d) == ("", 123))
+    d.set(true, forKey: "syncEnabled")
+    d.set("10.0.0.2", forKey: "syncSource")
+    d.set(10001, forKey: "syncPort")
+    precondition(SavedTimeSource.load(d) == ("10.0.0.2", 10001))
+    SavedTimeSource.save(d, host: "10.0.0.3", port: 53244)
+    d.set(10001, forKey: "syncPort") // simulate an interrupted legacy write
+    precondition(SavedTimeSource.load(d) == ("10.0.0.3", 53244))
+    SavedTimeSource.save(d, host: "", port: 53244)
+    precondition(SavedTimeSource.load(d) == ("", 53244))
+}
+checkSavedTimeSource()
+Swift.print("NTP source migration and consistent host/port restore passed")
+
+func checkCameraCommands() {
+    func parse(_ body: String) -> CameraCommand? { CameraCommand.parse(Data(body.utf8)) }
+    precondition(parse(#"{"lens":"0/2"}"#) == .lens("0/2"))
+    precondition(parse(#"{"zoom":2.5}"#) == .zoom(2.5))
+    precondition(parse(#"{"focus":0}"#) == .focus(0))
+    precondition(parse(#"{"focus":1}"#) == .focus(1))
+    precondition(parse(#"{"focus":"auto"}"#) == .focus(nil))
+    precondition(parse(#"{"whiteBalance":"AUTO"}"#) == .whiteBalance("AUTO"))
+    precondition(parse(#"{"rotated180":false}"#) == .rotated180(false))
+    precondition(CameraCommand.zoom(0.5).inRange(minZoom: 0.5, maxZoom: 5))
+    precondition(!CameraCommand.zoom(5.01).inRange(minZoom: 0.5, maxZoom: 5))
+    precondition(!CameraCommand.focus(-0.01).inRange(minZoom: 0.5, maxZoom: 5))
+    precondition(!CameraCommand.focus(1.01).inRange(minZoom: 0.5, maxZoom: 5))
+    for body in [#"{"zoom":1,"zoom":2}"#, #"{zoom:2}"#, #"{"zoom":2,}"#,
+                 "{}", "[]", #"{"lens":1}"#, #"{"lens":""}"#,
+                 #"{"zoom":"2"}"#, #"{"zoom":true}"#, #"{"focus":false}"#,
+                 #"{"focus":null}"#, #"{"focus":"manual"}"#, #"{"rotated180":1}"#,
+                 #"{"lens":"0","zoom":2}"#, #"{"zoom":1,"other":2}"#,
+                 #"{"zoom":2} garbage"#, #"{"other":true}"#] {
+        precondition(parse(body) == nil, body)
+    }
+}
+checkCameraCommands()
+Swift.print("Remote camera controls and command validation passed")

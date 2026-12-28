@@ -267,6 +267,7 @@ struct ContentView: View {
             // Keep the preview attached so toggling visibility does not rebuild
             // the capture graph and interrupt the encoder's frame delivery.
             CameraPreviewView(camera: cameraManager, enabled: visiblePreview)
+                .rotationEffect(.degrees(cameraManager.rotated180 ? 180 : 0))
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
             if !visiblePreview { Color.black.ignoresSafeArea() }
@@ -389,13 +390,9 @@ struct ContentView: View {
             if phase == .active {
                 isUiVisible = true
                 SyncService.shared.resume()
+                cameraManager.resumeAfterForeground(streaming: streamManager.isServerRunning)
             } else if phase == .background && !streamManager.isServerRunning {
                 SyncService.shared.pause()
-            }
-            // Coming back from Settings (permission granted) or from another app that held
-            // the camera: bring the camera back without needing a relaunch.
-            if phase == .active && !cameraManager.isRunning && cameraManager.cameraError != nil {
-                cameraManager.retry(streaming: streamManager.isServerRunning)
             }
         }
         .onReceive(cameraManager.$cameraCaps) { _ in
@@ -704,6 +701,8 @@ struct ContentView: View {
         Menu {
             Menu {
                 Toggle(L.tr("h_horizon"), isOn: $horizonEnabled)
+                Toggle(L.tr("rotate_180"), isOn: Binding(
+                    get: { cameraManager.rotated180 }, set: cameraManager.setRotated180))
                 Toggle(L.tr("h_perf"), isOn: Binding(
                     get: { perfEnabled },
                     set: { perfEnabled = $0; SettingsManager.shared.perfMonitorEnabled = $0 }
@@ -1349,14 +1348,12 @@ struct ContentView: View {
     private var lensMenu: some View {
         Menu {
             ForEach(cameraManager.lenses, id: \.uniqueID) { device in
-                let s = SettingsManager.shared
-                let compatible = !streamManager.isServerRunning || cameraManager.supportsStream(device)
                 Button {
                     cameraManager.selectLens(device, streaming: streamManager.isServerRunning)
                 } label: {
                     Text(cameraManager.lensName(device).text)
                     if cameraManager.activeLensID == device.uniqueID { Image(systemName: "checkmark") }
-                }.disabled(!compatible || (cameraManager.hdr && !cameraManager.supportsHDR(device, fps: s.fps)))
+                }.disabled(!cameraManager.canSelect(device, streaming: streamManager.isServerRunning))
             }
         } label: {
             VStack(spacing: 1) {

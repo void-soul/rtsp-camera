@@ -197,6 +197,7 @@ enum L {
         "h_audio":          ["en": "Audio",          "zh": "音频"],
         "h_flip":           ["en": "Camera Flip",    "zh": "切换镜头"],
         "h_preview_off":    ["en": "Preview Off",    "zh": "关闭预览"],
+        "rotate_180":       ["en": "Rotate video 180°", "zh": "画面旋转 180°"],
         "h_horizon":        ["en": "Horizon level", "zh": "水平仪"],
         "h_perf":           ["en": "Performance",    "zh": "性能监控"],
         "h_network":        ["en": "Network Settings", "zh": "网络设置"],

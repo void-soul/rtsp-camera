@@ -35,6 +35,7 @@ data class CameraCapabilities(
     val supportedEffects: List<Int> = listOf(CaptureRequest.CONTROL_EFFECT_MODE_OFF),
     /** 是否支持手动对焦 */
     val supportsManualFocus: Boolean = false,
+    val supportsAutoFocus: Boolean = false,
     val maxDiopters: Float = 0f,
     val durations: Map<String, Long> = emptyMap(),
     val antiBanding: List<Int> = emptyList(),
@@ -116,6 +117,7 @@ data class CameraCapabilities(
             var wbList = listOf(CaptureRequest.CONTROL_AWB_MODE_AUTO)
             var effectList = listOf(CaptureRequest.CONTROL_EFFECT_MODE_OFF)
             var supportsManualFocus = false
+            var supportsAutoFocus = false
 
             try {
 
@@ -144,6 +146,7 @@ data class CameraCapabilities(
                 // 4. 判断是否支持手动对焦
                 val minFocusDist = get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
                 val afModes = get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+                supportsAutoFocus = afModes?.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO) == true
                 val hasManualAFMode = afModes?.contains(CaptureRequest.CONTROL_AF_MODE_OFF) ?: false
                 // 最小焦距 > 0 (如果是0表示固定焦点镜头) 且 支持 CONTROL_AF_MODE_OFF
                 supportsManualFocus = (minFocusDist != null && minFocusDist > 0.0f) && hasManualAFMode
@@ -161,6 +164,7 @@ data class CameraCapabilities(
                 supportedWb = wbList,
                 supportedEffects = effectList,
                 supportsManualFocus = supportsManualFocus,
+                supportsAutoFocus = supportsAutoFocus,
                 maxDiopters = get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f,
                 durations = durations,
                 antiBanding = get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)?.toList().orEmpty(),

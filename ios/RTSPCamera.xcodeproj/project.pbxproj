@@ -20,6 +20,7 @@
 		2B11112428E95F6C000B26E1 /* StreamManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11112328E95F6C000B26E1 /* StreamManager.swift */; };
 		8C99112428E95F6C000B26E1 /* ThermalPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C99112328E95F6C000B26E1 /* ThermalPolicy.swift */; };
 		FC90012428E95F6C000B26E1 /* SyncClock.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC90012328E95F6C000B26E1 /* SyncClock.swift */; };
+		FC90112428E95F6C000B26E1 /* CameraControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC90112328E95F6C000B26E1 /* CameraControl.swift */; };
 		FC90022428E95F6C000B26E1 /* SyncService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC90022328E95F6C000B26E1 /* SyncService.swift */; };
 		FC90032428E95F6C000B26E1 /* SyncBadge.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC90032328E95F6C000B26E1 /* SyncBadge.swift */; };
 		FC90072428E95F6C000B26E1 /* ImageSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC90072328E95F6C000B26E1 /* ImageSettings.swift */; };
@@ -49,6 +50,7 @@
 		2B11112328E95F6C000B26E1 /* StreamManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamManager.swift; sourceTree = "<group>"; };
 		8C99112328E95F6C000B26E1 /* ThermalPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThermalPolicy.swift; sourceTree = "<group>"; };
 		FC90012328E95F6C000B26E1 /* SyncClock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncClock.swift; sourceTree = "<group>"; };
+		FC90112328E95F6C000B26E1 /* CameraControl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraControl.swift; sourceTree = "<group>"; };
 		FC90022328E95F6C000B26E1 /* SyncService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncService.swift; sourceTree = "<group>"; };
 		FC90032328E95F6C000B26E1 /* SyncBadge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncBadge.swift; sourceTree = "<group>"; };
 		FC90072328E95F6C000B26E1 /* ImageSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageSettings.swift; sourceTree = "<group>"; };
@@ -108,6 +110,7 @@
 				2B11112328E95F6C000B26E1 /* StreamManager.swift */,
 				8C99112328E95F6C000B26E1 /* ThermalPolicy.swift */,
 				FC90012328E95F6C000B26E1 /* SyncClock.swift */,
+				FC90112328E95F6C000B26E1 /* CameraControl.swift */,
 				FC90022328E95F6C000B26E1 /* SyncService.swift */,
 				FC90032328E95F6C000B26E1 /* SyncBadge.swift */,
 				FC90072328E95F6C000B26E1 /* ImageSettings.swift */,
@@ -207,6 +210,7 @@
 				2B11112428E95F6C000B26E1 /* StreamManager.swift in Sources */,
 				8C99112428E95F6C000B26E1 /* ThermalPolicy.swift in Sources */,
 				FC90012428E95F6C000B26E1 /* SyncClock.swift in Sources */,
+				FC90112428E95F6C000B26E1 /* CameraControl.swift in Sources */,
 				FC90022428E95F6C000B26E1 /* SyncService.swift in Sources */,
 				FC90032428E95F6C000B26E1 /* SyncBadge.swift in Sources */,
 				FC90072428E95F6C000B26E1 /* ImageSettings.swift in Sources */,

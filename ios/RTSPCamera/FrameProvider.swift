@@ -30,6 +30,13 @@ final class FrameProvider<Payload: FramePayload> {
         lock.unlock()
     }
 
+    var queuedMilliseconds: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let first = frames.first, let last = frames.last else { return 0 }
+        return max(0, Double(last.timestampUs - first.timestampUs) / 1000)
+    }
+
     func takePeakDepth() -> Int {
         lock.lock()
         defer { lock.unlock() }
@@ -212,5 +219,72 @@ final class FrameProvider<Payload: FramePayload> {
             lock.unlock()
             autoreleasepool { consume(frame) }
         }
+    }
+}
+
+// Interleaved TCP can stall without any RTCP loss report. Keep this ceiling
+// independent of both the receiver's loss feedback and thermal protection.
+struct TCPBackpressure {
+    private(set) var ceiling: Int
+    init(wifiStart: Bool = false) {
+        // Simultaneous PLAY from several cameras can saturate the AP before
+        // the first delivery callback. Probe available bandwidth from below.
+        ceiling = wifiStart ? 13_000_000 : .max
+    }
+    private var busySince: Double?
+    private var deepQueueSince: Double?
+    private var clearSince: Double?
+    private var lastCut = -Double.infinity
+
+    // Sample on the main queue four times a second. Let short stalls drain
+    // without sacrificing reference frames or permanently lowering quality.
+    mutating func sample(now: Double, pendingMS: Double, deliveryMS: Double,
+                         target: Int, user: Int, canGrow: Bool = true,
+                         timingCongested: Bool = false) -> Bool {
+        let delay = max(pendingMS, deliveryMS)
+        // A short lens change can spike delivery time. Only break the usual
+        // 20% floor when the backlog persists for a full second at that floor.
+        let floor = user / 5
+        if target <= floor && delay >= 750 {
+            if deepQueueSince == nil { deepQueueSince = now }
+        } else {
+            deepQueueSince = nil
+        }
+        if delay >= 140 {
+            clearSince = nil
+            if busySince == nil { busySince = now }
+            guard delay >= 350 || now - (busySince ?? now) >= 0.24,
+                  now - lastCut >= 0.7 else { return false }
+            let emergency = deepQueueSince.map { now - $0 >= 1 } ?? false
+            let minimum = emergency ? max(1_000_000, user / 10) : floor
+            let reduced = max(minimum, delay >= 350 ? target / 2 : target * 3 / 4)
+            guard reduced < target else { return false }
+            deepQueueSince = nil
+            ceiling = reduced
+            lastCut = now
+            return true
+        }
+        busySince = nil
+        if timingCongested {
+            // Wi-Fi contention can starve the clock while TCP writes still
+            // complete locally. Leave airtime for timing probes in small steps.
+            clearSince = nil
+            guard now - lastCut >= 8 else { return false }
+            let reduced = max(13_000_000, target * 4 / 5)
+            guard reduced < target else { return false }
+            ceiling = reduced
+            lastCut = now
+            return true
+        }
+        guard canGrow, delay < 90, ceiling < user, target == ceiling else {
+            clearSince = nil
+            return false
+        }
+        if clearSince == nil { clearSince = now }
+        let probing = !lastCut.isFinite
+        guard now - (clearSince ?? now) >= (probing ? 6 : 20) else { return false }
+        clearSince = now
+        ceiling = min(user, ceiling + max(1, ceiling / (probing ? 4 : 10)))
+        return true
     }
 }

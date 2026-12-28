@@ -11,7 +11,7 @@ A cross-platform native RTSP camera streaming app that turns your phone into a h
 - **Hardware video pipeline** — Android feeds MediaCodec directly or through an SDR GPU relay for shared preview and device compatibility. iOS uses `AVCaptureSession → CVPixelBuffer → VideoToolbox`. Pixel data stays in dedicated hardware buffers.
 - **H.264 & H.265** — Both codecs supported on both platforms with hardware acceleration.
 - **TCP & UDP** — Automatic mode selection via RTSP `Transport` negotiation. On iOS each frame is submitted as a single write containing individually framed RTP packets.
-- **Adaptive Bitrate** — RTCP receiver reports drive congestion control. See the iOS controls below for thresholds and thermal limits.
+- **Adaptive Bitrate** — RTCP receiver reports and TCP send queues drive [network adaptation](ios/SYNC.md#弱网恢复). Thermal limits apply independently.
 - **Real-time performance HUD** — FPS, ABR, CPU, memory, network throughput, battery, frame counters, and packet loss all visible during streaming.
 
 ## Core Features
@@ -38,6 +38,7 @@ A cross-platform native RTSP camera streaming app that turns your phone into a h
 - **GOP control** — Adjustable keyframe interval (1–120 frames)
 - **Dynamic bitrate** — 1–60 Mbps, adjustable mid-stream without restart
 - **Recommended profiles** — Endurance, Balanced and Sports select codec, bitrate, GOP and queue for the chosen size and frame rate
+- **Remote camera controls** — Query lens IDs and capabilities, switch lenses and adjust zoom, focus or white balance via [GET and PUT /v1/camera](ios/SYNC.md#远程相机控制). Use the unauthenticated HTTP service on port 9124 only on a trusted LAN.
 - **Clock interface for multi-camera setups** — A PC sets the time or NTP server of each phone over HTTP; frames then carry their capture time
 - **Codec selection** — H.264 or H.265, configurable before starting
 - **Audio** — AAC-LC 44.1 kHz (optional, disable before starting)
@@ -77,7 +78,7 @@ Settings UI                        Low-latency Queue
 - **Android idle mode** — CameraX selects the encoder dimensions. After the encoder publishes its parameters and two idle health checks pass, the app detaches the encoder input. The drain thread sleeps once CameraX releases the surface and output drains. PLAY resumes it and requests a keyframe. Rebinding restores zoom, exposure and torch settings for the selected lens. Microphone capture starts only for clients that set up audio.
 - **iOS packetization** — The encoder checks NAL lengths before counting output. A damaged access unit triggers a keyframe request and dependent frames are skipped until recovery. The sender reuses the validated NAL slices and appends any sender report before handing the TCP buffer to the writer.
 - **Low-latency queue** — The default video queue holds five frames at 30 FPS. Overflow requests a keyframe. During short socket stalls, Android Sports mode permits up to half a second of queued TCP video within the 8 MiB budget. Synchronized TCP sessions can buffer up to two seconds of frames within the byte budget, recalculated on FPS changes.
-- **Adaptive bitrate** — RTCP Receiver Reports lower the bitrate on packet loss and restore it once the network is clean
+- **Adaptive bitrate** — The sender lowers the bitrate on RTCP loss reports or TCP congestion and probes for recovery when delivery stabilizes.
 - **Dynamic parameters** — Bitrate, FPS and GOP can change during playback. On Android, changing FPS or increasing the GOP beyond the hardware configuration restarts the encoder while keeping the RTSP connection open. This can briefly interrupt video.
 - **Frame-level backpressure** — iOS limits frames in flight to four per sender. Android uses bounded queues with interruptible waits and synchronous socket writes.
 - **iOS memory bounds** — Immutable encoded frames share storage. The video queue holds up to five frames at 24–30 FPS or ten at 60–120 FPS, always capped at 8 MiB, the audio queue up to 12 packets or 64 KiB. Each sender permits four frames in flight until network completion.
@@ -162,6 +163,8 @@ The **Horizon level** switch in **More → Display** controls the phone display 
 | STAB / 防抖 | Uses standard video stabilization to reduce camera shake. For subject motion, choose a shorter exposure under Image → Sports. |
 | Rate mode / 码率模式 | Adaptive (ABR) reduces the current target by 25% when a receiver reports more than 5% loss, with a floor of 20% of the user setting. After 15 seconds of clean reports it increases the network target by 10%. Target ignores network loss for bitrate control. |
 | Thermal protection | Both iOS modes keep the full user ceiling at nominal and fair. Serious heat pauses local preview. Sustained camera pressure beyond system temperature alone or slow encoding below 90% of requested FPS while serious caps the target at 75% after 10 seconds and 50% after 45 seconds. Every 30 stable seconds restores 25 percentage points. Cooling to fair or nominal restores the full ceiling. Critical heat stops streaming and capture. Retry after cooling. The encoder targets an average bitrate. It cannot guarantee constant output. |
+| More → Display → Rotate video 180° / 画面旋转 180° | Correct an inverted mount on iOS. The setting persists across launches and lenses. It applies to the local preview and both RTSP streams. On iOS 16 and later, live changes use VideoToolbox when supported. |
+| Synchronized TCP on iOS | In Adaptive mode, Wi-Fi starts at up to 13 Mbps per camera. The app probes for available bandwidth and backs off when writes stall, even without RTCP feedback. See [clock and queue behavior](ios/SYNC.md). |
 | HUD | More → Display → Performance shows the iOS thermal level even before streaming and during cooldown. A heat cap is a percentage of the configured bitrate, independent of network adaptation. RTP is the video RTP rate. TX measures capture to local send completion, excluding receiver buffering and display. LOSS is unavailable until an RTCP report arrives. DROP estimates upstream losses using the larger of camera and encoded timestamp gap counts, then adds queue drops. |
 | Warnings | The app indicates thermal limits, camera pressure, sustained low FPS, memory warnings, low power mode and battery at or below 20%. Low FPS alone does not prove CPU throttling. |
 | Encoder recovery | Four silent checks trigger one restart if thermal conditions permit. At the fifteenth check a newly lifted restriction allows the first retry. If the restriction persists, or fifteen checks pass without output after a retry, streaming stops. Camera interruptions suspend the check. |

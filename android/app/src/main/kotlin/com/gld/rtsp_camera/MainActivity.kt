@@ -25,6 +25,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cameraManager: CameraManager
     private lateinit var streamManager: StreamManager
     private lateinit var uiController: UiController
+    private lateinit var cameraControl: RemoteCameraControl
     private lateinit var eventHandlers: MainEventHandlers
 
     private var currentLanguage: String? = null
@@ -59,6 +60,7 @@ class MainActivity : AppCompatActivity() {
         streamManager = StreamManager(this, settingsManager, videoProvider, audioProvider, cameraManager)
         cameraManager.streamManager = streamManager
         uiController = UiController(this, cameraManager, settingsManager)
+        cameraControl = RemoteCameraControl(cameraManager, uiController)
         eventHandlers = MainEventHandlers(this, cameraManager, streamManager, uiController, settingsManager, videoProvider)
 
         if (savedInstanceState != null) {
@@ -93,6 +95,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         isOnScreen = true
+        SyncService.cameraControl = cameraControl
         updateSyncService()
         syncHandler.post(syncRunnable)
     }
@@ -138,6 +141,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (SyncService.cameraControl === cameraControl) SyncService.cameraControl = null
         streamManager.stopAll()
         cameraManager.getCameraExecutor().shutdown()
         dimHandler.removeCallbacks(dimRunnable)
@@ -194,7 +198,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestPermissions() {
-        val p = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+        val p = if (settingsManager.audioEnabled) arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+            else arrayOf(Manifest.permission.CAMERA)
         if (p.all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }) {
             cameraManager.startCameraX()
             maybeAutoStart()
@@ -203,7 +208,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onRequestPermissionsResult(rc: Int, p: Array<out String>, gr: IntArray) {
         super.onRequestPermissionsResult(rc, p, gr)
-        if (rc == 101 && gr.isNotEmpty() && gr[0] == PackageManager.PERMISSION_GRANTED) {
+        if (rc == 101 && ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED) {
             cameraManager.startCameraX()
             maybeAutoStart()
         }

@@ -2,6 +2,8 @@ package com.gld.rtsp_camera
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import androidx.preference.PreferenceManager
@@ -14,6 +16,9 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.UUID
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.max
@@ -23,12 +28,12 @@ class SyncStatus(
     val cameraID: String, val state: String, val server: String,
     val offsetMS: Double?, val rttMS: Double?, val estimateMS: Double?,
     val driftPPM: Double?, val ageSeconds: Double?, val samples: Int,
-    val httpReady: Boolean, val error: String?
+    val httpReady: Boolean, val error: String?, val rejectedBatches: Int = 0
 ) {
     fun toJson(): String {
         val o = JSONObject()
         o.put("cameraID", cameraID).put("state", state).put("server", server)
-            .put("samples", samples).put("httpReady", httpReady)
+            .put("samples", samples).put("httpReady", httpReady).put("rejectedBatches", rejectedBatches)
         // Absent rather than null, like the iOS app
         offsetMS?.let { o.put("offsetMS", it) }
         rttMS?.let { o.put("rttMS", it) }
@@ -47,6 +52,7 @@ class SyncStatus(
 object SyncService {
     private const val TAG = "SyncService"
     const val HTTP_PORT = 9124
+    @Volatile internal var cameraControl: RemoteCameraControl? = null
 
     private lateinit var prefs: SharedPreferences
     var cameraID = ""; private set
@@ -125,7 +131,7 @@ object SyncService {
         return SyncClock.read { fit ->
             val sample = fit.points.lastOrNull()
             if (sample == null) {
-                SyncStatus(cameraID, "waiting", server, null, null, null, null, null, 0, ready, error)
+                SyncStatus(cameraID, "waiting", server, null, null, null, null, null, 0, ready, error, fit.rejectedBatches)
             } else {
                 val age = max(0.0, now - sample.time)
                 val offset = fit.offset(now)
@@ -138,7 +144,7 @@ object SyncService {
                     else -> "poor"
                 }
                 SyncStatus(cameraID, state, server, offset * 1000, sample.delay * 1000, estimate * 1000,
-                    fit.drift * 1e6, age, fit.points.size, ready, error)
+                    fit.drift * 1e6, age, fit.points.size, ready, error, fit.rejectedBatches)
             }
         }
     }
@@ -205,11 +211,10 @@ object SyncService {
     }
 
     @Synchronized
-    private fun submit(from: Poller, batch: List<ClockSample>) {
-        if (poller === from) SyncClock.update(batch) // else: a late answer from the previous server
-    }
+    private fun submit(from: Poller, batch: List<ClockSample>): Boolean =
+        poller === from && SyncClock.update(batch)
 
-    /** Five probes every ten seconds; the best three decide (see [ClockFit]). */
+    /** Stagger probes across phones. Retry a rejected burst sooner only if the server replied. */
     private class Poller(private val host: String, private val port: Int) : Thread("CameraClock") {
         private val lock = java.util.concurrent.locks.ReentrantLock()
         private val wake = lock.newCondition()
@@ -247,15 +252,17 @@ object SyncService {
         override fun run() {
             try {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
-                while (pause(10_000, untilRequested = true)) {
+                var retry = false
+                while (pause(if (retry) 3_000 else 10_000, untilRequested = true)) {
                     lock.lock()
                     try { requested = false; polling = true; lastStart = SyncClock.now() } finally { lock.unlock() }
-                    val batch = ArrayList<ClockSample>(5)
-                    for (i in 0 until 5) {
+                    val batch = ArrayList<ClockSample>(8)
+                    for (i in 0 until (if (retry) 8 else 5)) {
+                        if (i >= 5 && batch.isEmpty()) break
+                        if (i > 0 && !pause(kotlin.random.Random.nextLong(100, 151), untilRequested = false)) return
                         probe()?.let { batch.add(it) }
-                        if (!pause(120, untilRequested = false)) return
                     }
-                    submit(this, batch)
+                    retry = !submit(this, batch) && batch.isNotEmpty()
                     lock.lock()
                     try { polling = false } finally { lock.unlock() }
                 }
@@ -340,6 +347,23 @@ object SyncService {
             }, "SyncHttpClient").apply { isDaemon = true }.start()
         }
 
+        // Wait only on this socket's worker. Expired requests must not mutate a later session.
+        private fun camera(command: CameraCommand, deadline: Long): CameraReply {
+            val owner = cameraControl ?: return CameraReply.busy
+            val until = minOf(deadline, System.nanoTime() + 1_000_000_000L)
+            val task = FutureTask {
+                if (stopped || owner !== cameraControl || System.nanoTime() >= until) CameraReply.busy
+                else owner.handle(command)
+            }
+            Handler(Looper.getMainLooper()).post(task)
+            return try {
+                task.get(until - System.nanoTime(), TimeUnit.NANOSECONDS)
+            } catch (_: TimeoutException) {
+                task.cancel(false)
+                CameraReply.busy
+            }
+        }
+
         private fun serve(client: Socket, caller: String) {
             val deadline = System.nanoTime() + 3_000_000_000L
             val input = client.getInputStream()
@@ -359,6 +383,15 @@ object SyncService {
             var body = "{}"
             val code = when (request.line) {
                 "GET /v1/status HTTP/1.1" -> { body = status().toJson(); "200 OK" }
+                "GET /v1/camera HTTP/1.1", ControlRequest.PUT_CAMERA -> {
+                    val command = if (request.line == ControlRequest.PUT_CAMERA)
+                        request.body?.let { CameraCommand.parse(it) } else CameraCommand.Snapshot
+                    if (command == null) "400 Bad Request" else {
+                        val reply = camera(command, deadline)
+                        body = reply.body
+                        reply.code
+                    }
+                }
                 ControlRequest.PUT_NTP -> request.body?.let { changeSource(it, caller) } ?: "400 Bad Request"
                 ControlRequest.PUT_TIME -> request.body?.let { setTime(it, received) } ?: "400 Bad Request"
                 "POST /v1/sync HTTP/1.1" ->
@@ -378,6 +411,7 @@ object SyncService {
 class ControlRequest(val line: String, val body: ByteArray?) {
     companion object {
         const val MAX_BYTES = 4096
+        const val PUT_CAMERA = "PUT /v1/camera HTTP/1.1"
         const val PUT_NTP = "PUT /v1/ntp HTTP/1.1"
         const val PUT_TIME = "PUT /v1/time HTTP/1.1"
 
@@ -394,7 +428,7 @@ class ControlRequest(val line: String, val body: ByteArray?) {
             val lines = String(data, 0, end, Charsets.ISO_8859_1).split("\r\n")
             fun header(name: String) = lines.drop(1).filter { it.startsWith("$name:", ignoreCase = true) }
                 .map { it.substring(name.length + 1).trim() }
-            if (lines[0] != PUT_NTP && lines[0] != PUT_TIME) return ControlRequest(lines[0], null)
+            if (lines[0] != PUT_NTP && lines[0] != PUT_TIME && lines[0] != PUT_CAMERA) return ControlRequest(lines[0], null)
 
             val start = end + 4
             val size = header("Content-Length").singleOrNull()?.toIntOrNull()

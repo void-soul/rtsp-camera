@@ -194,4 +194,44 @@ class SyncClockTest {
         assertNull("no length", http("PUT /v1/ntp HTTP/1.1\r\n\r\nabcd")!!.body)
         assertNull("oversized", http("PUT /v1/ntp HTTP/1.1\r\nContent-Length: 513\r\n\r\n")!!.body)
     }
+
+    @Test
+    fun rejectsConsistentButLateSamplesAndIgnoresAnAsymmetricOutlier() {
+        val fit = ClockFit()
+        val delayed = List(5) { ClockSample(5.0, -0.159, 0.058) }
+        assertFalse(fit.update(delayed, 5.0, live = true))
+        assertTrue(fit.points.isEmpty())
+        val good = batch(10.0, -0.165)
+        val outlier = ClockSample(10.0, -0.145, 0.001)
+        assertTrue(fit.update(good + outlier, 10.0, live = false))
+        assertFalse(fit.update(delayed.map { ClockSample(20.0, it.offset, it.delay) }, 20.0, live = true))
+        assertEquals(-0.165, fit.offset(30.0), 1e-9)
+        assertEquals(2, fit.rejectedBatches)
+        fit.changeSource(31.0)
+        assertEquals(0, fit.rejectedBatches)
+    }
+
+    @Test
+    fun confirmsClockStepsFromDistinctBurstsAndKeepsSlewLimit() {
+        val fit = ClockFit()
+        repeat(6) { fit.update(batch(it * 10.0, 0.0), it * 10.0, live = false) }
+        val jump = batch(61.0, 0.025)
+        assertFalse(fit.update(jump, 61.0, live = true))
+        assertFalse(fit.update(jump, 62.0, live = true))
+        assertFalse(fit.update(batch(65.0, 0.025), 65.0, live = true))
+        assertTrue(fit.update(batch(69.0, 0.025), 69.0, live = true))
+        assertEquals(0.0, fit.offset(69.0), 1e-9)
+        assertEquals(0.005, fit.offset(74.0), 1e-9)
+        assertEquals(0.025, fit.offset(95.0), 1e-9)
+        assertEquals(1, fit.points.size)
+    }
+
+    @Test
+    fun recentMedianSuppressesOneNoisyBurst() {
+        val fit = ClockFit()
+        for (t in 0..3) fit.update(batch(t * 5.0, 0.0), t * 5.0, live = false)
+        assertTrue(fit.update(batch(20.0, 0.004), 20.0, live = true))
+        assertEquals(0.0, fit.offset(24.0), 1e-9)
+        assertFalse(fit.update(batch(15.0, 0.0), 25.0, live = true))
+    }
 }

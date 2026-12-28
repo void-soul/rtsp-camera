@@ -63,6 +63,9 @@ class StreamManager: NSObject, ObservableObject {
     
     override init() {
         super.init()
+        SyncService.shared.cameraHandler = { [weak self] command in
+            self?.controlCamera(command) ?? .busy
+        }
         setupCallbacks()
         NotificationCenter.default.addObserver(self, selector: #selector(releaseQueuedFrames),
             name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
@@ -94,11 +97,9 @@ class StreamManager: NSObject, ObservableObject {
             self?.videoFrameProvider.recordCaptureDrop(reason: reason)
         }
         // Prime SDP once. A listener with no viewers does not need continuous encoding.
-        cameraManager.onVideoSampleBuffer = { [weak self] sampleBuffer in
+        cameraManager.onVideoSampleBuffer = { [weak self] pixelBuffer, pts in
             guard let self else { return }
 
-            guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             let timestampUs = Int64(CMTimeGetSeconds(pts) * 1_000_000)
 
             if self.videoFrameProvider.hasConsumer || self.videoEncoder.needsParameterSets {
@@ -138,10 +139,11 @@ class StreamManager: NSObject, ObservableObject {
         applyEncoderSettings(resetNetwork: reset)
     }
 
-    func applyEncoderSettings(resetNetwork: Bool) {
+    func applyEncoderSettings(resetNetwork: Bool, wifiStart: Bool = false) {
         guard isServerRunning else { return }
         let s = SettingsManager.shared
         if resetNetwork {
+            tcpPressure = TCPBackpressure(wifiStart: wifiStart && s.adaptiveBitrate)
             networkTarget = s.bitrate * 1_000_000
             abrZeroLossDuration = 0
             abrLastLossCheckTime = CACurrentMediaTime()
@@ -489,11 +491,15 @@ class StreamManager: NSObject, ObservableObject {
         // fresh timeline so idle time cannot turn into a burst on PLAY.
         videoEncoder.stop()
         wantsRecoveryWindow = isTcp && sharedStreamState.includeCaptureTime
+        wifiPlayback = connection.currentPath?.usesInterfaceType(.wifi) == true
+        applyEncoderSettings(resetNetwork: true, wifiStart: wantsRecoveryWindow && wifiPlayback)
+        guard isServerRunning else { return }
+        // Attach only after VT is ready. Otherwise the first frame waits on
+        // session creation and AVCapture discards its immediate successors.
         videoFrameProvider.setConsumer { [weak sender = videoSender] frame in
             sender?.sendFrame(.video(frame.data), timestampUs: frame.timestampUs)
         }
-        applyEncoderSettings(resetNetwork: true)
-        guard isServerRunning else { return }
+        videoEncoder.requestKeyframe()
         if let audioSender {
             audioFrameProvider.setConsumer { [weak audioSender] frame in
                 audioSender?.sendFrame(.audio(frame.data), timestampUs: frame.timestampUs)
@@ -502,7 +508,36 @@ class StreamManager: NSObject, ObservableObject {
     }
 
     /// A synchronized TCP session buffers short stalls, except while memory is tight.
-    private var wantsRecoveryWindow = false
+    private var tcpPressure = TCPBackpressure()
+    private var pressureTimer: Timer?
+    private var wifiPlayback = false
+    private var wantsRecoveryWindow = false {
+        didSet {
+            pressureTimer?.invalidate()
+            pressureTimer = nil
+            tcpPressure = TCPBackpressure()
+            guard wantsRecoveryWindow else { return }
+            let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+                self?.checkBackpressure()
+            }
+            pressureTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+    }
+
+    private func checkBackpressure() {
+        guard let sender = videoSender, SettingsManager.shared.adaptiveBitrate else { return }
+        let sync = SyncService.shared.status
+        let healthy = sync.state == "off" || sync.state == "manual" ||
+            ((sync.ageSeconds ?? 999) < 20 && (sync.rttMS ?? 999) < 16)
+        if tcpPressure.sample(now: CACurrentMediaTime(), pendingMS: videoFrameProvider.queuedMilliseconds,
+                              deliveryMS: sender.deliveryStats.latencyMs, target: abrTargetBitrate,
+                              user: SettingsManager.shared.bitrate * 1_000_000, canGrow: !wifiPlayback || healthy,
+                              timingCongested: wifiPlayback && sync.timingCongested) {
+            updateTarget()
+        }
+    }
+
     private func updateRecoveryWindow() {
         let recover = wantsRecoveryWindow && !memoryPressure
         videoFrameProvider.setExpectedFPS(SettingsManager.shared.fps, recover: recover)
@@ -534,7 +569,7 @@ class StreamManager: NSObject, ObservableObject {
     }
 
     private func updateTarget() {
-        abrTargetBitrate = min(networkTarget, abrCeiling())
+        abrTargetBitrate = min(networkTarget, abrCeiling(), tcpPressure.ceiling)
         videoEncoder.updateDynamicBitrate(bps: abrTargetBitrate)
         abrTargetBitrateMbps = Double(abrTargetBitrate) / 1_000_000
     }

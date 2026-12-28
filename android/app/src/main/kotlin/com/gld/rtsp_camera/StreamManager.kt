@@ -3,6 +3,8 @@ package com.gld.rtsp_camera
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
@@ -41,6 +43,21 @@ class StreamManager(
     private var appliedBitrate = 0
 
     private val handler = Handler(Looper.getMainLooper())
+    // A second is longer than the sports recovery queue. Sample while a TCP
+    // client is playing. Keep capture callbacks free of network and codec work.
+    private val pressureCheck = object : Runnable {
+        private var lastSent = 0L
+        override fun run() {
+            if (!tcpPlayback || !mainPlaying) return
+            val sent = getSentFrames()
+            bitrate.onTcpTick(SystemClock.elapsedRealtime(), getQueueSize(), videoProvider.totalDroppedFrames,
+                settingsManager.fps, sent > lastSent)
+            lastSent = sent
+            applyBitrate()
+            handler.postDelayed(this, 200)
+        }
+    }
+
     private val ticker = object : Runnable {
         override fun run() {
             tick()
@@ -57,6 +74,7 @@ class StreamManager(
 
     // The current session may buffer through network stalls (synchronized TCP recording)
     @Volatile private var tcpPlayback = false
+    @Volatile private var slowWifi = false
     @Volatile private var wantsRecoveryWindow = false
     @Volatile private var memoryPressureUntil = 0.0
 
@@ -133,10 +151,20 @@ class StreamManager(
         videoEncoder?.updateBitrate(target)
     }
 
-    /** User bitrate or a fresh encoder: start again from the full rate. */
-    private fun resetBitrate() {
+    @Suppress("DEPRECATION")
+    private fun on24GHzWifi(): Boolean = runCatching {
+        val context = activity.applicationContext
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+        caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
+            (context.getSystemService(Context.WIFI_SERVICE) as WifiManager).connectionInfo.frequency in 2400..2500
+    }.getOrDefault(false)
+
+    private fun resetBitrate(newSession: Boolean = false) {
         val user = settingsManager.bitrate * 1_000_000
-        bitrate.reset(user, settingsManager.adaptiveBitrate, SystemClock.elapsedRealtime())
+        bitrate.reset(user, settingsManager.adaptiveBitrate, SystemClock.elapsedRealtime(),
+            tcp = tcpPlayback, slowBand = newSession && slowWifi,
+            dropped = videoProvider.totalDroppedFrames)
         applyBitrate()
     }
 
@@ -339,6 +367,7 @@ class StreamManager(
             // Start with a keyframe and no older audio: seconds of old audio would set the shared
             // start PTS and break A/V sync.
             tcpPlayback = tcpOutput != null
+            slowWifi = tcpPlayback && on24GHzWifi()
             wantsRecoveryWindow = tcpPlayback && server.captureTime
             updateRecoveryWindow()
             videoProvider.setExpectedFps(settingsManager.fps)
@@ -359,11 +388,13 @@ class StreamManager(
             vs.onClientActivity = server.currentSessionActivity()
             vs.onTransportError = disconnect
             vs.setPacketLossCallback { if (videoSender === vs) onReceiverReport(it) }
-            resetBitrate()
+            resetBitrate(newSession = true)
             videoSender = vs
             Thread({ vs.start() }, "VideoRTPSender").start()
             handler.post {
                 if (videoSender === vs && isStreaming()) {
+                    handler.removeCallbacks(pressureCheck)
+                    if (tcpPlayback) handler.postDelayed(pressureCheck, 200)
                     val resuming = !cameraManager.encoderInputEnabled
                     watchdog.onPlay(resuming)
                     if (resuming) {
@@ -436,6 +467,8 @@ class StreamManager(
             videoSender?.stop(); videoSender = null
             stopAudio()
             tcpPlayback = false
+            slowWifi = false
+            handler.removeCallbacks(pressureCheck)
             wantsRecoveryWindow = false
             videoProvider.setConsumerActive(false)
             updateRecoveryWindow()
@@ -477,7 +510,8 @@ class StreamManager(
         val healthy = now() >= memoryPressureUntil
         val recover = wantsRecoveryWindow && healthy
         videoProvider.updateRecoveryWindow(recover, settingsManager.fps,
-            sportsTcp = healthy && tcpPlayback && settingsManager.streamMode == StreamMode.SPORTS)
+            sportsTcp = healthy && tcpPlayback && settingsManager.streamMode == StreamMode.SPORTS,
+            slowWifi = slowWifi && settingsManager.adaptiveBitrate)
         audioProvider.limit = if (recover) 87 else 12
     }
 

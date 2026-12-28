@@ -1,0 +1,141 @@
+package com.gld.rtsp_camera
+
+import android.hardware.camera2.CaptureRequest
+import androidx.camera.core.CameraState
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** Apply one control at a time, since switching lenses restores its own saved controls. */
+internal sealed class CameraCommand {
+    object Snapshot : CameraCommand()
+    data class Lens(val id: String) : CameraCommand()
+    data class Zoom(val ratio: Double) : CameraCommand()
+    data class Focus(val position: Double?) : CameraCommand()
+    data class WhiteBalance(val preset: String) : CameraCommand()
+    data class Rotated180(val enabled: Boolean) : CameraCommand()
+
+    fun inRange(minZoom: Float, maxZoom: Float) = when (this) {
+        // Compare at CameraX precision. The JSON minimum 0.6 is below 0.6f.toDouble().
+        is Zoom -> ratio.toFloat() in minZoom..maxZoom
+        is Focus -> position == null || position in 0.0..1.0
+        else -> true
+    }
+
+    companion object {
+        // Android JSONObject accepts duplicate keys and non-JSON literals. Match the iOS wire format.
+        private val singleField = Regex("""\s*\{\s*"[A-Za-z0-9]+"\s*:\s*(?:"(?:[^"\\\x00-\x1f]|\\.)*"|true|false|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[Ee][+-]?[0-9]+)?)\s*\}\s*""")
+
+        fun parse(data: ByteArray): CameraCommand? {
+            return try {
+                val textBody = data.decodeToString(throwOnInvalidSequence = true)
+                if (!singleField.matches(textBody)) return null
+                val json = JSONObject(textBody)
+                val key = json.keys().next()
+                val value = json.get(key)
+                val number = (value as? Number)?.toDouble()?.takeIf { it.isFinite() }
+                val text = (value as? String)?.takeIf { it.isNotEmpty() }
+                when (key) {
+                    "lens" -> text?.let { Lens(it) }
+                    "zoom" -> number?.let { Zoom(it) }
+                    "focus" -> if (text == "auto") Focus(null) else number?.let { Focus(it) }
+                    "whiteBalance" -> text?.let { WhiteBalance(it) }
+                    "rotated180" -> (value as? Boolean)?.let { Rotated180(it) }
+                    else -> null
+                }
+            } catch (_: Exception) { null }
+        }
+    }
+}
+
+internal data class CameraReply(val code: String, val body: String = "{}") {
+    companion object {
+        val busy = CameraReply("409 Conflict")
+        val unsupported = CameraReply("422 Unprocessable Entity")
+        val accepted = CameraReply("202 Accepted")
+    }
+}
+
+/** Called only from the main thread, just like the controls in UiController. */
+internal class RemoteCameraControl(private val camera: CameraManager, private val ui: UiController) {
+    private val whiteBalances = mapOf(
+        "AUTO" to CaptureRequest.CONTROL_AWB_MODE_AUTO,
+        "CLOUDY" to CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT,
+        "DAYLIGHT" to CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT,
+        "FLUORESCENT" to CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT,
+        "INCANDESCENT" to CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT
+    )
+
+    fun handle(command: CameraCommand): CameraReply {
+        val caps = camera.getCameraCaps()
+        val lens = camera.selectedLens
+        val ready = lens != null && caps != null &&
+            camera.getCamera()?.cameraInfo?.cameraState?.value?.type == CameraState.Type.OPEN &&
+            !camera.changingLens && camera.streamManager?.isStarting() == false
+        val manual = caps?.supportsManualFocus == true && caps.maxDiopters > 0f
+        if (command == CameraCommand.Snapshot) {
+            val lenses = JSONArray()
+            camera.lensOptions.forEach {
+                val selectable = ready && camera.canSelect(it)
+                val info = JSONObject().put("id", it.key).put("kind", it.kind.name.lowercase())
+                    .put("selectable", selectable)
+                if (selectable && lens?.kind == LensKind.AUTO && lens.logicalId == it.logicalId) {
+                    info.put("switchZoom", it.logicalZoom)
+                }
+                lenses.put(info)
+            }
+            val state = JSONObject().put("cameraID", SyncService.cameraID)
+                .put("ready", ready).put("streaming", camera.isStreaming)
+                .put("switching", camera.changingLens).put("lens", lens?.key ?: "").put("lenses", lenses)
+            if (ready) {
+                val physical = camera.activePhysical ?: lens.takeUnless { it.kind == LensKind.AUTO }
+                state.put("physicalLens", physical?.key)
+                    .put("zoom", camera.zoomRatio).put("minZoom", caps.minZoom).put("maxZoom", caps.maxZoom)
+                    .put("manualFocusSupported", manual).put("autoFocusSupported", caps.supportsAutoFocus)
+                    .put("focus", when {
+                        manual && camera.isManualFocus -> 1f - camera.currentFocusDistance / caps.maxDiopters
+                        caps.supportsAutoFocus -> "auto"
+                        else -> null
+                    })
+                    .put("whiteBalance", whiteBalances.entries.firstOrNull { it.value == camera.currentWbMode }?.key)
+                    .put("whiteBalances", JSONArray(whiteBalances.filterValues { it in caps.supportedWb }.keys))
+            }
+            return CameraReply("200 OK", state.toString())
+        }
+
+        if (!ready) return CameraReply.busy
+        if (!command.inRange(caps.minZoom, caps.maxZoom)) return CameraReply.unsupported
+        when (command) {
+            CameraCommand.Snapshot -> return CameraReply.busy
+            is CameraCommand.Lens -> {
+                val target = camera.lensOptions.firstOrNull { it.key == command.id }
+                    ?: return CameraReply.unsupported
+                if (!camera.canSelect(target)) return CameraReply.unsupported
+                camera.selectLens(target)
+            }
+            is CameraCommand.Zoom -> {
+                camera.dialZoom(command.ratio.toFloat())
+            }
+            is CameraCommand.Focus -> {
+                val position = command.position
+                if (position == null) {
+                    if (!caps.supportsAutoFocus) return CameraReply.unsupported
+                    camera.setFocus(null)
+                } else {
+                    if (!manual) return CameraReply.unsupported
+                    camera.setFocus(((1.0 - position) * caps.maxDiopters).toFloat())
+                }
+            }
+            is CameraCommand.WhiteBalance -> {
+                val mode = whiteBalances[command.preset] ?: return CameraReply.unsupported
+                if (mode !in caps.supportedWb) return CameraReply.unsupported
+                camera.setWhiteBalance(mode)
+                camera.applyCamera2Options()
+            }
+            is CameraCommand.Rotated180 -> return CameraReply.unsupported
+        }
+        ui.deactivateDial()
+        ui.updateCameraControls()
+        ui.updateLensLabel()
+        return CameraReply.accepted
+    }
+}

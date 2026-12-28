@@ -13,6 +13,8 @@ struct SyncStatus: Codable, Equatable {
     var driftPPM: Double?
     var ageSeconds: Double?
     var samples: Int = 0
+    var rejectedBatches = 0
+    var timingCongested = false
     var httpReady = false
     var error: String?
 }
@@ -21,6 +23,8 @@ struct SyncStatus: Codable, Equatable {
 /// There is nothing to configure on the phone.
 final class SyncService: ObservableObject {
     static let shared = SyncService()
+    // Installed and invoked on the main queue.
+    var cameraHandler: ((CameraCommand) -> CameraReply)?
     @Published private(set) var status: SyncStatus
     let cameraID: String
     private let queue = DispatchQueue(label: "camera.clock", qos: .userInitiated)
@@ -30,11 +34,10 @@ final class SyncService: ObservableObject {
         let d = UserDefaults.standard
         let id = d.string(forKey: "cameraID") ?? "CAM-" + UUID().uuidString.prefix(6)
         d.set(id, forKey: "cameraID")
-        let port = UInt16(exactly: d.integer(forKey: "syncPort")) ?? 123
-        let source = d.bool(forKey: "syncEnabled") ? d.string(forKey: "syncSource") ?? "" : ""
+        let (source, port) = SavedTimeSource.load(d)
         cameraID = id
         worker = ClockWorker(queue: queue, id: id, source: Self.local(source) ? source : "",
-                             port: port == 0 ? 123 : port)
+                             port: port)
         status = worker.status
         worker.publish = { [weak self] state in
             DispatchQueue.main.async { self?.status = state }
@@ -77,6 +80,9 @@ private final class ClockWorker {
     var lastStart = -10.0
     var batch: [ClockSample] = []
     var lastChange = -10.0
+    private var lastReply = -Double.infinity
+    private var rejected = false
+    private var followups = 0
     var timer: DispatchSourceTimer?
 
     init(queue: DispatchQueue, id: String, source: String, port: UInt16) {
@@ -119,6 +125,8 @@ private final class ClockWorker {
 
     func cancelPoll() {
         generation &+= 1
+        lastReply = -.infinity
+        rejected = false
         probe?.cancel()
         probe = nil
         polling = false
@@ -141,6 +149,7 @@ private final class ClockWorker {
         var next = SyncStatus(cameraID: status.cameraID, state: "off",
                               server: source.isEmpty ? "" : "\(source):\(port)",
                               httpReady: status.httpReady, error: status.error)
+        next.rejectedBatches = fit.rejectedBatches
         if let set = manual {
             next.state = "manual"
             next.remainingMS = fit.remainingCorrection(at: now) * 1000
@@ -158,6 +167,8 @@ private final class ClockWorker {
             next.estimateMS = estimate * 1000
             next.ageSeconds = age
             next.samples = fit.points.count
+            // A silent server is not evidence that the video link is saturated.
+            next.timingCongested = age >= 18 && rejected && now - lastReply < 6
         } else if !source.isEmpty { next.state = "waiting" }
         guard next != status || next.state != "off" else { return }
         status = next
@@ -170,7 +181,8 @@ private final class ClockWorker {
               SyncService.local(source) else { return false }
         polling = true
         lastStart = now
-        nextPoll = now + 10
+        followups = 0
+        nextPoll = now + Double.random(in: 9...11)
         batch.removeAll(keepingCapacity: true)
         sample(0)
         return true
@@ -178,13 +190,35 @@ private final class ClockWorker {
 
     func sample(_ index: Int) {
         guard running else { return }
-        guard index < 5 else {
-            polling = false
-            clock.update(batch)
+        // Collect more candidates on a busy path, without extending a timeout
+        // when the server is unreachable.
+        let budget = rejected && !batch.isEmpty ? 8 : 5
+        guard index < budget else {
+            rejected = !clock.update(batch)
             refresh()
+            if rejected {
+                // A common reference can move while one camera is in holdover.
+                // Confirm a new offset with independent bursts now, not tens of
+                // seconds later. Never count the same samples twice.
+                if followups < 2, let pending = clock.snapshot().candidate,
+                   batch.contains(where: { $0.time == pending.time }) {
+                    followups += 1
+                    batch.removeAll(keepingCapacity: true)
+                    let current = generation
+                    queue.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                        guard let self, current == self.generation else { return }
+                        self.sample(0)
+                    }
+                    return
+                }
+                nextPoll = max(lastStart + 3, SyncClock.now + Double.random(in: 1...3))
+            }
+            polling = false
             return
         }
-        let c = NWConnection(host: NWEndpoint.Host(source), port: NWEndpoint.Port(integerLiteral: port), using: .udp)
+        let parameters = NWParameters.udp
+        parameters.serviceClass = .responsiveData
+        let c = NWConnection(host: NWEndpoint.Host(source), port: NWEndpoint.Port(integerLiteral: port), using: parameters)
         probe = c
         queue.asyncAfter(deadline: .now()+0.65) { [weak self, weak c] in
             if let c { self?.finish(c, index) }
@@ -202,6 +236,7 @@ private final class ClockWorker {
                 let end = SyncClock.now
                 guard let self, let c, self.probe === c, self.running else { return }
                 if let data, let s = ClockSample.parse(data, sent: sent, received: end, cookie: cookie, base: self.clock.base) {
+                    self.lastReply = end
                     self.batch.append(s)
                 }
                 self.finish(c, index)
@@ -311,10 +346,7 @@ private final class ClockWorker {
     private func save(_ host: String, _ newPort: UInt16) {
         source = host
         port = newPort
-        let d = UserDefaults.standard
-        d.set(!host.isEmpty, forKey: "syncEnabled")
-        d.set(host, forKey: "syncSource")
-        d.set(Int(newPort), forKey: "syncPort")
+        SavedTimeSource.save(.standard, host: host, port: newPort)
     }
 
     /// PUT /v1/time. Refused while an NTP server is in charge, which would undo it.
@@ -344,11 +376,14 @@ private final class ClockWorker {
             let code: String
             var body = Data("{}".utf8)
             switch lines.first {
+            case "GET /v1/camera HTTP/1.1":
+                self.camera(.snapshot, to: c)
+                return
             case "GET /v1/status HTTP/1.1":
                 self.refresh()
                 code = "200 OK"
                 body = (try? JSONEncoder().encode(self.status)) ?? body
-            case "PUT /v1/ntp HTTP/1.1", "PUT /v1/time HTTP/1.1":
+            case "PUT /v1/ntp HTTP/1.1", "PUT /v1/time HTTP/1.1", "PUT /v1/camera HTTP/1.1":
                 let lengths = lines.dropFirst().filter { $0.lowercased().hasPrefix("content-length:") }
                 guard lengths.count == 1, let length = Int(lengths[0].dropFirst(15).trimmingCharacters(in: .whitespaces)),
                       (1...512).contains(length), length <= 4096-end.upperBound,
@@ -362,6 +397,14 @@ private final class ClockWorker {
                     return
                 }
                 if payload.count != length { code = "400 Bad Request" }
+                else if lines[0] == "PUT /v1/camera HTTP/1.1" {
+                    guard let command = CameraCommand.parse(payload) else {
+                        code = "400 Bad Request"
+                        break
+                    }
+                    self.camera(command, to: c)
+                    return
+                }
                 else if lines[0].hasPrefix("PUT /v1/ntp") { code = self.changeSource(payload, from: caller) }
                 else { code = self.setTime(payload) }
             case "POST /v1/sync HTTP/1.1":
@@ -369,8 +412,25 @@ private final class ClockWorker {
                     (self.poll() ? "202 Accepted" : "429 Too Many Requests")
             default: code = "404 Not Found"
             }
-            let header = "HTTP/1.1 \(code)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-            self.reply(Data(header.utf8)+body, to: c)
+            self.respond(code, body, to: c)
         }
+    }
+
+    private func camera(_ command: CameraCommand, to c: NWConnection) {
+        let deadline = DispatchTime.now() + 1
+        DispatchQueue.main.async { [weak self, weak c] in
+            guard let self, let c else { return }
+            let result: CameraReply = .now() < deadline
+                ? (SyncService.shared.cameraHandler?(command) ?? .busy) : .busy
+            self.queue.async {
+                guard self.running, self.clients[ObjectIdentifier(c)] === c else { return }
+                self.respond(result.code, result.body, to: c)
+            }
+        }
+    }
+
+    private func respond(_ code: String, _ body: Data, to c: NWConnection) {
+        let header = "HTTP/1.1 \(code)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        reply(Data(header.utf8) + body, to: c)
     }
 }

@@ -150,16 +150,29 @@ class BitrateController {
     private var cleanMs = 0L
     private var lastReportMs = 0L
     private var adaptive = true
+    private var tcp = false
+    private var lastDrops = 0L
+    private var lastReduction = 0L
+    private var clearSince = 0L
+    private var queuedTicks = 0
+    private var probing = false
 
     @get:Synchronized
     val target: Int
         get() = min(network, max(user / 5, (user * thermal).toInt()))
 
-    /** New user bitrate or a new session: start again from the full rate. */
+    /** Only adaptive TCP sessions on 2.4 GHz Wi-Fi start with a bandwidth probe. */
     @Synchronized
-    fun reset(userBps: Int, adaptive: Boolean, nowMs: Long) {
+    fun reset(userBps: Int, adaptive: Boolean, nowMs: Long, tcp: Boolean = false,
+              slowBand: Boolean = false, dropped: Long = 0) {
         user = userBps
-        network = userBps
+        this.tcp = tcp
+        lastDrops = dropped
+        lastReduction = nowMs - 1000
+        clearSince = nowMs
+        queuedTicks = 0
+        probing = adaptive && tcp && slowBand
+        network = if (probing) min(userBps, max(userBps / 5, 8_000_000)) else userBps
         this.adaptive = adaptive
         cleanMs = 0
         lastReportMs = nowMs
@@ -167,6 +180,42 @@ class BitrateController {
 
     @Synchronized
     fun setThermal(factor: Double) { thermal = factor }
+
+    // TCP retransmissions hide loss from RTCP. Only use actual send backlog or
+    // queue eviction, not capture timestamp gaps caused by changing lenses.
+    @Synchronized
+    fun onTcpTick(nowMs: Long, queued: Int, dropped: Long, fps: Int, delivered: Boolean) {
+        if (!adaptive || !tcp) return
+        val overflow = dropped > lastDrops
+        lastDrops = dropped
+        val backlogged = queued >= max(2, (fps + 9) / 10)
+        queuedTicks = if (backlogged) queuedTicks + 1 else 0
+        if (overflow || queuedTicks >= 2 || queued * 4 >= fps) {
+            clearSince = nowMs
+            if (nowMs - lastReduction >= 1000) {
+                // The synchronized TCP queue only holds two seconds. With
+                // 750 ms already pending, another 20% step can leave it full
+                // before the next one-second rate adjustment.
+                val percent = when {
+                    fps > 0 && queued * 4 >= fps * 3 -> 50
+                    overflow -> 65
+                    else -> 80
+                }
+                network = max(user / 5, (target.toLong() * percent / 100).toInt())
+                probing = false
+                lastReduction = nowMs
+            }
+            return
+        }
+        if (backlogged || !delivered || thermal < 1.0) {
+            clearSince = nowMs
+            return
+        }
+        if (network < user && nowMs - clearSince >= (if (probing) 8000 else 15000)) {
+            network = min(user.toLong(), network.toLong() * (if (probing) 115 else 110) / 100).toInt()
+            clearSince = nowMs
+        }
+    }
 
     /** RTCP receiver report. [fractionLost] is in 1/256. */
     @Synchronized
@@ -177,6 +226,12 @@ class BitrateController {
         if (fractionLost > 12) { // more than ~5%
             network = max(user / 5, (target.toLong() * 3 / 4).toInt())
             cleanMs = 0
+            lastReduction = nowMs
+            clearSince = nowMs
+            probing = false
+        } else if (tcp) {
+            // The tick owns recovery even when clients send clean receiver reports.
+            return
         } else if (fractionLost <= 2) {
             cleanMs += min(elapsed, 5_000L)
             if (cleanMs >= 15_000 && network < user) {

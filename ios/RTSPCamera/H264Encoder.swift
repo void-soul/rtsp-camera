@@ -57,7 +57,9 @@ class H264Encoder {
     fileprivate var _vps: Data?
     
     var needsParameterSets: Bool {
-        lock.lock()
+        // Only used for idle SDP priming. Never hold an old capture buffer
+        // waiting for VideoToolbox to finish creating a new PLAY session.
+        guard lock.try() else { return false }
         defer { lock.unlock() }
         return session != nil && (_sps == nil || _pps == nil || (_currentCodec == "h265" && _vps == nil))
     }

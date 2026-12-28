@@ -90,7 +90,15 @@ class MainEventHandlers(
                 cameraManager.setTorch(!cameraManager.isTorchOn)
                 uiController.updateTogglesUI()
             }
-            override fun onToggleAudio() { settingsManager.audioEnabled = !settingsManager.audioEnabled; uiController.updateTogglesUI() }
+            override fun onToggleAudio() {
+                settingsManager.audioEnabled = !settingsManager.audioEnabled
+                uiController.updateTogglesUI()
+                val mic = android.Manifest.permission.RECORD_AUDIO
+                if (settingsManager.audioEnabled && activity.checkSelfPermission(mic) !=
+                    android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    activity.requestPermissions(arrayOf(mic), 102)
+                }
+            }
             override fun onTogglePreview() {
                 settingsManager.previewEnabled = !settingsManager.previewEnabled
                 uiController.updatePreviewState()
