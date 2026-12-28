@@ -40,6 +40,17 @@ internal class LensRequest<T>(initial: T) {
     }
 
     fun isCurrent(id: Long): Boolean = revision == id
+
+    // CameraX resets its reported zoom and EV while going inactive. Keep the requested
+    // value for the next bind, even when cancellation arrives before onStop.
+    fun reject(id: Long, error: Exception, readBack: () -> T): Boolean {
+        if (!isCurrent(id)) return false
+        val cause = if (error is java.util.concurrent.ExecutionException) error.cause else error
+        if (cause is CameraControl.OperationCanceledException || cause is java.util.concurrent.CancellationException)
+            return false
+        replace(readBack())
+        return true
+    }
 }
 
 internal class LensControls(initial: LensSettings = LensSettings()) {
@@ -60,6 +71,8 @@ class CameraManager(
     private val cameraExecutor: ExecutorService
 ) {
     private var cameraProvider: ProcessCameraProvider? = null
+    // ProcessCameraProvider is shared even when two MainActivity instances overlap.
+    private var ownedCases = emptyArray<UseCase>()
     private var camera: Camera? = null
     private var camCaps: CameraCapabilities? = null
 
@@ -288,7 +301,7 @@ class CameraManager(
         if (activity.isDestroyed || activity.isFinishing) {
             main.removeCallbacks(switchTimeout)
             previousLens = null
-            try { provider.unbindAll() } catch (_: Exception) {}
+            unbind()
             return
         }
         boostActive = false
@@ -349,10 +362,10 @@ class CameraManager(
         }
 
         try {
-            provider.unbindAll()
+            releaseUseCases(provider)
             if (useCases.isNotEmpty()) {
-                val boundCases = useCases.toTypedArray()
-                onBound(provider.bindToLifecycle(activity, cameraSelector, *boundCases))
+                ownedCases = useCases.toTypedArray()
+                onBound(provider.bindToLifecycle(activity, cameraSelector, *ownedCases))
             } else {
                 finishLens()
                 callback?.onCameraBindingChanged()
@@ -367,7 +380,8 @@ class CameraManager(
                 val single: UseCase = encoderPreview ?: screenPreview!!
                 Log.w("CameraManager", "Retrying with a single use case as fallback: ${if (single === encoderPreview) "encoder" else "preview"}")
                 try {
-                    provider.unbindAll()
+                    releaseUseCases(provider)
+                    ownedCases = arrayOf(single)
                     previewAvailable = single === screenPreview
                     onBound(provider.bindToLifecycle(activity, cameraSelector, single))
                 } catch (e2: Exception) {
@@ -383,11 +397,17 @@ class CameraManager(
         }
     }
 
+    private fun releaseUseCases(provider: ProcessCameraProvider) {
+        if (ownedCases.isEmpty()) return
+        provider.unbind(*ownedCases)
+        ownedCases = emptyArray()
+    }
+
     /** Detach the camera so the encoder surface can be replaced. */
     fun unbind() {
         ++binding
         camera = null
-        try { cameraProvider?.unbindAll() } catch (e: Exception) { Log.w("CameraManager", "unbind failed", e) }
+        try { cameraProvider?.let { releaseUseCases(it) } } catch (e: Exception) { Log.w("CameraManager", "unbind failed", e) }
     }
 
     fun addRemotePreview(provide: (Int, Int) -> Surface?, failed: () -> Unit) {
@@ -513,7 +533,8 @@ class CameraManager(
                     if (generation != binding || activity.isDestroyed) return@post
                     if (debug) {
                         val zoom = if (Build.VERSION.SDK_INT >= 30) result[CaptureResult.CONTROL_ZOOM_RATIO] else null
-                        Log.d("CameraLens", "Capture ${selectedLens?.key} active=$active zoom=$zoom " +
+                        val ev = result[CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION]
+                        Log.d("CameraLens", "Capture ${selectedLens?.key} active=$active zoom=$zoom ev=$ev " +
                             "focal=${result[CaptureResult.LENS_FOCAL_LENGTH]} fps=${result[CaptureResult.CONTROL_AE_TARGET_FPS_RANGE]}")
                     }
                     activePhysical = if (active == null) null else lensOptions.firstOrNull {
@@ -614,8 +635,8 @@ class CameraManager(
             if (owner !== controls || generation != binding || current !== camera || !setting.isCurrent(id)) return
             // Lifecycle stop can cancel pending controls and reset the reported values.
             if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+            if (!setting.reject(id, error) { read(current.cameraInfo) }) return
             Log.w("CameraManager", "Camera control failed", error)
-            setting.replace(read(current.cameraInfo))
             callback?.onCameraControlFailed()
         }
         try {

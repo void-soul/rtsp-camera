@@ -476,7 +476,7 @@ class StreamManager(
         }
     }
 
-    fun stopAll() {
+    fun stopAll(rebind: Boolean = true) {
         val wasStreaming = cameraManager.isStreaming
         preview?.close()
         preview = null
@@ -485,7 +485,7 @@ class StreamManager(
         handler.removeCallbacks(startTimeout)
         handler.removeCallbacks(ticker)
         lastLossPercent = -1.0
-        cameraManager.bindCameraUseCases()
+        if (rebind) cameraManager.bindCameraUseCases() else cameraManager.unbind()
         releaseLocks()
         if (listening) stopForegroundService()
         listening = false

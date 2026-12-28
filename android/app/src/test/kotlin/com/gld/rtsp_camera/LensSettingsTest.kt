@@ -1,11 +1,38 @@
 package com.gld.rtsp_camera
 
+import androidx.camera.core.CameraControl
+import java.util.concurrent.CancellationException
+import java.util.concurrent.ExecutionException
 import org.junit.Assert.*
 import org.junit.Test
 
 class LensSettingsTest {
     private val caps = CameraCapabilities(minZoom = .6f, maxZoom = 10f, minEv = -3, maxEv = 3,
         supportsManualFocus = true, maxDiopters = 10f, supportedWb = listOf(1, 5), supportedEffects = listOf(0, 2))
+
+    @Test fun cancelledBindDoesNotReplaceUserSettingsWithCameraXDefaults() {
+        val saved = LensSettings(1.2f, 2, 1f)
+        val controls = LensControls(saved)
+        val zoom = controls.zoom.replace(saved.zoom)
+        val ev = controls.exposure.replace(saved.ev)
+        val inactive = CameraControl.OperationCanceledException("Camera is not active.")
+        assertFalse(controls.zoom.reject(zoom, ExecutionException(inactive)) { 1f })
+        assertFalse(controls.exposure.reject(ev, inactive) { 0 })
+        assertFalse(controls.exposure.reject(ev, CancellationException()) { 0 })
+        // A later edit writes a complete snapshot, including zoom and exposure.
+        controls.focus = null
+        assertEquals(saved.copy(focus = null), controls.snapshot())
+    }
+
+    @Test fun onlyCurrentNonCancellationFailuresCanReadBackTheHardwareValue() {
+        val zoom = LensRequest(1f)
+        val previous = zoom.replace(1.2f)
+        val current = zoom.replace(1.5f)
+        val unsupported = IllegalArgumentException("out of range")
+        assertFalse(zoom.reject(previous, unsupported) { error("stale callback") })
+        assertTrue(zoom.reject(current, ExecutionException(unsupported)) { 1.3f })
+        assertEquals(1.3f, zoom.value, 0f)
+    }
 
     @Test fun separateKeysSurviveReopeningAndExplicitReset() {
         val prefs = mutableMapOf<String, String>()

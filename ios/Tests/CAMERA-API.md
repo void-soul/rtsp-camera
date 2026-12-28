@@ -62,3 +62,24 @@ K80 Pro 4K30 另做两轮 TCP 测试。每轮在第 5、11 秒分别停读 750 m
 - 1080p 轮在同一条连接中将帧率从 60 调至 30 再调回 60，同时修改码率、GOP 和自适应开关。两端都持续收到视频，无需重连。最大间隔包含网络和相机重配时间。
 - 推流期间尝试同时更改分辨率、帧率和 GOP 得到 409，原设置保留。停流后分别验证 4K 和 720p 的设置、启动和停止。两机都拒绝了不支持的 4K120 组合。
 - 切换镜头及重启应用后，核对最后选中的镜头、主摄 1.3 倍变焦、手动对焦 0.61、日光白平衡和 GOP 3 均可恢复。Android 还验证了关闭预览且没有客户端时提前设置镜头参数。
+
+## 覆盖安装后首次启动的镜头恢复
+
+在 K80 Pro 上，v1.7.0 升级时系统先后创建两个 MainActivity，新页面进入前台后旧页面才停止。旧页面退出时全局解绑 CameraX，取消了新页面的变焦和曝光请求。失败回调把硬件重置值写进内存，原有偏好文件仍保留 1.2 倍和曝光补偿索引 +2。旧页面还暂停了进程共用的 HTTP 服务。
+
+用独立 Android 调试包复测时，先授予权限、打开本地预览，选择自动多摄，保存非默认变焦和曝光补偿，停止推流。以下命令会关闭测试应用并重建页面，请将包名替换为测试包的 application ID。
+
+```sh
+pkg=com.gld.rtsp_camera.lab
+component="$pkg/com.gld.rtsp_camera.MainActivity"
+adb shell "am force-stop $pkg; am start -W -n $component; sleep 0.25; am start -W -f 0x10008000 -n $component"
+sleep 5
+pid=$(adb shell pidof "$pkg" | tr -d '\r')
+adb logcat -d -b events --pid="$pid" | grep -E 'wm_on_(create|resume|stop|destroy)_called'
+adb logcat -d --pid="$pid" -s CameraLens:D | grep Capture
+```
+
+确认第二个页面的 resume 早于第一个页面的 stop。待旧页面销毁后检查 `GET /v1/camera` 的 `ready` 和 `zoom`，对照界面与新会话 Capture 日志中的 `zoom`、`ev`。Android 的 `ev` 是曝光补偿档位索引，步长取决于设备。
+
+- 修复前 3 次重建均出现 HTTP 不可用，其中 2 次变焦回到 1 倍。修复后 9 次重建、3 次切回前台和一次测试包覆盖安装均保留 1.2 倍和 +2 档。1080p30 连接和停止推流后也核对了帧元数据。
+- iPhone 15 Pro Max 使用临时测试构建，在内存中覆盖当前镜头的偏好值。3 次冷启动后，界面和 AVFoundation 读回的变焦都是 1.3 倍，曝光补偿均为 −1 EV。

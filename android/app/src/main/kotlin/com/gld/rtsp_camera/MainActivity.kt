@@ -115,6 +115,8 @@ class MainActivity : AppCompatActivity() {
 
     /** Clock polling and the HTTP control run while the app is visible or streaming. */
     fun updateSyncService() {
+        // CLEAR_TASK may start the successor before the old activity stops.
+        if (SyncService.cameraControl !== cameraControl) return
         if (isOnScreen || streamManager.isStreaming()) SyncService.resume() else SyncService.pause()
     }
 
@@ -142,8 +144,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        if (SyncService.cameraControl === cameraControl) SyncService.cameraControl = null
-        streamManager.stopAll()
+        streamManager.stopAll(rebind = false)
+        if (SyncService.cameraControl === cameraControl) {
+            SyncService.cameraControl = null
+            SyncService.pause()
+        }
         cameraManager.getCameraExecutor().shutdown()
         dimHandler.removeCallbacks(dimRunnable)
         stopPerfMonitor()
