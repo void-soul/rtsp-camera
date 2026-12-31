@@ -2,10 +2,30 @@ import Foundation
 
 /// One change per request. A lens change restores its own saved controls asynchronously.
 enum CameraCommand: Equatable {
-    case recording(Bool?, caller: String = ""), segment(MovieSegment)
-    case director(Data?, String), viewfinder(Bool, String)
+    case recording(Bool?), segment(MovieSegment)
+    case director(Data?), viewfinder(Bool)
     case stream(StreamUpdate?)
     case capabilities, snapshot, lens(String), zoom(Double), focus(Double?), whiteBalance(String), rotated180(Bool)
+
+    // RTSP may keep the clock service alive in the background. Only
+    // read-only public status endpoints remain available in that case.
+    var requiresForeground: Bool {
+        switch self {
+        case .snapshot, .capabilities, .stream(nil), .recording(nil): return false
+        default: return true
+        }
+    }
+
+    static func recordingAccess(foreground: Bool, storage: MovieStorage?) -> [String: Any] {
+        // Older consoles treat consolePaired as a capability flag.
+        var result: [String: Any] = ["consolePaired": foreground, "controlAccess": "lan"]
+        if let storage { result["folderAvailable"] = storage.available }
+        if foreground, let space = storage?.space {
+            result["freeBytes"] = space.free
+            result["totalBytes"] = space.total
+        }
+        return result
+    }
 
     static func parseRecording(_ data: Data) -> CameraCommand? {
         guard let text = String(data: data, encoding: .utf8),
@@ -189,28 +209,21 @@ import AVFoundation
 import UIKit
 
 extension StreamManager {
-    private func controlRecording(_ enabled: Bool?, caller: String) -> CameraReply {
+    private func controlRecording(_ enabled: Bool?, foreground: Bool) -> CameraReply {
         let folder = MovieFolder.current
-        let ready = movieFolderReady && !isServerRunning && !isStopping && !cameraManager.changingLens && cameraManager.isRunning &&
-            UIApplication.shared.applicationState == .active &&
+        let ready = foreground && movieFolderReady && !isServerRunning && !isStopping && !cameraManager.changingLens && cameraManager.isRunning &&
             (!SettingsManager.shared.audioEnabled || AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
         guard let enabled else {
             var status: [String: Any] = [
                 "cameraID": SyncService.shared.cameraID, "ready": ready, "recording": recording && !movieName.isEmpty,
                 "starting": recording && movieName.isEmpty, "stopping": finishingMovie,
                 "destination": folder.bookmark == nil ? "phone" : "folder", "folder": folder.name,
-                "consolePaired": !caller.isEmpty && caller == consoleIP,
                 "segment": MovieSegment.current.rawValue, "part": moviePart,
                 "file": movieName, "seconds": movieSeconds, "error": movieError,
                 "savedBytes": movieBytes, "durationMs": Int((movieDuration * 1000).rounded())
             ]
             // Keep the last take's receipt separate from current drive availability.
-            if let storage = movieStorage { status["folderAvailable"] = storage.available }
-            if recordToDisk, !spaceViewer.isEmpty, caller == spaceViewer, let space = movieSpace,
-               UIApplication.shared.applicationState == .active {
-                status["freeBytes"] = space.free
-                status["totalBytes"] = space.total
-            }
+            status.merge(CameraCommand.recordingAccess(foreground: foreground, storage: movieStorage)) { _, new in new }
             guard let body = try? JSONSerialization.data(withJSONObject: status) else { return .busy }
             return CameraReply(code: "200 OK", body: body)
         }
@@ -318,10 +331,11 @@ extension StreamManager {
 extension StreamManager {
     /// Runs on the main queue alongside local UI events, never on the clock or video queue.
     func controlCamera(_ command: CameraCommand) -> CameraReply {
-        guard UserDefaults.standard.string(forKey: "cameraRole") != "console" else { return .busy }
-        if case .director(let body, let peer) = command { return director(body, from: peer) }
-        if case .viewfinder(let small, let peer) = command {
-            guard !peer.isEmpty && peer == consoleIP && UIApplication.shared.applicationState == .active else { return .busy }
+        guard UserDefaults.standard.string(forKey: "cameraRole") == "camera" else { return .busy }
+        let foreground = UIApplication.shared.applicationState == .active
+        guard foreground || !command.requiresForeground else { return .busy }
+        if case .director(let body) = command { return director(body) }
+        if case .viewfinder(let small) = command {
             return CameraReply(code: "200 OK", body: finder.read(small: small))
         }
         if case .segment(let mode) = command {
@@ -329,7 +343,7 @@ extension StreamManager {
             UserDefaults.standard.set(mode.rawValue, forKey: "movieSegment")
             return CameraReply(code: "200 OK")
         }
-        if case .recording(let enabled, let caller) = command { return controlRecording(enabled, caller: caller) }
+        if case .recording(let enabled) = command { return controlRecording(enabled, foreground: foreground) }
         if case .stream(let update) = command { return controlStream(update) }
         let camera = cameraManager
         let caps = camera.cameraCaps

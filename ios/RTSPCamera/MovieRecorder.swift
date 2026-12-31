@@ -35,13 +35,13 @@ enum MovieSegment: String, CaseIterable {
     }
 }
 
-struct MovieSpace {
+struct MovieSpace: Equatable {
     let free: Int
     let total: Int
     var label: String { String(format: "%.1f / %.1f GB", Double(free) / 1e9, Double(total) / 1e9) }
 }
 
-struct MovieStorage {
+struct MovieStorage: Equatable {
     let available: Bool
     let space: MovieSpace?
     static let unavailable = MovieStorage(available: false, space: nil)

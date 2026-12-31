@@ -42,6 +42,25 @@ echo "RTSP server is up"
 sleep 2
 adb exec-out screencap -p > "$OUT/screen-streaming.png" 2>/dev/null || true
 
+# Use the emulator's own LAN address. An adb port forward would originate
+# from loopback, which the LAN-only control listener intentionally rejects.
+ip=$(adb shell ip -4 addr show | awk '/inet (10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/ {split($2,a,"/"); print a[1]; exit}')
+[ -n "$ip" ] || fail "No emulator LAN address"
+control() {
+  local method=$1 route=$2 body=${3:-} response
+  response=$(timeout 6 adb shell -T "printf '%b' '$method /v1/$route HTTP/1.1\r\nHost: $ip\r\nContent-Length: ${#body}\r\n\r\n$body' | toybox nc $ip 9124") || return 1
+  [[ "$response" == HTTP/1.1\ 20[02]* ]] || return 1
+  printf '%s' "${response#*$'\r\n\r\n'}"
+}
+control GET recording | jq -e '.controlAccess == "lan" and .consolePaired and .totalBytes > 0 and .freeBytes >= 0' >/dev/null \
+  || fail "LAN recording status or RTSP storage unavailable"
+control GET director | jq -e 'has("heat") and has("battery")' >/dev/null || fail "LAN device status unavailable"
+control GET probe | jq -e 'has("tick")' >/dev/null || fail "LAN time probe unavailable"
+control GET preview | jq -e 'has("stamp") and has("jpeg")' >/dev/null || fail "LAN viewfinder unavailable"
+# Idempotent while already listening. Do not change the format or start a second stream.
+control PUT stream '{"streaming":true}' >/dev/null || fail "LAN stream control unavailable"
+echo "LAN camera controls passed without a pairing handshake"
+
 pull() {
   local n=$1
   timeout 90 ffmpeg -hide_banner -loglevel warning -rtsp_transport tcp -i "$URL" \

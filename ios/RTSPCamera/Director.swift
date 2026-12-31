@@ -2,125 +2,6 @@ import Foundation
 import AVFoundation
 import CoreImage
 
-import CryptoKit
-
-// Pairing by address lasts one foreground session. Remembered consoles must
-// prove possession of the approved key even when connecting from that same IP.
-final class DirectorAccess {
-    static let shared = DirectorAccess()
-    private let lock = NSLock()
-    private var revision: UInt64 = 0
-    var generation: UInt64 {
-        lock.lock(); defer { lock.unlock() }
-        return revision
-    }
-    private var address = ""
-    private var trusted = ""
-    private var signer: P256.Signing.PublicKey?
-    private var request = (ip: "", key: "", time: 0.0)
-    private var current: Window?
-    private var previous: Window?
-
-    private final class Window {
-        let born: Double
-        let value: String
-        var used = Set<String>()
-        init(now: Double) {
-            born = now
-            var generator = SystemRandomNumberGenerator()
-            value = String(format: "%016llx%016llx", generator.next() as UInt64, generator.next() as UInt64)
-        }
-    }
-
-    var recent: String {
-        lock.lock(); defer { lock.unlock() }
-        return SyncClock.now - request.time < 10 ? request.ip : ""
-    }
-
-    func candidate(_ ip: String) -> String {
-        lock.lock(); defer { lock.unlock() }
-        return ip == request.ip && SyncClock.now - request.time < 10 ? request.key : ""
-    }
-
-    var peer: String {
-        get { lock.lock(); defer { lock.unlock() }; return address }
-        set { configure(peer: newValue, key: "") }
-    }
-
-    func configure(peer: String, key: String) {
-        lock.lock(); defer { lock.unlock() }
-        revision &+= 1
-        address = peer
-        trusted = key
-        signer = Data(base64Encoded: key).flatMap { try? P256.Signing.PublicKey(derRepresentation: $0) }
-        current = nil
-        previous = nil
-        request = ("", "", 0)
-    }
-
-    struct Decision {
-        // nil denies the request. Empty permits a public GET with no storage grant.
-        let caller: String?
-        let challenge: String?
-        init(_ caller: String?, _ challenge: String? = nil) {
-            self.caller = caller
-            self.challenge = challenge
-        }
-    }
-
-    func permits(_ caller: String, path: String) -> Bool {
-        authorize(caller, lines: [path], body: Data()).caller != nil
-    }
-
-    func authorize(_ caller: String, lines: [String], body: Data, now: Double = SyncClock.now) -> Decision {
-        let line = lines[0]
-        let director = line == "GET /v1/director HTTP/1.1"
-        func header(_ name: String) -> String {
-            let prefix = "x-console-" + name + ":"
-            let matches = lines.dropFirst().filter { $0.lowercased().hasPrefix(prefix) }
-            guard matches.count == 1 else { return "" }
-            return matches[0].dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
-        }
-        let key = director ? header("key") : ""
-        let restricted = line.contains("/v1/director ") || line.contains("/v1/preview ") || line.contains("/v1/probe ")
-        let write = line.hasPrefix("PUT ")
-        lock.lock(); defer { lock.unlock() }
-        if director && SyncService.local(caller) {
-            request = (caller, key == trusted || !ConsoleIdentity.fingerprint(key).isEmpty ? key : "", now)
-        }
-        if trusted.isEmpty {
-            if restricted { return Decision(!address.isEmpty && address == caller ? caller : nil) }
-            if write && ((!address.isEmpty && address != caller) || !header("signature").isEmpty) { return Decision(nil) }
-            return Decision(caller)
-        }
-        let sensitive = restricted || write || line.hasPrefix("POST ")
-        guard sensitive || line == "GET /v1/recording HTTP/1.1" else { return Decision("") }
-        let denied: String? = sensitive ? nil : ""
-        guard !address.isEmpty, let signer else { return Decision(denied) }
-        if current == nil || now - current!.born >= 60 || current!.used.count >= 2048 {
-            previous = current
-            current = Window(now: now)
-        }
-        let challenge = director ? current?.value : nil
-        let token = header("challenge")
-        let nonce = header("nonce")
-        let encoded = header("signature")
-        guard !director || key == trusted,
-              let window = current?.value == token ? current : previous, window.value == token,
-              now - window.born < 75, window.used.count < 2048,
-              ConsoleChallenge.valid(nonce), !window.used.contains(nonce),
-              (88...96).contains(encoded.utf8.count), let der = Data(base64Encoded: encoded),
-              let signature = try? P256.Signing.ECDSASignature(derRepresentation: der),
-              line.hasSuffix(" HTTP/1.1") else { return Decision(denied,challenge) }
-        let route = line.dropLast(" HTTP/1.1".count)
-        var message = Data("RTSPCamera-1\n\(token)\n\(nonce)\n\(route)\n".utf8)
-        message.append(body)
-        guard signer.isValidSignature(signature, for: message) else { return Decision(denied,challenge) }
-        window.used.insert(nonce)
-        return Decision(address,challenge)
-    }
-}
-
 struct TakePlan: Equatable, Decodable {
     let sessionID: String
     let startAt: Int64       // Controller UTC in milliseconds.
@@ -150,8 +31,8 @@ final class DirectorViewfinder {
     private var width = 640
     private var epoch = 0
 
-    // Reads and revocation run on main. A paired control-only console needs
-    // no video output. Renew one timer while the console polls for pictures.
+    // Reads and clearing run on main. Only active preview requests need
+    // video output. All viewers renew the same expiry timer.
     private static let lifetime = 1.2
     private var expiry: Timer?
     var onActivityChanged: ((Bool) -> Void)?
@@ -261,14 +142,12 @@ final class TakeStats {
 import UIKit
 
 extension StreamManager {
-    func director(_ body: Data?, from peer: String) -> CameraReply {
-        guard !peer.isEmpty && peer == consoleIP && UIApplication.shared.applicationState == .active else {
-            return CameraReply(code: "403 Forbidden")
-        }
+    func director(_ body: Data?) -> CameraReply {
         let camera = cameraManager
         let s = SettingsManager.shared
-        guard let lens = camera.lenses.first(where: { $0.uniqueID == camera.activeLensID }) else { return .busy }
+        let lens = camera.lenses.first { $0.uniqueID == camera.activeLensID }
         if let body {
+            guard let lens else { return .busy }
             guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
                 return CameraReply(code: "400 Bad Request")
             }
@@ -325,24 +204,28 @@ extension StreamManager {
         state["charging"] = device.batteryState == .charging || device.batteryState == .full
         state["actualFps"] = currentFps
         state["mbps"] = actualMbps
-        state["iso"] = Int(lens.iso)
-        state["ev"] = camera.exposureBias
-        state["shutter"] = camera.exposure.label
-        state["shutterDenominator"] = camera.exposure.shutterDenominator
-        state["shutterOptions"] = camera.exposureLimits.shutterOptions
-        let ready = !camera.changingLens && !isStopping
-        let format = lens.activeFormat
-        // Round inwards so every integer offered by the console passes the device's floating-point limits.
-        let minISO = format.minISO.rounded(.up), maxISO = format.maxISO.rounded(.down)
-        let hasISO = minISO > 0 && minISO <= maxISO && maxISO.isFinite
-        if hasISO {
-            state["minISO"] = Int(minISO)
-            state["maxISO"] = Int(maxISO)
+        // A camera starting up or waiting for camera access can still report
+        // battery and thermal state without touching an unavailable lens.
+        if let lens {
+            let ready = !camera.changingLens && !isStopping
+            state["iso"] = Int(lens.iso)
+            state["ev"] = camera.exposureBias
+            state["shutter"] = camera.exposure.label
+            state["shutterDenominator"] = camera.exposure.shutterDenominator
+            state["shutterOptions"] = camera.exposureLimits.shutterOptions
+            let format = lens.activeFormat
+            // Round inwards so every integer offered by the console passes the device's floating-point limits.
+            let minISO = format.minISO.rounded(.up), maxISO = format.maxISO.rounded(.down)
+            let hasISO = minISO > 0 && minISO <= maxISO && maxISO.isFinite
+            if hasISO {
+                state["minISO"] = Int(minISO)
+                state["maxISO"] = Int(maxISO)
+            }
+            state["isoAdjustable"] = ready && hasISO && camera.exposure.supportsISO
+            state["minEV"] = lens.minExposureTargetBias
+            state["maxEV"] = lens.maxExposureTargetBias
+            state["evAdjustable"] = ready && camera.exposure.supportsBias && lens.minExposureTargetBias < lens.maxExposureTargetBias
         }
-        state["isoAdjustable"] = ready && hasISO && camera.exposure.supportsISO
-        state["minEV"] = lens.minExposureTargetBias
-        state["maxEV"] = lens.maxExposureTargetBias
-        state["evAdjustable"] = ready && camera.exposure.supportsBias && lens.minExposureTargetBias < lens.maxExposureTargetBias
         state["stabilization"] = camera.isOISEnabled
         state["hdr"] = camera.hdr
         state["filter"] = camera.effects.mode

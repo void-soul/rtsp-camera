@@ -154,8 +154,8 @@ jobs:
           chmod +x gradlew
           ./gradlew :app:assembleDebug -PemulatorAbi --console=plain
 
-      - name: Install ffmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg netcat-openbsd
+      - name: Install smoke test tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg netcat-openbsd jq
 
       - name: Enable KVM
         run: |

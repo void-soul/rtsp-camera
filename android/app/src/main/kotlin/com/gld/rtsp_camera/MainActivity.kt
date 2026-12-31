@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.util.Log
 import android.view.View
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -51,7 +52,6 @@ class MainActivity : AppCompatActivity() {
                 val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 contentResolver.takePersistableUriPermission(uri, flags)
                 val old = settingsManager.movieTree
-                uiController.clearSpaceGrant()
                 settingsManager.movieTree = uri.toString()
                 if (old.isNotBlank() && old != uri.toString()) runCatching {
                     contentResolver.releasePersistableUriPermission(android.net.Uri.parse(old), flags)
@@ -145,9 +145,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         isOnScreen = true
-        // Restore before advertising, serving requests or binding camera outputs.
-        uiController.restoreConsoleGrant()
-        // Paired consoles need the same reading even with the local HUD hidden.
+        // Remote status needs the battery reading even with the local HUD hidden.
         try {
             ContextCompat.registerReceiver(this, batteryReceiver,
                 IntentFilter(Intent.ACTION_BATTERY_CHANGED), ContextCompat.RECEIVER_NOT_EXPORTED)
@@ -170,8 +168,7 @@ class MainActivity : AppCompatActivity() {
         batteryTempC = null
         super.onStop()
         isOnScreen = false
-        // A replacement activity may already own the camera endpoint.
-        if (SyncService.cameraControl === cameraControl) uiController.suspendConsoleGrant()
+        cameraManager.finder.clear()
         ad.stop()
         // CameraX may never produce the first format/frame with a stopped lifecycle.
         // Leave already listening sessions alone.
@@ -192,6 +189,13 @@ class MainActivity : AppCompatActivity() {
     private val syncRunnable = object : Runnable {
         override fun run() {
             uiController.updateSyncBadge()
+            if (hasWindowFocus() && SyncService.takeStartNotice()) {
+                Toast.makeText(this@MainActivity, tr(
+                    "同网设备可取景、查看温度和容量、控制推流和录制。请使用可信网络。",
+                    "Devices on this LAN can view camera and storage status, stream and record. Use a trusted network."
+                ), Toast.LENGTH_LONG).show()
+            }
+            if (isOnScreen && !streamManager.isStreaming()) cameraManager.refreshFinder()
             syncHandler.postDelayed(this, 1000L)
         }
     }

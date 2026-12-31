@@ -60,6 +60,6 @@
 	<key>NSBonjourServices</key>
 	<array><string>_rtspcam._tcp</string></array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>This app requires access to the local network to discover and control cameras, preview video and stream RTSP on your local network.</string>
+	<string>Discover and stream cameras. In camera mode, anyone on this local network can preview video, control streaming and recording, and see battery, thermal state and storage capacity.</string>
 </dict>
 </plist>

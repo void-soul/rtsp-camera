@@ -65,8 +65,8 @@ internal class StreamControl(
         camera.getCamera()?.cameraInfo?.cameraState?.value?.type == CameraState.Type.OPEN
 
     fun director(command: CameraCommand.Director): CameraReply {
-        if (!foreground || command.peer.isEmpty() || command.peer != DirectorAccess.peer) return CameraReply("403 Forbidden")
-        if (command.view) return camera.finder.read(command.low).also { camera.updateFinderAnalysis() }
+        if (!foreground) return CameraReply.busy
+        if (command.view) return camera.finder.read(command.low).also { camera.refreshFinder() }
         val caps = camera.getCameraCaps() ?: return CameraReply.busy
         val shutter = s.shutter
         val autoExposure = caps.autoExposure(shutter, s.manualIso && !s.autoProfile)
@@ -150,6 +150,7 @@ internal class StreamControl(
     }
 
     fun controlRecording(command: CameraCommand.Recording): CameraReply {
+        if (!foreground && (command.segment != null || command.enabled != null)) return CameraReply.busy
         command.segment?.let {
             if (stream.isStreaming() || stream.finishingMovie) return CameraReply.busy
             s.movieSegment = it
@@ -166,12 +167,12 @@ internal class StreamControl(
                 .put("folder", if (s.movieTree.isEmpty()) {
                     if (android.os.Build.VERSION.SDK_INT >= 29) "Movies/RTSPCamera" else "Movies"
                 } else android.net.Uri.parse(s.movieTree).lastPathSegment)
-                .put("consolePaired",command.caller.isNotEmpty() && command.caller==DirectorAccess.peer)
+                .put("controlAccess", "lan").put("consolePaired", foreground)
                 .put("segment", s.movieSegment.code).put("part", stream.moviePart)
                 .put("savedBytes", stream.savedMovieBytes).put("durationMs", stream.movieDurationMs)
                 .put("file", stream.movieName).put("seconds", stream.movieSeconds()).put("error", stream.movieError)
-            if (foreground && s.recordToDisk && command.caller.isNotEmpty() && ui.spaceViewer == command.caller) {
-                ui.movieSpace?.let { state.put("freeBytes", it.free).put("totalBytes", it.total) }
+            if (foreground) {
+                ui.recordingSpace()?.let { state.put("freeBytes", it.free).put("totalBytes", it.total) }
             }
             return CameraReply("200 OK", state.toString())
         }
@@ -232,7 +233,7 @@ internal class StreamControl(
                 .put("mode", s.streamMode.name.lowercase()).put("formats", formats)
             return CameraReply("200 OK", snapshot.toString())
         }
-        if (stream.recording || stream.finishingMovie) return CameraReply.busy
+        if (!foreground || stream.recording || stream.finishingMovie) return CameraReply.busy
         val ok = CameraReply("200 OK")
         if (patch.streaming == false) {
             if (!active) return ok

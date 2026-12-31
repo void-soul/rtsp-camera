@@ -29,6 +29,9 @@ final class SyncService: ObservableObject {
     let cameraID: String
     private let queue = DispatchQueue(label: "camera.clock", qos: .userInitiated)
     private let worker: ClockWorker
+    // Main queue. Commands queued by a previous listener cannot run after
+    // the user leaves camera mode and returns.
+    fileprivate var session: UUID?
 
     private init() {
         let d = UserDefaults.standard
@@ -42,14 +45,23 @@ final class SyncService: ObservableObject {
         worker.publish = { [weak self] state in
             DispatchQueue.main.async { self?.status = state }
         }
-        resume()
     }
 
-    /// App in the foreground: follow the NTP server and accept requests from the PC.
-    func resume() { queue.async { self.worker.start() } }
+    /// Returns true only on a new foreground service start.
+    func resume() -> Bool {
+        guard session == nil else { return false }
+        let id = UUID()
+        session = id
+        queue.async { self.worker.start(id) }
+        return true
+    }
 
     /// App in the background without a stream: no sockets, no polling.
-    func pause() { queue.async { self.worker.stop() } }
+    func pause() {
+        guard session != nil else { return }
+        session = nil
+        queue.async { self.worker.stop() }
+    }
 
     static func local(_ ip: String) -> Bool {
         guard let bytes = IPv4Address(ip)?.rawValue else { return false }
@@ -67,7 +79,8 @@ private final class ClockWorker {
     let clock = SyncClock.shared
     var publish: ((SyncStatus) -> Void)?
     var status: SyncStatus
-    var running = false
+    private var session: UUID?
+    var running: Bool { session != nil }
     /// Set while the PC has set the time itself instead of an NTP server.
     var manual: (time: Double, slept: Double)?
     var control: NWListener?
@@ -93,9 +106,9 @@ private final class ClockWorker {
         clock.synced = !source.isEmpty
     }
 
-    func start() {
+    func start(_ id: UUID) {
         guard !running else { return }
-        running = true
+        session = id
         nextPoll = 0
         nextListen = 0
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -112,12 +125,13 @@ private final class ClockWorker {
     }
 
     func stop() {
-        running = false
+        session = nil
         timer?.cancel()
         timer = nil
         control?.cancel()
         control = nil
         status.httpReady = false
+        publish?(status)
         cancelPoll()
         for c in clients.values { c.cancel() }
         clients.removeAll()
@@ -275,9 +289,10 @@ private final class ClockWorker {
                     self.control = nil // the timer tries again
                     listener.cancel()
                 }
+                self.publish?(self.status)
             }
-            listener.newConnectionHandler = { [weak self] c in
-                guard let self, self.running, self.clients.count < 32,
+            listener.newConnectionHandler = { [weak self, weak listener] c in
+                guard let self, let listener, listener === self.control, self.running, self.clients.count < 32,
                       case .hostPort(.ipv4(let address), _) = c.endpoint
                 else { c.cancel(); return }
                 let caller = address.rawValue.map(String.init).joined(separator: ".")
@@ -365,7 +380,7 @@ private final class ClockWorker {
 
     func readHTTP(_ c: NWConnection, _ caller: String, _ buffer: Data) {
         c.receive(minimumIncompleteLength: 1, maximumLength: 4096-buffer.count) { [weak self, weak c] data,_,done,error in
-            guard let self, let c, self.running else { return }
+            guard let self, let c, self.running, self.clients[ObjectIdentifier(c)] === c else { return }
             guard let data, !data.isEmpty else { self.close(c); return }
             let bytes = buffer + data
             guard let end = bytes.range(of: Data("\r\n\r\n".utf8)) else {
@@ -377,7 +392,6 @@ private final class ClockWorker {
             let code: String
             var body = Data("{}".utf8)
             let line = lines[0]
-            // Authorize once, after the complete signed body has arrived.
             var payload = Data()
             if line.hasPrefix("PUT ") {
                 let lengths = lines.dropFirst().filter { $0.lowercased().hasPrefix("content-length:") }
@@ -393,33 +407,28 @@ private final class ClockWorker {
                 }
                 guard payload.count == length else { self.respond("400 Bad Request",body,to:c); return }
             }
-            let grant = DirectorAccess.shared.generation
-            let access = DirectorAccess.shared.authorize(caller, lines: lines, body: payload)
-            guard let peer = access.caller else {
-                self.respond("403 Forbidden", body, to: c, challenge: access.challenge); return
-            }
             switch lines.first {
             case "GET /v1/probe HTTP/1.1":
                 let tick = SyncClock.now * 1000
                 code = "200 OK"
                 body = Data("{\"tick\":\(tick)}".utf8)
             case "GET /v1/preview HTTP/1.1":
-                self.camera(.viewfinder(lines.contains { $0.lowercased() == "x-preview: low" }, peer), to: c, grant: grant)
+                self.camera(.viewfinder(lines.contains { $0.lowercased() == "x-preview: low" }), to: c)
                 return
             case "GET /v1/director HTTP/1.1":
-                self.camera(.director(nil, peer), to: c, grant: grant, challenge: access.challenge)
+                self.camera(.director(nil), to: c)
                 return
             case "GET /v1/capabilities HTTP/1.1":
-                self.camera(.capabilities, to: c, grant: grant, lines: lines)
+                self.camera(.capabilities, to: c, lines: lines)
                 return
             case "GET /v1/recording HTTP/1.1":
-                self.camera(.recording(nil, caller: peer), to: c, grant: grant)
+                self.camera(.recording(nil), to: c)
                 return
             case "GET /v1/stream HTTP/1.1":
-                self.camera(.stream(nil), to: c, grant: grant)
+                self.camera(.stream(nil), to: c)
                 return
             case "GET /v1/camera HTTP/1.1":
-                self.camera(.snapshot, to: c, grant: grant)
+                self.camera(.snapshot, to: c)
                 return
             case "GET /v1/status HTTP/1.1":
                 self.refresh()
@@ -427,7 +436,7 @@ private final class ClockWorker {
                 body = (try? JSONEncoder().encode(self.status)) ?? body
             case "PUT /v1/director HTTP/1.1", "PUT /v1/ntp HTTP/1.1", "PUT /v1/time HTTP/1.1", "PUT /v1/camera HTTP/1.1", "PUT /v1/stream HTTP/1.1", "PUT /v1/recording HTTP/1.1":
                 if lines[0] == "PUT /v1/director HTTP/1.1" {
-                    self.camera(.director(payload, peer), to: c, grant: grant)
+                    self.camera(.director(payload), to: c)
                     return
                 }
                 else if lines[0] == "PUT /v1/recording HTTP/1.1" {
@@ -435,7 +444,7 @@ private final class ClockWorker {
                         code = "400 Bad Request"
                         break
                     }
-                    self.camera(command, to: c, grant: grant)
+                    self.camera(command, to: c)
                     return
                 }
                 else if lines[0] == "PUT /v1/stream HTTP/1.1" {
@@ -443,7 +452,7 @@ private final class ClockWorker {
                         code = "400 Bad Request"
                         break
                     }
-                    self.camera(.stream(update), to: c, grant: grant)
+                    self.camera(.stream(update), to: c)
                     return
                 }
                 else if lines[0] == "PUT /v1/camera HTTP/1.1" {
@@ -451,7 +460,7 @@ private final class ClockWorker {
                         code = "400 Bad Request"
                         break
                     }
-                    self.camera(command, to: c, grant: grant)
+                    self.camera(command, to: c)
                     return
                 }
                 else if lines[0].hasPrefix("PUT /v1/ntp") { code = self.changeSource(payload, from: caller) }
@@ -465,26 +474,26 @@ private final class ClockWorker {
         }
     }
 
-    private func camera(_ command: CameraCommand, to c: NWConnection, grant: UInt64, lines: [String] = [], challenge: String? = nil) {
+    private func camera(_ command: CameraCommand, to c: NWConnection, lines: [String] = []) {
+        guard let session else { return }
         let deadline = DispatchTime.now() + 1
         DispatchQueue.main.async { [weak self, weak c] in
             guard let self, let c else { return }
-            let result: CameraReply = .now() < deadline && grant == DirectorAccess.shared.generation
+            let result: CameraReply = .now() < deadline && session == SyncService.shared.session
                 ? (SyncService.shared.cameraHandler?(command) ?? .busy) : .busy
             self.queue.async {
                 guard self.running, self.clients[ObjectIdentifier(c)] === c else { return }
                 if let capabilities = result.capabilities {
                     self.reply(capabilities.packet(lines), to: c)
                 } else {
-                    self.respond(result.code, result.body, to: c, challenge: challenge)
+                    self.respond(result.code, result.body, to: c)
                 }
             }
         }
     }
 
-    private func respond(_ code: String, _ body: Data, to c: NWConnection, challenge: String? = nil) {
-        let extra = challenge.map { "X-Console-Challenge: \($0)\r\n" } ?? ""
-        let header = "HTTP/1.1 \(code)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\n\(extra)Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+    private func respond(_ code: String, _ body: Data, to c: NWConnection) {
+        let header = "HTTP/1.1 \(code)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
         reply(Data(header.utf8) + body, to: c)
     }
 }

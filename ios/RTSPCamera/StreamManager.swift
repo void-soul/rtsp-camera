@@ -5,49 +5,6 @@ import Combine
 import QuartzCore
 import CoreMedia
 import AVFoundation
-import CryptoKit
-
-// One camera-side approval for this installation. Never store a private key or a
-// Files bookmark here, and never migrate the grant to a restored device.
-private struct ConsoleGrant: Codable {
-    let ip: String
-    let key: String
-    var folder: Data?
-
-    static var currentFolder: Data {
-        MovieFolder.current.bookmark.map { Data(SHA256.hash(data: $0)) } ?? Data()
-    }
-
-    private static func location(create: Bool) throws -> URL {
-        let fm = FileManager.default
-        var dir = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                             appropriateFor: nil, create: create).appendingPathComponent("Pairing", isDirectory: true)
-        if create {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            try dir.setResourceValues(values)
-        }
-        return dir.appendingPathComponent("approved-console.json")
-    }
-
-    static func read() -> Self? {
-        guard let data = try? Data(contentsOf: location(create: false)),
-              let grant = try? JSONDecoder().decode(Self.self, from: data),
-              SyncService.local(grant.ip), !ConsoleIdentity.fingerprint(grant.key).isEmpty else { return nil }
-        return grant
-    }
-
-    func save() throws {
-        try JSONEncoder().encode(self).write(to: Self.location(create: true),
-            options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-    }
-
-    static func remove() throws {
-        do { try FileManager.default.removeItem(at: location(create: false)) }
-        catch CocoaError.fileNoSuchFile, CocoaError.fileReadNoSuchFile { }
-    }
-}
 
 class StreamManager: NSObject, ObservableObject {
     static let shared = StreamManager()
@@ -61,65 +18,10 @@ class StreamManager: NSObject, ObservableObject {
     @Published private(set) var movieName = ""
     let finder = DirectorViewfinder()
     private(set) var takeStats = TakeStats()
-    @Published private(set) var spaceViewer = ""
-    @Published private(set) var consoleIP = ""
-    @Published private(set) var consoleCode = ""
-    private var remembered = ConsoleGrant.read()
-    var approvedConsoleKey: String { consoleCode.isEmpty ? "" : remembered?.key ?? "" }
-    private enum GrantError: Error { case invalidGrant }
 
-    // The saved IP is only a routing label. With a saved public key, the HTTP
-    // layer maps a verified request to this label regardless of its current IP.
-    private func applyConsole(peer: String, viewer: String) {
-        let key = remembered?.key ?? ""
-        DirectorAccess.shared.configure(peer: peer, key: key)
-        consoleIP = peer
-        spaceViewer = viewer
-        consoleCode = key.isEmpty || peer.isEmpty ? "" : ConsoleIdentity.fingerprint(key)
+    func endForegroundControl() {
         finder.clear()
-    }
-
-    func approveConsole(ip: String, spaceOnly: Bool, rememberKey key: String) throws {
-        guard SyncService.local(ip), !spaceOnly || recordToDisk else { throw GrantError.invalidGrant }
-        if key.isEmpty || spaceOnly {
-            try ConsoleGrant.remove()
-            remembered = nil
-        } else {
-            guard DirectorAccess.shared.candidate(ip) == key, !ConsoleIdentity.fingerprint(key).isEmpty
-            else { throw GrantError.invalidGrant }
-            let grant = ConsoleGrant(ip: ip, key: key, folder: recordToDisk ? ConsoleGrant.currentFolder : nil)
-            try grant.save()
-            remembered = grant
-        }
-        applyConsole(peer: spaceOnly ? "" : ip, viewer: recordToDisk ? ip : "")
-    }
-
-    func revokeConsole() throws {
-        try ConsoleGrant.remove()
-        remembered = nil
-        applyConsole(peer: "", viewer: "")
-    }
-
-    func suspendConsole() {
-        // Keep the HTTP write gate closed if RTSP outlives the foreground.
-        applyConsole(peer: "", viewer: "")
-    }
-
-    func resumeConsole() {
-        guard consoleIP.isEmpty, let grant = remembered else { return }
-        let share = recordToDisk && grant.folder == ConsoleGrant.currentFolder
-        if !share { clearCapacityAccess() }
-        if remembered != nil { applyConsole(peer: grant.ip, viewer: share ? grant.ip : "") }
-    }
-
-    func clearCapacityAccess() {
-        if !spaceViewer.isEmpty { spaceViewer = "" }
-        guard var grant = remembered, grant.folder != nil else { return }
-        grant.folder = nil
-        remembered = grant
-        // Even on a full volume the old capacity grant must not come back.
-        do { try grant.save() }
-        catch { try? revokeConsole() }
+        if !isServerRunning { UIDevice.current.isBatteryMonitoringEnabled = false }
     }
 
     @Published var movieStorage: MovieStorage?
@@ -195,7 +97,6 @@ class StreamManager: NSObject, ObservableObject {
     
     override init() {
         super.init()
-        if let remembered { DirectorAccess.shared.configure(peer: "", key: remembered.key) }
         SyncService.shared.cameraHandler = { [weak self] command in
             self?.controlCamera(command) ?? .busy
         }
@@ -329,7 +230,6 @@ class StreamManager: NSObject, ObservableObject {
 
     func startServer(local: Bool = false, plan: TakePlan? = nil) {
         guard local == recordToDisk else { return }
-        if !local { clearCapacityAccess() }
         guard !isServerRunning, !isStopping else { return }
         if local, let issue = movieFolderIssue {
             movieResult = LocalizedMessage(issue)
@@ -554,6 +454,7 @@ class StreamManager: NSObject, ObservableObject {
         listening = false
         isStopping = true
         isServerRunning = false
+        if UIApplication.shared.applicationState == .background { SyncService.shared.pause() }
         if recording {
             recording = false
             finishingMovie = true

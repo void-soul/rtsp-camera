@@ -6,10 +6,10 @@ import org.json.JSONObject
 
 /** Apply one control at a time, since switching lenses restores its own saved controls. */
 internal sealed class CameraCommand {
-    data class Director(val peer: String, val data: ByteArray? = null, val view: Boolean = false, val low: Boolean = false) : CameraCommand()
+    data class Director(val data: ByteArray? = null, val view: Boolean = false, val low: Boolean = false) : CameraCommand()
     object Capabilities : CameraCommand()
     object Snapshot : CameraCommand()
-    data class Recording(val enabled: Boolean? = null, val segment: MovieSegment? = null, val caller: String = "") : CameraCommand() {
+    data class Recording(val enabled: Boolean? = null, val segment: MovieSegment? = null) : CameraCommand() {
         companion object {
             private val field = Regex("""\s*\{\s*"recording"\s*:\s*(true|false)\s*\}\s*""")
             private val split = Regex("""\s*\{\s*"segment"\s*:\s*"([a-zA-Z0-9]+)"\s*\}\s*""")

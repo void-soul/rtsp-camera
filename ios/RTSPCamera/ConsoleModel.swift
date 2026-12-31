@@ -6,7 +6,7 @@ func consoleText(_ zh: String, _ en: String) -> String { L.language == "zh" ? zh
 
 private func consoleError(_ error: Error) -> String {
     switch error {
-    case ConsoleError.http(403): return consoleText("等待相机配对", "Pair on camera")
+    case ConsoleError.http(403): return consoleText("无法访问相机", "Camera access denied")
     case ConsoleError.http(409): return consoleText("相机忙", "Camera busy")
     case ConsoleError.http(422): return consoleText("参数不支持或预约过期", "Unsupported or expired")
     case ConsoleError.identity: return consoleText("设备已更换，请移除后重加", "Camera changed · remove and re-add")

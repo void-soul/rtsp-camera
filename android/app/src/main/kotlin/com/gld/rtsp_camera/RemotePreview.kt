@@ -49,7 +49,7 @@ internal class RemotePreview(
                     if (sender !== player || encoder != null) null else {
                         val enc = H264Encoder(width, height, 1, 15, 15, frames, preview = true)
                         // VideoRelay stops feeding the main encoder during preview-only PLAY.
-                        if (DirectorAccess.peer.isNotEmpty() && android.os.Build.VERSION.SDK_INT >= 29)
+                        if (camera.canDecodeFinder)
                             enc.thumbnails = KeyframeFinder(camera.finder) { camera.streamManager?.mainPlaying == false }
                         enc.onFatalError = { main.post { if (sender === player) suspendPreview() } }
                         if (enc.start()) {

@@ -275,8 +275,7 @@ class ConsoleActivity : AppCompatActivity() {
 
     private fun addDialog() {
         val panel = row(true).apply { setPadding(dp(16),0,dp(16),0) }
-        panel.add(text(addresses(),14,true))
-        panel.add(text(tr("在相机菜单中配对此控制台。同步录制需选择 MP4。","Pair this console in the camera menu. Use MP4 for synced recording."),13))
+        panel.add(text(tr("在同一可信局域网内选择机位或输入相机地址。同步录制需选择 MP4。","Select a camera on the same trusted LAN or enter its address. Use MP4 for synced recording."),13))
         val field = EditText(this).apply {
             hint = tr("相机 IPv4","Camera IPv4")
             isSingleLine = true
@@ -598,22 +597,20 @@ class ConsoleActivity : AppCompatActivity() {
                 runOnUiThread {
                     if (!c.closed) {
                         view.setImageDrawable(null)
-                        border(e.message != "HTTP 403" || active() || live())
+                        border(true)
                         battery = null
                         heatLabel = "—"
                         name.text = title()
-                        recordBadge.text = if (e.message == "HTTP 403") tr("等待相机配对","Pair on camera") else tr("离线 · 重连中","Offline · retrying")
+                        recordBadge.text = tr("离线 · 重连中","Offline · retrying")
                         recordBadge.setTextColor(gold)
                         placeholder.textSize = 14f
                         placeholder.setTextColor(Color.LTGRAY)
                         placeholder.text = c.ip
                         status.text = when (e.message) {
-                            "HTTP 403" -> tr("在相机菜单中配对本机地址","Pair console in camera menu")
-                            "Camera ID changed" -> tr("相机已更换，请移除后重加","Camera changed · remove and re-add")
+                            "HTTP 403", "Camera ID changed" -> explain(e)
                             else -> tr("请在相机确认录制状态","Check recording on camera")
                         }
-                        info.text = if (e.message == "HTTP 403") ConsoleIdentity.shared?.code?.takeIf { it.isNotBlank() }
-                            ?.let { tr("本机校验码  ","Console code  ") + it }.orEmpty() else ""
+                        info.text = ""
                         rec.isEnabled = false
                         rec.alpha = 0.38f
                         status.setTextColor(gold)
@@ -648,7 +645,8 @@ class ConsoleActivity : AppCompatActivity() {
             val rtsp = format.optString("output") == "rtsp"
             val heat = d.optInt("heat",-1)
             val hot = heat >= 2
-            val bytes = if (rtsp) -1L else s.optLong("freeBytes",-1)
+            val bytes = s.optLong("freeBytes",-1)
+            val diskFull = !rtsp && bytes == 0L
             val error = if (rtsp) "" else s.optString("error")
             val stale = shown && c.preview > 0 && c.fresh > 0 && ConsoleClock.now() - c.fresh > 2500
             val secs = s.optInt("seconds")
@@ -657,7 +655,7 @@ class ConsoleActivity : AppCompatActivity() {
             val running = if (rtsp) format.optBoolean("streaming") else s.optBoolean("recording")
             val unavailable = !rtsp && !s.optBoolean("folderAvailable", true)
             if (rtsp) saveFailed = false
-            val fault = unavailable || error.isNotBlank() || heat >= 3 || bytes == 0L || saveFailed
+            val fault = unavailable || error.isNotBlank() || heat >= 3 || diskFull || saveFailed
             ready = s.optBoolean("ready") && format.optString("output") == "file" && !unavailable
             val time = String.format(Locale.US,"%02d:%02d",secs/60,secs%60)
             recordBadge.text = when {
@@ -680,8 +678,11 @@ class ConsoleActivity : AppCompatActivity() {
                 else -> Color.WHITE
             })
             border(fault,running)
-            val space = if (bytes >= 0) String.format(Locale.US,"%.1f GB  ≈%.1fh",bytes/1e9,
-                bytes/450e6/movieRate.coerceAtLeast(1)) else "— GB"
+            val space = when {
+                bytes < 0 -> if (rtsp) "RTSP" else "— GB"
+                rtsp || small -> String.format(Locale.US,"%.1f GB",bytes/1e9)
+                else -> String.format(Locale.US,"%.1f GB  ≈%.1fh",bytes/1e9,bytes/450e6/movieRate.coerceAtLeast(1))
+            }
             val thermal = when (heat) {
                 0 -> tr("正常","Normal")
                 1 -> tr("温热","Warm")
@@ -696,13 +697,13 @@ class ConsoleActivity : AppCompatActivity() {
             charging = d.optBoolean("charging")
             val warning = when {
                 saveFailed -> tr("停止或保存未确认","Stop or save unconfirmed")
-                bytes == 0L -> tr("存储已满","Disk full")
+                diskFull -> tr("存储已满","Disk full")
                 unavailable || error == "disk_error" -> tr("检查存储和目录权限","Check storage access")
                 error == "disk_slow" -> tr("写入过慢","Slow storage")
                 error == "disk_empty" -> tr("未写入视频","No video saved")
                 error.isNotBlank() -> error
                 hot -> tr("请注意散热","Check cooling")
-                bytes in 0..2_000_000_000 -> tr("空间不足","Low disk")
+                !rtsp && bytes in 0..2_000_000_000 -> tr("空间不足","Low disk")
                 (battery ?: 100) <= 15 -> tr("低电量","Low battery")
                 stale -> tr("取景暂停","View paused")
                 else -> ""
@@ -710,7 +711,7 @@ class ConsoleActivity : AppCompatActivity() {
             alert.text = warning
             alert.visibility = if (warning.isEmpty()) View.GONE else View.VISIBLE
             alert.setTextColor(if (fault) red else gold)
-            status.text = listOf(powerLabel(),heatLabel,if (rtsp) "RTSP" else if (small) space.substringBefore("  ") else space)
+            status.text = listOf(powerLabel(),heatLabel,space)
                 .joinToString("    ")+"  ›"
             status.setTextColor(if (hot || (battery ?: 100) <= 15) gold else Color.WHITE)
             val resolution = format.optString("resolution").replace("3840x2160","4K")
@@ -745,7 +746,8 @@ class ConsoleActivity : AppCompatActivity() {
                 val details = listOf(
                     powerLabel()+"    "+heatLabel,
                     if (rtsp) "RTSP" else s.optString("folder")+"   "+s.optString("segment"),
-                    if (bytes >= 0) String.format(Locale.US,"%.1f / %.1f GB",bytes/1e9,s.optLong("totalBytes")/1e9) else "",
+                    if (bytes >= 0 && s.has("totalBytes")) tr("录制空间（可用 / 总计）  ","Recording space (free / total)  ") +
+                        String.format(Locale.US,"%.1f / %.1f GB",bytes/1e9,s.optLong("totalBytes")/1e9) else "",
                     label+"   GOP "+format.optInt("gop"),
                     if (rtsp) "" else tr("帧数 / 估算缺帧","Frames / estimated lost")+"  "+d.optLong("frames")+" / "+d.optLong("gaps"),
                     if (rtsp) "" else tr("最大帧间隔","Largest frame gap")+String.format(Locale.US,"  %.2f ms",d.optDouble("maxGapMs",0.0)),
@@ -798,7 +800,7 @@ class ConsoleActivity : AppCompatActivity() {
     private fun explain(e: Exception) = when(e.message) {
         "HTTP 422" -> tr("参数不支持或时钟过期","Unsupported or expired")
         "HTTP 409" -> tr("相机忙","Busy")
-        "HTTP 403" -> tr("请先配对","Pair first")
+        "HTTP 403" -> tr("相机拒绝请求，请检查相机版本","Request denied. Check the camera app version.")
         "Output changed" -> tr("输出方式已改变，请重新确认","Output changed. Check camera.")
         "MP4 not ready" -> tr("请检查 MP4 录制设置","Check MP4 settings")
         "Camera ID changed" -> tr("相机已更换，请移除后重加","Camera changed · remove and re-add")

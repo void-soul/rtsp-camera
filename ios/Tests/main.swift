@@ -1,5 +1,4 @@
 import AVFoundation
-import CryptoKit
 import VideoToolbox
 
 // Fail on a stalled encoder teardown instead of leaving CI blocked forever.
@@ -1159,63 +1158,52 @@ func checkDirector() {
     stats.append(3650,newPart: true)
     precondition(stats.snapshot["gaps"] as? Int == 1)
     precondition(stats.snapshot["partAt"] as? Double == 1800000000050)
-    let access = DirectorAccess()
-    let ip = "10.0.0.10"
-    let route = "GET /v1/preview HTTP/1.1"
-    precondition(!access.permits(ip, path: route))
-    access.peer = ip
-    precondition(access.permits(ip, path: route))
-    precondition(!access.permits("10.0.0.11", path: "PUT /v1/recording HTTP/1.1"))
-    Swift.print("Director schedule, IDR gate, gap accounting and peer authorization passed")
+    Swift.print("Director schedule, IDR gate and gap accounting passed")
 }
 checkDirector()
 
-func checkRememberedConsole() throws {
-    let key = ConsoleIdentity(key: P256.Signing.PrivateKey())
-    let other = ConsoleIdentity(key: P256.Signing.PrivateKey())
-    let access = DirectorAccess()
-    let ip = "10.0.0.3", moved = "10.0.0.6"
-    let hello = ["GET /v1/director HTTP/1.1", "X-Console-Key: " + key.publicKey]
-    let body = Data(#"{"zoom":2}"#.utf8)
-    let route = "PUT /v1/camera"
-    let now = SyncClock.now
-    func signed(_ signer: ConsoleIdentity, _ token: String) -> [String] {
-        let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let proof = signer.proof(challenge: token, nonce: nonce, line: route, body: body)!
-        return [route + " HTTP/1.1", "X-Console-Nonce: " + nonce, "X-Console-Signature: " + proof,
-                "X-Console-Challenge: " + token]
+func checkLANControl() throws {
+    let cameras = ["10.0.0.10", "10.0.0.11", "172.16.1.2", "172.31.1.2", "192.168.1.33", "169.254.2.3"]
+    for ip in cameras {
+        precondition(SyncService.local(ip))
+        let client = ConsoleClient(ip)!
+        for route in ["camera", "director", "probe", "preview", "recording", "stream"] {
+            let request = try client.makeRequest(route, low: route == "preview")
+            precondition(request.url?.host == ip && request.url?.port == 9124)
+            precondition(request.url?.path == "/v1/" + route && request.httpMethod == "GET")
+            precondition(request.httpBody == nil)
+            if route == "preview" { precondition(request.value(forHTTPHeaderField: "X-Preview") == "low") }
+            precondition((request.allHTTPHeaderFields ?? [:]).count == (route == "preview" ? 1 : 0))
+        }
+        let start = try client.makeRequest("recording", ["recording": true])
+        precondition(start.httpMethod == "PUT" && CameraCommand.parseRecording(start.httpBody!) == .recording(true))
+        let plan = try client.makeRequest("director", [
+            "sessionID": "A1", "startAt": 1800000000000, "offsetMs": 1799999996400, "uncertaintyMs": 2
+        ])
+        precondition(plan.httpMethod == "PUT" && TakePlan.parse(plan.httpBody!, now: 100)?.deadline == 3600)
     }
-    precondition(key.code.count == 8 && ConsoleIdentity.fingerprint("bad key").isEmpty)
-    precondition(access.authorize(ip, lines: hello, body: Data()).caller == nil)
-    precondition(access.candidate(ip) == key.publicKey)
-    access.configure(peer: ip, key: key.publicKey)
-    let denied = access.authorize(ip, lines: hello, body: Data(), now: now)
-    let token = denied.challenge!
-    precondition(denied.caller == nil)
-    precondition(access.authorize(ip, lines: ["GET /v1/recording HTTP/1.1"], body: Data()).caller == "")
-    let command = signed(key,token)
-    precondition(access.authorize(ip, lines: signed(other,token), body: body).caller == nil)
-    precondition(access.authorize(ip, lines: command, body: Data()).caller == nil)
-    precondition(access.authorize(moved, lines: command, body: body).caller == ip)
-    precondition(access.authorize(moved, lines: command, body: body).caller == nil)
-    let fresh = access.authorize(ip, lines: hello, body: Data(), now: now+61).challenge!
-    precondition(token != fresh)
-    precondition(access.authorize(moved, lines: signed(key,token), body: body, now: now+62).caller == ip)
-    precondition(access.authorize(moved, lines: signed(key,token), body: body, now: now+76).caller == nil)
-    let previous = signed(key,fresh)
-    access.configure(peer: "", key: key.publicKey)
-    precondition(access.authorize(ip, lines: previous, body: body, now: now+76).caller == nil)
-    access.configure(peer: ip, key: key.publicKey)
-    precondition(access.authorize(ip, lines: previous, body: body, now: now+77).caller == nil)
-    access.configure(peer: "", key: "")
-    precondition(access.authorize(ip, lines: previous, body: body, now: now+78).caller == nil)
-    Swift.print("Remembered console identity, IP change, expiry, replay and revocation passed")
+    for ip in ["8.8.8.8", "172.15.1.2", "172.32.1.2", "192.169.1.2", "127.0.0.1", "::1", "10.0.0.1@evil"] {
+        precondition(!SyncService.local(ip) && ConsoleClient(ip) == nil)
+    }
+    let commands: [CameraCommand] = [.director(nil), .director(Data()), .viewfinder(false), .recording(true),
+                                      .recording(false), .segment(.gb2), .zoom(2), .stream(StreamUpdate())]
+    precondition(commands.allSatisfy { $0.requiresForeground })
+    precondition(!CameraCommand.recording(nil).requiresForeground)
+    let disk = MovieStorage(available: true, space: MovieSpace(free: 5_000_000_000, total: 10_000_000_000))
+    let state = CameraCommand.recordingAccess(foreground: true, storage: disk)
+    precondition(state["consolePaired"] as? Bool == true && state["controlAccess"] as? String == "lan")
+    precondition(state["freeBytes"] as? Int == 5_000_000_000 && state["totalBytes"] as? Int == 10_000_000_000)
+    let background = CameraCommand.recordingAccess(foreground: false, storage: disk)
+    precondition(background["consolePaired"] as? Bool == false && background["freeBytes"] == nil && background["totalBytes"] == nil)
+    let unknown = CameraCommand.recordingAccess(foreground: true, storage: MovieStorage(available: true, space: nil))
+    precondition(unknown["folderAvailable"] as? Bool == true && unknown["freeBytes"] == nil && unknown["totalBytes"] == nil)
+    let full = CameraCommand.recordingAccess(foreground: true, storage: MovieStorage(available: false, space: MovieSpace(free: 0, total: 42)))
+    precondition(full["folderAvailable"] as? Bool == false && full["freeBytes"] as? Int == 0)
+    Swift.print("Multiple LAN cameras, foreground control and recording capacity passed")
 }
-try checkRememberedConsole()
+try checkLANControl()
 
 func checkConsoleClock() throws {
-    precondition(ConsoleClient("10.0.0.126") != nil && ConsoleClient("192.168.1.33") != nil)
-    precondition(ConsoleClient("8.8.8.8") == nil && ConsoleClient("10.0.0.1@evil") == nil)
     let good = ConsoleClock.Probe(before: 200, camera: 103, after: 206)
     let slow = ConsoleClock.Probe(before: 200, camera: 880, after: 320)
     let bad = ConsoleClock.Probe(before: 201, camera: 1500, after: 204)

@@ -40,12 +40,12 @@ A cross-platform native RTSP camera streaming app that turns your phone into a h
 - **GOP control** — Adjustable keyframe interval (1–120 frames)
 - **Dynamic bitrate** — 1–60 Mbps, adjustable mid-stream without restart
 - **Recommended profiles** — Endurance, Balanced and Sports select codec, bitrate, GOP and queue for the chosen size and frame rate
-- **Multi-camera console** — Pair up to eight Android or iOS cameras on a LAN or hotspot. View two previews per page or turn off previews and keep controls active. Monitor battery and thermal status, adjust camera settings, control individual RTSP streams and schedule a shared MP4 recording start. Each camera writes its own file. See [setup and controls](API.md#多机控制台).
-- **Remember this console** — Add the camera on the console, compare the eight-character codes on both screens and approve pairing on the camera. A remembered console can reconnect when the camera app returns to the foreground, even if the console's IP changes. See [pairing and signed requests](API.md#配对授权).
-- **Offline MP4 recording** — Select Output in the camera menu to record H.264 or HEVC to the phone or an authorized folder on a connected drive. RTSP and MP4 remember independent video targets. Select the MP4 bitrate before recording, up to 200 Mbps on supported configurations. Choose a single file or split at keyframes by time or size (default 2 GB). The app shows available and total space when the volume supports it. [HTTP recording controls](API.md#本地与外接存储录制) include split settings and optional read-only space display on one locally authorized LAN computer.
+- **Multi-camera console** — Connect up to eight Android or iOS cameras on a trusted LAN or hotspot. Discover a camera or enter its IPv4 address. View two previews per page or turn off previews and keep controls active. Monitor battery and thermal status, adjust camera settings, control individual RTSP streams and schedule a shared MP4 recording start. Each camera writes its own file. See [setup and controls](API.md#多机控制台).
+- **LAN access** — When the camera starts its [HTTP control service](API.md#局域网直连) on TCP port 9124, it displays a notice and accepts requests immediately. Any reachable device with a private or link-local IPv4 address can view thumbnails, read recording status and storage space, change settings, and start or stop streaming and recording. HTTP is unencrypted and requires no authentication. Use a trusted, isolated network and keep this port off the public internet.
+- **Offline MP4 recording** — Select Output in the camera menu to record H.264 or HEVC to the phone or an authorized folder on a connected drive. RTSP and MP4 remember independent video targets. Select the MP4 bitrate before recording, up to 200 Mbps on supported configurations. Choose a single file or split at keyframes by time or size (default 2 GB). [HTTP recording controls](API.md#本地与外接存储录制) include split settings. In both RTSP and MP4 modes, the foreground camera reports available and total space when the recording volume supports it.
 - **Camera discovery** — [GET /v1/capabilities](API.md#一次查询所有镜头能力) lists all lenses, bilingual names, exposure controls and frame rates by resolution, codec and HDR mode without switching inputs.
 - **Remote streaming** — [GET and PUT /v1/stream](API.md#推流启停和参数) list supported formats, start or stop the RTSP server, and adjust FPS, bitrate, GOP and adaptive bitrate. Stop streaming before changing resolution. Keep the app in the foreground on a trusted LAN.
-- **Remote camera controls** — Query lens IDs and capabilities, switch lenses and adjust zoom, focus or white balance via [GET and PUT /v1/camera](ios/SYNC.md#远程相机控制). Use cleartext HTTP on port 9124 only on a trusted LAN. Legacy control endpoints accept unsigned writes when unpaired. Remembering a console requires signed writes.
+- **Remote camera controls** — Query lens IDs and capabilities, switch lenses and adjust zoom, focus or white balance via [GET and PUT /v1/camera](ios/SYNC.md#远程相机控制).
 - **Clock interface for multi-camera setups** — A PC sets the time or NTP server of each phone over HTTP; frames then carry their capture time
 - **Codec selection** — H.264 or H.265, configurable before starting
 - **Audio** — AAC-LC 44.1 kHz (optional, disable before starting)
@@ -83,7 +83,7 @@ Settings UI                        Low-latency Queue
 - **Android startup** — The UI shows the stream address after the RTSP socket binds. Leaving the foreground during startup cancels the pending start. Already listening sessions keep running.
 - **Android frame pool** — The pool reuses the smallest free buffer that fits each frame. It retains at most 4 MiB in free buffers and releases those arrays on memory pressure or stop. A single frame may grow to 16 MiB.
 - **Waiting for players** — Both apps briefly encode the main stream to prepare SDP. The preview encoder starts only on preview PLAY. Preview-only playback skips full-size encoding after warmup. The microphone runs only for a main player that set up audio or for local recording with audio enabled. Local preview and console thumbnails work independently.
-- **Android idle mode** — The app holds CPU and low-latency Wi-Fi locks while either stream is playing. Once the encoder supplies configuration or a frame, two consecutive idle checks detach CameraX from the encoder. The GPU relay can stop drawing to the main encoder sooner. The codec stays configured and its output thread sleeps after draining. PLAY resumes capture and requests a keyframe. A paired console can wake the standby analyzer without rebuilding the camera session.
+- **Android idle mode** — The app holds CPU and low-latency Wi-Fi locks while either stream is playing. Once the encoder supplies configuration or a frame, two consecutive idle checks detach CameraX from the encoder. The GPU relay can stop drawing to the main encoder sooner. The codec stays configured and its output thread sleeps after draining. PLAY resumes capture and requests a keyframe. A console preview request can wake the standby analyzer without rebuilding the camera session.
 - **iOS idle mode** — SDP warmup ends when the codec supplies its parameter sets or after three seconds. The app then disables video sample delivery until a player, recording, console viewfinder or lens change needs frames. The capture session and independent local preview stay ready.
 - **Lost connections** — Each RTSP control connection uses TCP keepalive, including when RTP uses UDP. A transport failure releases that player's resources. A quiet player can stay connected without sending RTCP reports. Android 10+ and iOS target roughly one minute for a nonresponsive peer. Older Android versions use system keepalive defaults.
 - **iOS packetization** — The encoder checks NAL lengths before counting output. A damaged access unit triggers a keyframe request and dependent frames are skipped until recovery. The sender reuses the validated NAL slices and appends any sender report before handing the TCP buffer to the writer.
@@ -214,14 +214,11 @@ Test files:
 - `StreamPolicyTest.kt` — Auto profile, adaptive bitrate, thermal policy, idle pause and encoder recovery
 - `SimpleRTSPServerTest.kt` — Session replacement, repeated SETUP, interleaved RTP and RTCP over loopback
 - `StreamRegressionTest.kt` — Reconnects, failed writes, capture timestamps, codec changes and queue limits
-- `DirectorTest.kt` — Multi-camera scheduling and access control
-- `ConsoleTrustTest.kt` — Remembered console identity and request verification
+- `DirectorTest.kt` — Multi-camera scheduling, clock estimates and viewfinder fallback
 
 ### iOS
 
 On macOS, run `ios/Tests/run.sh` from the repository root. It exercises RTSP request framing, RTP fragmentation, send failures, the encoder watchdog, slow readers, keyframe recovery, repeated H.264 and HEVC teardown, and AAC conversion from 8, 16, 44.1 and 48 kHz. Physical camera capabilities, thermal limits and network handover require device testing.
-
-See [build 120 device checks](ios/Tests/BUILD-120.md) for Android and iOS pairing, restart and access control results.
 
 ## CI/CD
 

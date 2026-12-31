@@ -304,7 +304,7 @@ private struct CameraTile: View {
         return peer.ready ? consoleText("MP4 就绪", "MP4 ready") : consoleText("未就绪", "Not ready")
     }
     private var fault: Bool {
-        // A camera still awaiting its first pairing is not a lost connection.
+        // Show a lost connection only after the first successful response.
         if !peer.problem.isEmpty { return !d.isEmpty }
         if (peer.thermalState ?? 0) >= 3 { return true }
         return !peer.rtsp && (peer.stopReceipt == .failed || s["folderAvailable"] as? Bool == false ||
@@ -346,6 +346,7 @@ private struct CameraTile: View {
     private var space: String {
         guard let bytes = s["freeBytes"] as? NSNumber else { return "— GB" }
         let free = bytes.doubleValue
+        if peer.rtsp { return String(format: "%.1f GB", free / 1e9) }
         return String(format: "%.1f GB  ≈%.1fh", free / 1e9, free / 450e6 / max(1, movieRate))
     }
 
@@ -414,18 +415,14 @@ private struct CameraTile: View {
             VStack(spacing: 6) {
                 Image(systemName: "wifi.exclamationmark").font(.title2)
                 Text(peer.id)
-                Text(consoleText("请检查配对和网络", "Check pairing and network")).font(.caption)
-                if !ConsoleIdentity.shared.code.isEmpty {
-                    Text(L.tr("console_code") + " · " + ConsoleIdentity.shared.code)
-                        .font(.caption.monospacedDigit()).foregroundColor(Theme.accent)
-                }
+                Text(consoleText("请检查相机模式和局域网连接", "Check camera mode and the local network")).font(.caption)
             }.foregroundColor(.secondary)
         } else if noPreview {
             VStack(spacing: 4) {
                 Text(state).font(.system(size: 23, weight: .semibold, design: .monospaced)).foregroundColor(stateColor)
                 Text(performance).font(.system(size: 14, weight: .semibold).monospacedDigit())
-                if !peer.rtsp { Label(space, systemImage: "externaldrive").foregroundColor(.secondary) }
-                else { Text(peer.id).foregroundColor(.secondary) }
+                if peer.rtsp && s["freeBytes"] == nil { Text(peer.id).foregroundColor(.secondary) }
+                else { Label(space, systemImage: "externaldrive").foregroundColor(.secondary) }
                 if let clock = peer.clock { Text(String(format: "±%.1f ms", clock.uncertainty)).foregroundColor(Theme.accent) }
             }.padding(.vertical, 4)
         } else if peer.frame == nil {
@@ -454,8 +451,8 @@ private struct CameraTile: View {
                     }
                     HStack(spacing: 5) {
                         if !noPreview {
-                            if !peer.rtsp { Label(space, systemImage: "externaldrive") }
-                            else { Text(peer.id) }
+                            if peer.rtsp && s["freeBytes"] == nil { Text(peer.id) }
+                            else { Label(space, systemImage: "externaldrive") }
                             Spacer(minLength: 2)
                         }
                         Label(peer.temperatureLabel, systemImage: "thermometer").foregroundColor(peer.temperatureColor)
@@ -627,11 +624,8 @@ private struct AddCamera: View {
         Form {
             Section(consoleText("本机控制台地址", "Console address")) {
                 Text(model.addresses).font(.body.monospacedDigit()).foregroundColor(Theme.accent)
-                if !ConsoleIdentity.shared.code.isEmpty {
-                    Text(L.tr("console_code") + " · " + ConsoleIdentity.shared.code).font(.body.monospacedDigit())
-                }
-                Text(consoleText("先在下方添加机位，再在相机上打开「配对多机控制台」。核对地址和校验码后，可勾选「记住此控制台」并点「允许配对」。",
-                                 "Add the camera below, then open Pair console on the camera. Check the address and code, optionally select Remember this console, and tap Pair.")).font(.footnote)
+                Text(consoleText("在同一局域网内打开相机模式，然后选择发现的相机或输入机位地址。",
+                                 "Open camera mode on the same network. Select a discovered camera or enter its address.")).font(.footnote)
             }
             Section {
                 HStack {
@@ -679,12 +673,15 @@ private struct CameraDetails: View {
                 if peer.batteryTemperature != nil {
                     Label(peer.temperatureLabel, systemImage: "battery.100")
                 }
+                if s["freeBytes"] != nil && s["totalBytes"] != nil {
+                    Label(L.tr("disk_free") + String(format: "  %.1f / %.1f GB", s.number("freeBytes") / 1e9,
+                                                       s.number("totalBytes") / 1e9), systemImage: "externaldrive")
+                }
             }
             if peer.rtsp {
                 Text(peer.streaming ? consoleText("RTSP 推流中", "RTSP live") : "RTSP")
             } else {
                 Text(s.string("folder") + "  ·  " + s.string("segment"))
-                if s["freeBytes"] != nil { Text(String(format: "%.1f / %.1f GB", s.number("freeBytes") / 1e9, s.number("totalBytes") / 1e9)) }
                 if !d.string("sessionID").isEmpty { Text(d.string("sessionID")).font(.caption.monospacedDigit()) }
                 if !s.string("file").isEmpty { Text(s.string("file")).font(.caption).textSelection(.enabled) }
                 Text(consoleText("帧数 / 估算缺帧", "Frames / estimated lost") + String(format: "   %.0f / %.0f", d.number("frames"), d.number("gaps")))

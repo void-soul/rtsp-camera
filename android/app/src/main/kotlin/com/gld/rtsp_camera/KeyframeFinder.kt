@@ -51,7 +51,7 @@ internal class KeyframeFinder(private val finder: DirectorFinder, private val se
         }
     }
 
-    // A detached encoder emits no further IDRs to trigger resource cleanup.
+    // Release an unused decoder even during a long recording GOP or a detached RTSP input.
     fun idleCheck() {
         if (active && (!selected() || !finder.wanted(ConsoleClock.now()))) pause()
     }
@@ -107,7 +107,7 @@ internal class KeyframeFinder(private val finder: DirectorFinder, private val se
             waitUs = 0L
             try {
                 val stamp = info.presentationTimeUs / 1000.0
-                if (!disabled && stamp >= DirectorAccess.since && ConsoleClock.now() - stamp in 0.0..1000.0)
+                if (!disabled && finder.isCurrent(stamp) && ConsoleClock.now() - stamp in 0.0..1000.0)
                     codec.getOutputImage(out)?.use { finder.decoded(it, stamp) }
             } finally {
                 codec.releaseOutputBuffer(out, false)

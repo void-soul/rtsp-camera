@@ -64,25 +64,9 @@ internal class ConsoleClient(val ip: String) {
         actions.shutdownNow()
     }
 
-    @Volatile private var challenge = ""
-
     fun request(route: String, payload: JSONObject? = null): JSONObject {
-        val director = route == "director" && payload == null
-        // Only the status query can be repeated, never a command such as start/stop.
-        val body = payload?.toString()?.toByteArray()
-        val initial = challenge
-        return try {
-            exchange(route,body,initial)
-        } catch (e: IOException) {
-            val fresh = challenge
-            if (!director || e.message != "HTTP 403" || fresh.isEmpty() || fresh == initial) throw e
-            exchange(route,null,fresh)
-        }
-    }
-
-    private fun exchange(route: String, body: ByteArray?, token: String): JSONObject {
         check(!closed)
-        val director = route == "director" && body == null
+        val body = payload?.toString()?.toByteArray()
         val c = URL("http://"+ip+":9124/v1/"+route).openConnection(Proxy.NO_PROXY) as HttpURLConnection
         try {
             c.instanceFollowRedirects = false
@@ -91,15 +75,6 @@ internal class ConsoleClient(val ip: String) {
             c.useCaches = false
             c.requestMethod = if (body == null) "GET" else "PUT"
             if (preview == 1) c.setRequestProperty("X-Preview", "low")
-            if (director) ConsoleIdentity.shared?.let { c.setRequestProperty("X-Console-Key",it.publicKey) }
-            if (token.isNotEmpty()) {
-                val identity = ConsoleIdentity.shared ?: throw IOException("Console key unavailable")
-                val nonce = ConsoleIdentity.randomToken()
-                val signature = identity.proof(token,nonce,c.requestMethod+" /v1/"+route,body)
-                c.setRequestProperty("X-Console-Challenge",token)
-                c.setRequestProperty("X-Console-Nonce",nonce)
-                c.setRequestProperty("X-Console-Signature",signature)
-            }
             if (body != null) {
                 c.doOutput = true
                 c.setFixedLengthStreamingMode(body.size)
@@ -107,11 +82,6 @@ internal class ConsoleClient(val ip: String) {
                 c.outputStream.use { it.write(body) }
             }
             val code = c.responseCode
-            if (director && (code == 403 || code == 200)) {
-                val fresh = c.getHeaderField("X-Console-Challenge")
-                if (fresh != null && ConsoleIdentity.token.matches(fresh)) challenge = fresh
-                else if (code == 200) challenge = ""
-            }
             if (code !in 200..202) throw IOException("HTTP " + code)
             require(c.contentLength in 2..524288)
             val bytes = ByteArray(c.contentLength)

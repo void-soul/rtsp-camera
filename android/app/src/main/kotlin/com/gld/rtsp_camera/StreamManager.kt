@@ -179,6 +179,7 @@ class StreamManager(
 
     @Volatile private var movie: MovieRecorder? = null
     private var movieAudio: AudioEncoder? = null
+    private var movieFinder: KeyframeFinder? = null
     val recording get() = movie != null
     var finishingMovie = false
         private set
@@ -212,9 +213,11 @@ class StreamManager(
         savedMovieBytes = 0L
         movieDurationMs = 0L
         lateinit var writer: MovieRecorder
+        movieFinder = if (cameraManager.canDecodeFinder || cameraManager.usesUhd60Mode())
+            KeyframeFinder(cameraManager.finder) { movie === writer && !cameraManager.finderAnalysisActive }
+        else null
         writer = MovieRecorder(activity.applicationContext, settingsManager.movieTree, audioActive, settingsManager.movieSegment, takeStats,
-            thumbnails = if (cameraManager.usesUhd60Mode() && DirectorAccess.peer.isNotEmpty())
-                KeyframeFinder(cameraManager.finder) else null,
+            thumbnails = movieFinder,
             started = { name -> handler.post {
                 if (movie !== writer && !finishingMovie) return@post
                 movieName = name
@@ -246,6 +249,7 @@ class StreamManager(
         elapsedSeconds = movieSeconds()
         movieStart = 0L
         movie = null
+        movieFinder = null // The writer closes it after draining queued samples.
         movieAudio?.let { mic -> cameraManager.getCameraExecutor().execute { mic.stop() } }
         movieAudio = null
         finishingMovie = true
@@ -423,7 +427,7 @@ class StreamManager(
         }
         videoProvider.resetEncoder()
         enc.movie = movie
-        if (!recording && !sm.hdr && DirectorAccess.peer.isNotEmpty() && Build.VERSION.SDK_INT >= 29)
+        if (!recording && cameraManager.canDecodeFinder)
             enc.thumbnails = KeyframeFinder(cameraManager.finder) { mainPlaying }
         enc.onFatalError = {
             handler.post {
@@ -748,8 +752,9 @@ class StreamManager(
 
         val heat = currentHeat()
         if (slow) cameraManager.finder.suspendPreview()
-        cameraManager.updateFinderAnalysis()
+        cameraManager.refreshFinder()
         videoEncoder?.thumbnails?.idleCheck()
+        movieFinder?.idleCheck()
         preview?.tick(heat != Heat.NORMAL || slow || memoryPressureUntil > now)
         thermal.update(heat, slow, now)
         if (heat == Heat.CRITICAL) {

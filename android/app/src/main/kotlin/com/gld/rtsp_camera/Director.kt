@@ -15,80 +15,6 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import kotlin.math.roundToInt
 
-internal object DirectorAccess {
-    // The entered address identifies a pending request, never a remembered client.
-    private data class Candidate(val ip: String, val key: String, val whenSeen: Double)
-    @Volatile private var last = Candidate("","",0.0)
-    val recent: String get() = recentAt(ConsoleClock.now())
-    internal fun recentAt(now: Double): String = last.let { if (now-it.whenSeen < 10_000) it.ip else "" }
-    fun candidate(ip: String) = last.let {
-        if (ip == it.ip && ConsoleClock.now()-it.whenSeen < 10_000) it.key else ""
-    }
-
-    @Volatile var since = Double.POSITIVE_INFINITY
-        private set
-    @Volatile var generation = 0L
-        private set
-    @Volatile private var address = ""
-    var peer: String
-        get() = address
-        set(value) = configure(value,"")
-
-    private var trusted = ""
-    private var signer: java.security.PublicKey? = null
-    private var current: ConsoleChallenge? = null
-    private var previous: ConsoleChallenge? = null
-
-    @Synchronized fun configure(peer: String, key: String) {
-        generation++
-        trusted = key
-        signer = ConsoleIdentity.parse(key)
-        current = null
-        previous = null
-        last = Candidate("","",0.0)
-        since = if (peer.isEmpty()) Double.POSITIVE_INFINITY else ConsoleClock.now()
-        address = peer
-    }
-
-    // null caller denies the request. An empty caller permits only public data
-    // and prevents an unsigned GET recording from inheriting capacity by IP.
-    data class Decision(val caller: String?, val challenge: String? = null)
-
-    @Synchronized fun authorize(caller: String, request: ControlRequest, now: Double = ConsoleClock.now()): Decision {
-        val line = request.line
-        val director = line == "GET /v1/director HTTP/1.1"
-        val proof = request.proof
-        if (director && SyncService.isLocal(caller)) {
-            val key = proof.key.takeIf { it == trusted || ConsoleIdentity.parse(it) != null }.orEmpty()
-            last = Candidate(caller,key,now)
-        }
-        val restricted = line.contains("/v1/director ") || line.contains("/v1/preview ") || line.contains("/v1/probe ")
-        val write = line.startsWith("PUT ")
-        if (trusted.isEmpty()) {
-            val permitted = when {
-                restricted -> address.isNotEmpty() && address == caller
-                write -> (address.isEmpty() || address == caller) && proof.signature.isEmpty()
-                else -> true
-            }
-            return Decision(if (permitted) caller else null)
-        }
-        val privateRoute = restricted || write || line.startsWith("POST ")
-        if (!privateRoute && line != "GET /v1/recording HTTP/1.1") return Decision("")
-        if (address.isEmpty() || signer == null) return Decision(if (privateRoute) null else "")
-        if (current?.rotate(now) != false) {
-            previous = current
-            current = ConsoleChallenge(now)
-        }
-        val challenge = if (director) current?.value else null
-        val window = if (proof.challenge == current?.value) current else previous
-        if ((!director || proof.key == trusted) && window?.accept(now,signer!!,request) == true)
-            return Decision(address,challenge)
-        return Decision(if (privateRoute) null else "",challenge)
-    }
-
-    fun permits(caller: String,line: String) = authorize(caller,ControlRequest(line,null)).caller != null
-}
-
 internal class CameraAdvertisement(context: Context) : NsdManager.RegistrationListener {
     private val nsd = context.getSystemService(NsdManager::class.java)
     fun start() {
@@ -169,7 +95,8 @@ internal fun useAnalysisForFinder(encoderBound: Boolean, recording: Boolean, uhd
 internal class DirectorFinder {
     private data class Frame(val stamp: Double, val jpeg: String)
     @Volatile private var latest = Frame(0.0,"")
-    @Volatile private var requested = 0.0
+    @Volatile private var since = 0.0
+    @Volatile private var requested = Double.NEGATIVE_INFINITY
     @Volatile private var low = true
     @Volatile var hot = false
     private var lastReport = 0.0
@@ -178,12 +105,19 @@ internal class DirectorFinder {
     private val interval get() = if (hot) 500 else if (low) 190 else 63
     @Volatile private var suspendedUntil = 0.0
     fun suspendPreview() { suspendedUntil = ConsoleClock.now() + 15_000 }
-    fun wanted(now: Double) = requested >= DirectorAccess.since && now >= suspendedUntil &&
-        now - requested < 1200 && DirectorAccess.peer.isNotEmpty()
+    // Discard cached and in-flight frames when the camera leaves the foreground.
+    @Synchronized fun clear() {
+        since = ConsoleClock.now()
+        requested = Double.NEGATIVE_INFINITY
+        latest = Frame(0.0, "")
+    }
+
+    fun isCurrent(stamp: Double) = stamp >= since
+    fun wanted(now: Double) = now >= suspendedUntil && now - requested < 1200
     fun due(now: Double) = wanted(now) && now - latest.stamp >= interval
 
     @Synchronized private fun publish(stamp: Double, jpeg: String) {
-        if (stamp > latest.stamp && stamp >= DirectorAccess.since && wanted(ConsoleClock.now()))
+        if (stamp > latest.stamp && isCurrent(stamp) && wanted(ConsoleClock.now()))
             latest = Frame(stamp, jpeg)
     }
 
@@ -203,7 +137,7 @@ internal class DirectorFinder {
         low = small
         requested = ConsoleClock.now()
         val frame = latest
-        val fresh = frame.stamp >= DirectorAccess.since && requested - frame.stamp in 0.0..1000.0 &&
+        val fresh = isCurrent(frame.stamp) && requested - frame.stamp in 0.0..1000.0 &&
             frame.jpeg.isNotEmpty()
         if (fresh && lastSent != frame.stamp) {
             lastSent = frame.stamp

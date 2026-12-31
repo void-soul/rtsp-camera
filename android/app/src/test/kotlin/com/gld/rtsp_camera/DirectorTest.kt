@@ -70,7 +70,7 @@ class DirectorTest {
     }
 
     @Test fun controlOnlyNeverNeedsExtraRtspCameraSurfaces() {
-        // A paired, idle listener falls back to the standby viewfinder.
+        // An idle listener falls back to the standby viewfinder.
         assertTrue(useAnalysisForFinder(encoderBound = false, recording = false, uhd60 = false))
         assertFalse(useAnalysisForFinder(encoderBound = true, recording = false, uhd60 = false))
         assertFalse(useAnalysisForFinder(encoderBound = true, recording = false, uhd60 = true))
@@ -78,16 +78,19 @@ class DirectorTest {
         assertFalse(useAnalysisForFinder(encoderBound = true, recording = true, uhd60 = true))
     }
 
-    @Test fun recentRequestOnlySuggestsAnAddress() {
-        val path = "GET /v1/director HTTP/1.1"
-        val ip = "10.0.0.31"
-        assertFalse(DirectorAccess.permits(ip, path))
-        assertFalse(DirectorAccess.permits("10.0.0.44", ControlRequest.PUT_DIRECTOR))
-        assertFalse(DirectorAccess.permits("8.8.8.8", path))
-        assertFalse(DirectorAccess.permits("10.0.0.45", "GET /v1/preview HTTP/1.1"))
-        assertEquals(ip, DirectorAccess.recent)
-        assertEquals("", DirectorAccess.peer)
-        assertEquals("", DirectorAccess.recentAt(ConsoleClock.now() + 10_000))
+    @Test fun previewDemandExpiresAndCannotCrossForegroundSessions() {
+        val finder = DirectorFinder()
+        assertFalse(finder.wanted(ConsoleClock.now()))
+        finder.read(small = true)
+        val before = ConsoleClock.now()
+        assertTrue(finder.wanted(before))
+        assertFalse(finder.wanted(before + 1200))
+        finder.clear()
+        assertFalse(finder.wanted(ConsoleClock.now()))
+        finder.read(small = false)
+        assertTrue(finder.wanted(ConsoleClock.now()))
+        assertFalse(finder.isCurrent(before - 1))
+        assertTrue(finder.isCurrent(ConsoleClock.now()))
     }
 
     @Test fun warmupOnlyRequestsNearDeadlineUntilFirstEligibleKey() {
@@ -131,17 +134,24 @@ class DirectorTest {
         assertFalse(spec.copy(uncertainty=Double.NaN).valid(100.0))
     }
 
-    @Test fun peerLimitedLiveViewAndControl() {
-        val a = "10.0.0.10"
-        val b = "10.0.0.11"
-        val monitor = "GET /v1/preview HTTP/1.1"
-        assertFalse(DirectorAccess.permits(a,monitor))
-        try {
-            DirectorAccess.peer = a
-            assertTrue(DirectorAccess.permits(a, monitor))
-            assertFalse(DirectorAccess.permits(b,monitor))
-            assertFalse(DirectorAccess.permits(b,ControlRequest.PUT_RECORDING))
-            assertTrue(DirectorAccess.permits(a,ControlRequest.PUT_DIRECTOR))
-        } finally { DirectorAccess.peer = "" }
+    @Test fun cameraCommandsNeedNoHandshakeOrPeerState() {
+        fun parse(line: String, body: String = "", headers: String = ""): CameraCommand? {
+            val bytes = "$line HTTP/1.1\r\n${headers}Content-Length: ${body.length}\r\n\r\n$body".toByteArray()
+            return ControlRequest.parse(bytes, bytes.size)!!.cameraCommand()
+        }
+        assertTrue(SyncService.isLocal("10.0.0.10"))
+        assertTrue(SyncService.isLocal("192.168.1.5"))
+        assertFalse(SyncService.isLocal("8.8.8.8"))
+        assertEquals(CameraCommand.Director(), parse("GET /v1/director"))
+        assertEquals(CameraCommand.Director(view = true, low = true),
+            parse("GET /v1/preview", headers = "X-Preview: low\r\n"))
+        assertEquals(CameraCommand.Recording(), parse("GET /v1/recording"))
+        assertEquals(CameraCommand.Recording(true), parse("PUT /v1/recording", """{"recording":true}"""))
+        assertEquals(CameraCommand.Stream(StreamUpdate(streaming = false)),
+            parse("PUT /v1/stream", """{"streaming":false}"""))
+        val update = """{"iso":200}"""
+        assertArrayEquals(update.toByteArray(), (parse("PUT /v1/director", update) as CameraCommand.Director).data)
+        assertNull(parse("PUT /v1/recording", """{"recording":1}"""))
+        assertNull(parse("PUT /v1/director"))
     }
 }

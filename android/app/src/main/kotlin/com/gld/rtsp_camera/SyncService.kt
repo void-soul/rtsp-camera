@@ -102,6 +102,14 @@ object SyncService {
         http = ControlServer().also { it.start() }
     }
 
+    @Synchronized
+    fun takeStartNotice(): Boolean {
+        val server = http ?: return false
+        if (!server.ready || server.notified) return false
+        server.notified = true
+        return true
+    }
+
     /** App in the background without a stream: no sockets, no polling. */
     @Synchronized
     fun pause() {
@@ -298,6 +306,7 @@ object SyncService {
     }
 
     private class ControlServer {
+        var notified = false
         @Volatile var ready = false; private set
         @Volatile var error: String? = null; private set
         @Volatile private var stopped = false
@@ -353,11 +362,11 @@ object SyncService {
         }
 
         // Wait only on this socket's worker. Expired requests must not mutate a later session.
-        private fun camera(command: CameraCommand, deadline: Long, grant: Long): CameraReply {
+        private fun camera(command: CameraCommand, deadline: Long): CameraReply {
             val owner = cameraControl ?: return CameraReply.busy
             val until = minOf(deadline, System.nanoTime() + 1_000_000_000L)
             val task = FutureTask {
-                if (stopped || owner !== cameraControl || grant != DirectorAccess.generation || System.nanoTime() >= until) CameraReply.busy
+                if (stopped || owner !== cameraControl || System.nanoTime() >= until) CameraReply.busy
                 else owner.handle(command)
             }
             Handler(Looper.getMainLooper()).post(task)
@@ -384,32 +393,25 @@ object SyncService {
                 length += n
                 request = ControlRequest.parse(buffer, length)
             }
+            if (stopped) return
             val received = SyncClock.now()
             var body = "{}"
-            val grant = DirectorAccess.generation
-            val access = DirectorAccess.authorize(caller,request)
-            val peer = access.caller
-            val code = if (peer == null) "403 Forbidden" else when (request.line) {
+            val code = when (request.line) {
                 "GET /v1/probe HTTP/1.1" -> { body = JSONObject().put("tick", ConsoleClock.now()).toString(); "200 OK" }
                 "GET /v1/status HTTP/1.1" -> { body = status().toJson(); "200 OK" }
-                "GET /v1/capabilities HTTP/1.1", "GET /v1/camera HTTP/1.1", ControlRequest.PUT_CAMERA,
-                "GET /v1/preview HTTP/1.1", "GET /v1/director HTTP/1.1", ControlRequest.PUT_DIRECTOR,
-                "GET /v1/recording HTTP/1.1", ControlRequest.PUT_RECORDING,
-                "GET /v1/stream HTTP/1.1", ControlRequest.PUT_STREAM -> {
-                    val command = when (request.line) {
-                        "GET /v1/preview HTTP/1.1" -> CameraCommand.Director(peer,view=true,low=request.validators.contains("low"))
-                        "GET /v1/director HTTP/1.1" -> CameraCommand.Director(peer)
-                        ControlRequest.PUT_DIRECTOR -> request.body?.let { CameraCommand.Director(peer,it) }
-                        "GET /v1/recording HTTP/1.1" -> CameraCommand.Recording(caller = peer)
-                        ControlRequest.PUT_RECORDING -> request.body?.let { CameraCommand.Recording.parse(it) }
-                        ControlRequest.PUT_CAMERA -> request.body?.let { CameraCommand.parse(it) }
-                        ControlRequest.PUT_STREAM -> request.body?.let { StreamUpdate.parse(it) }?.let { CameraCommand.Stream(it) }
-                        "GET /v1/capabilities HTTP/1.1" -> CameraCommand.Capabilities
-                        "GET /v1/stream HTTP/1.1" -> CameraCommand.Stream()
-                        else -> CameraCommand.Snapshot
-                    }
-                    if (command == null) "400 Bad Request" else {
-                        val reply = camera(command, deadline,grant)
+                ControlRequest.PUT_NTP -> request.body?.let { changeSource(it, caller) } ?: "400 Bad Request"
+                ControlRequest.PUT_TIME -> request.body?.let { setTime(it, received) } ?: "400 Bad Request"
+                "POST /v1/sync HTTP/1.1" ->
+                    if (source.isEmpty()) "409 Conflict"
+                    else if (resync()) "202 Accepted" else "429 Too Many Requests"
+                else -> {
+                    val command = request.cameraCommand()
+                    if (command == null) when (request.line) {
+                        ControlRequest.PUT_CAMERA, ControlRequest.PUT_DIRECTOR,
+                        ControlRequest.PUT_RECORDING, ControlRequest.PUT_STREAM -> "400 Bad Request"
+                        else -> "404 Not Found"
+                    } else {
+                        val reply = camera(command, deadline)
                         reply.capabilities?.let {
                             client.getOutputStream().write(it.packet(request.validators))
                             return
@@ -418,28 +420,31 @@ object SyncService {
                         reply.code
                     }
                 }
-                ControlRequest.PUT_NTP -> request.body?.let { changeSource(it, caller) } ?: "400 Bad Request"
-                ControlRequest.PUT_TIME -> request.body?.let { setTime(it, received) } ?: "400 Bad Request"
-                "POST /v1/sync HTTP/1.1" ->
-                    if (source.isEmpty()) "409 Conflict"
-                    else if (resync()) "202 Accepted" else "429 Too Many Requests"
-                else -> "404 Not Found"
-            }
-            if (request.line.startsWith("PUT ") && DirectorAccess.peer == caller) {
-                Log.d(TAG, "Console ${request.line} -> $code")
             }
             val payload = body.toByteArray()
-            val challenge = access.challenge?.let { "X-Console-Challenge: $it\r\n" }.orEmpty()
             val head = "HTTP/1.1 $code\r\nContent-Type: application/json\r\nContent-Length: ${payload.size}\r\n" +
-                challenge + "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+                "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
             client.getOutputStream().apply { write(head.toByteArray() + payload); flush() }
         }
     }
 }
 
 /** A parsed HTTP control request. [body] is null when a PUT has no usable body. */
-internal class ControlRequest(val line: String, val body: ByteArray?, val validators: List<String> = emptyList(),
-                              val proof: ConsoleProof = ConsoleProof()) {
+internal class ControlRequest(val line: String, val body: ByteArray?, val validators: List<String> = emptyList()) {
+    fun cameraCommand(): CameraCommand? = when (line) {
+        "GET /v1/preview HTTP/1.1" -> CameraCommand.Director(view = true, low = "low" in validators)
+        "GET /v1/director HTTP/1.1" -> CameraCommand.Director()
+        PUT_DIRECTOR -> body?.let { CameraCommand.Director(it) }
+        "GET /v1/recording HTTP/1.1" -> CameraCommand.Recording()
+        PUT_RECORDING -> body?.let { CameraCommand.Recording.parse(it) }
+        "GET /v1/camera HTTP/1.1" -> CameraCommand.Snapshot
+        PUT_CAMERA -> body?.let { CameraCommand.parse(it) }
+        "GET /v1/stream HTTP/1.1" -> CameraCommand.Stream()
+        PUT_STREAM -> body?.let { StreamUpdate.parse(it) }?.let { CameraCommand.Stream(it) }
+        "GET /v1/capabilities HTTP/1.1" -> CameraCommand.Capabilities
+        else -> null
+    }
+
     companion object {
         const val MAX_BYTES = 4096
         const val PUT_DIRECTOR = "PUT /v1/director HTTP/1.1"
@@ -462,14 +467,12 @@ internal class ControlRequest(val line: String, val body: ByteArray?, val valida
             val lines = String(data, 0, end, Charsets.ISO_8859_1).split("\r\n")
             fun header(name: String) = lines.drop(1).filter { it.startsWith("$name:", ignoreCase = true) }
                 .map { it.substring(name.length + 1).trim() }
-            fun single(key: String) = header("X-Console-$key").singleOrNull().orEmpty()
-            val proof = ConsoleProof(single("Key"),single("Challenge"),single("Nonce"),single("Signature"))
             val validators = when (lines[0]) {
                 "GET /v1/capabilities HTTP/1.1" -> header("If-None-Match")
                 "GET /v1/preview HTTP/1.1" -> header("X-Preview")
                 else -> emptyList()
             }
-            fun parsed(body: ByteArray? = null) = ControlRequest(lines[0],body,validators,proof)
+            fun parsed(body: ByteArray? = null) = ControlRequest(lines[0], body, validators)
             if (!lines[0].startsWith("PUT ")) return parsed()
 
             val start = end + 4

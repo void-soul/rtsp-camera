@@ -28,14 +28,29 @@ import androidx.lifecycle.Lifecycle
 import com.google.common.util.concurrent.ListenableFuture
 import java.util.concurrent.ExecutorService
 
-internal fun <T : Any> cameraOutputOptions(encoder: T?, screen: T?, remote: T?): List<List<T>> {
+internal fun <T : Any> cameraOutputOptions(
+    encoder: T?, screen: T?, remote: T?, preferRemote: Boolean = true
+): List<List<T>> {
     val full = listOfNotNull(screen, encoder, remote)
     if (full.size <= 1) return listOfNotNull(full.takeIf { it.isNotEmpty() })
     return buildList {
         add(full)
-        if (encoder != null && screen != null && remote != null) add(listOf(encoder, remote))
+        if (encoder != null && screen != null && remote != null)
+            add(if (preferRemote) listOf(encoder, remote) else listOf(screen, encoder))
         add(listOfNotNull(encoder ?: screen))
     }
+}
+
+/** Decide only when building a camera session. Never change an active encoder's
+ * surfaces just because a console starts or stops polling. */
+internal fun reserveFinderSurface(
+    encoderBound: Boolean, screen: Boolean, recording: Boolean, uhd60: Boolean,
+    wanted: Boolean, width: Int
+): Boolean {
+    if (!useAnalysisForFinder(encoderBound, recording, uhd60)) return false
+    // A spare surface supports late viewers without a decoder at up to 1080p.
+    // Leave higher-resolution recordings alone unless a viewer is already active.
+    return wanted || if (encoderBound) width <= 1920 else screen
 }
 
 /** A superseded CameraX request can fail after a newer request or even after a rebind. */
@@ -320,13 +335,36 @@ class CameraManager(
     }
 
     internal val finder = DirectorFinder()
-    private var activeAnalysis: ImageAnalysis? = null
+    @Volatile private var activeAnalysis: ImageAnalysis? = null
+    internal val finderAnalysisActive get() = activeAnalysis != null
+    internal val canDecodeFinder get() = Build.VERSION.SDK_INT >= 29 && !settingsManager.hdr
+    private val finderWanted get() = activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+        finder.wanted(ConsoleClock.now())
 
-    // Leave the small standby surface bound. Toggling its analyzer changes
-    // repeating requests without rebuilding the local preview or RTSP session.
-    internal fun updateFinderAnalysis() {
+    // Called on the main thread after a viewfinder read and by the foreground
+    // timer. With no local screen, release the entire standby session on expiry.
+    internal fun refreshFinder() {
+        if (cameraProvider == null || camCaps == null || activity.isFinishing || activity.isDestroyed) return
+        val wanted = finderWanted
+        if (!encoderInputEnabled && !settingsManager.previewEnabled && !changingLens) {
+            if (wanted && ownedCases.isEmpty()) {
+                bindCameraUseCases()
+                return
+            }
+            if (!wanted && ownedCases.singleOrNull() is ImageAnalysis) {
+                unbind()
+                callback?.onCameraBindingChanged()
+                return
+            }
+        }
+        updateFinderAnalysis(wanted)
+    }
+
+    // Keep the local preview and MP4 session intact. A lens switch needs
+    // capture results even if the only output is the standby viewfinder.
+    private fun updateFinderAnalysis(wanted: Boolean) {
         val analysis = ownedCases.firstOrNull { it is ImageAnalysis } as? ImageAnalysis ?: return
-        val needed = !isStreaming || encoderInputEnabled || changingLens || finder.wanted(ConsoleClock.now())
+        val needed = wanted || (changingLens && ownedCases.size == 1)
         if (needed && activeAnalysis == null) {
             analysis.setAnalyzer(cameraExecutor, finder.analyzer)
             activeAnalysis = analysis
@@ -416,10 +454,12 @@ class CameraManager(
             encoderPreview = encPreview
         }
 
-        // Keep PLAY on its original set of camera surfaces. Once the RTSP
-        // watchdog detaches an idle encoder, use the small standby viewfinder.
-        val remote = if (DirectorAccess.peer.isNotEmpty() &&
-            useAnalysisForFinder(encoderPreview != null, streamManager?.recording == true, isUhd60Recording())) {
+        val wanted = finderWanted
+        val reserve = reserveFinderSurface(
+            encoderBound = encoderPreview != null, screen = screenPreview != null,
+            recording = streamManager?.recording == true, uhd60 = isUhd60Recording(),
+            wanted = wanted || (changingLens && encoderPreview == null), width = targetSize.width)
+        val remote = if (reserve) {
             // With local preview off this may be the only bound use case.
             // Its capture results must still confirm a remote lens switch.
             finder.analysis {
@@ -433,12 +473,11 @@ class CameraManager(
             return
         }
 
-        // Some devices reject two PRIVATE surfaces plus YUV. Keep MP4 and the remote
-        // viewfinder together before considering an encoder-only session.
-        for (candidate in cameraOutputOptions(encoderPreview, screenPreview, remote)) {
+        // An unused YUV output must not displace the local recording monitor.
+        for (candidate in cameraOutputOptions(encoderPreview, screenPreview, remote, preferRemote = wanted)) {
             try {
                 ownedCases = candidate.toTypedArray()
-                updateFinderAnalysis()
+                updateFinderAnalysis(wanted)
                 val bound = provider.bindToLifecycle(activity, cameraSelector, *ownedCases)
                 previewAvailable = screenPreview != null && screenPreview in candidate
                 if (monitor && previewAvailable) {
@@ -454,6 +493,12 @@ class CameraManager(
                 releaseUseCases(provider)
                 if (candidate.size == 1) {
                     callback?.onCameraBindingChanged()
+                    if (candidate.single() === remote && !changingLens) {
+                        // The optional viewfinder must not take down a listening RTSP server.
+                        finder.suspendPreview()
+                        Log.w("CameraManager", "Standby viewfinder unavailable", e)
+                        return
+                    }
                     Log.e("CameraManager", "Camera binding failed", e)
                     bindingError("Camera: ${e.message ?: e.javaClass.simpleName}")
                     return
@@ -539,7 +584,7 @@ class CameraManager(
         useLens(lens)
         if (sameSession) {
             activePhysical = active
-            updateFinderAnalysis()
+            updateFinderAnalysis(finderWanted)
             applyLensControls()
             // A preset may already be active, in which case the HAL sends no ID change.
             if (lens.logicalZoom == null || lens == active) finishLens()
