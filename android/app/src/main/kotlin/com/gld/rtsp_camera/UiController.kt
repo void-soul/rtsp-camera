@@ -459,6 +459,20 @@ class UiController(
     }
 
     private var movieSpace: MovieSpace? = null
+    internal var folderAvailable: Boolean? = null
+        private set
+
+    private fun checkFolder(tree: String): Boolean? {
+        if (tree.isEmpty()) return true
+        return try {
+            val root = android.net.Uri.parse(tree)
+            val uri = android.provider.DocumentsContract.buildDocumentUriUsingTree(root, android.provider.DocumentsContract.getTreeDocumentId(root))
+            val flags = android.provider.DocumentsContract.Document.COLUMN_FLAGS
+            activity.contentResolver.query(uri,arrayOf(flags),null,null,null)?.use {
+                if (!it.moveToFirst()) false else it.getInt(0) and android.provider.DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE != 0
+            }
+        } catch (_: SecurityException) { false } catch (_: Exception) { null }
+    }
     private var nextSpaceRead = 0L
     private var readingSpace = false
     private var watchingSpace = false
@@ -468,11 +482,13 @@ class UiController(
             val tree = settingsManager.movieTree
             readingSpace = true
             java.util.concurrent.ForkJoinPool.commonPool().execute {
+                val available = checkFolder(tree)
                 val result = runCatching { MovieSpace.read(activity.applicationContext, tree) }.getOrNull()
                 uiHandler.post {
                     readingSpace = false
                     if (watchingSpace) {
                         if (tree == settingsManager.movieTree) {
+                            folderAvailable = if (result?.free == 0L) false else available
                             movieSpace = result
                             nextSpaceRead = android.os.SystemClock.uptimeMillis() + 5000
                             if (settingsManager.recordToDisk) {
@@ -491,6 +507,7 @@ class UiController(
         watchingSpace = active
         uiHandler.removeCallbacks(refreshSpace)
         movieSpace = null
+        folderAvailable = if (settingsManager.movieTree.isEmpty()) true else null
         if (active) refreshSpace.run()
     }
 
@@ -585,6 +602,7 @@ class UiController(
             refreshSettingsUI()
         }
         with(popup.menu) {
+            (activity as? MainActivity)?.shootingTools?.menu(addSubMenu(activity.tr("拍摄工具","Shooting tools")),cameraManager)
             option(activity.tr("多机控制台","Multi-camera console"), enabled = !streaming && cameraManager.streamManager?.finishingMovie != true) {
                 if (callback?.isStreaming() != true) activity.switchRole(true)
             }
@@ -661,12 +679,13 @@ class UiController(
                 s.horizon = !s.horizon
                 updatePreviewState()
             }
-            option(activity.getString(R.string.pref_net_title), enabled = !s.recordToDisk) {
+            option(activity.getString(R.string.pref_net_title), enabled = !streaming || !s.recordToDisk || s.previewStreamEnabled) {
                 if (streaming) showAddresses() else showNetworkDialog()
             }
             option("Codec  ·  ${tvCodec.text}", enabled = !streaming) { showCodecPopup(anchor) }
             option(activity.getString(R.string.queue_label) + "  ·  ${s.queueCapacity}") { showQueuePopup(anchor) }
             option("语言 / Language", enabled = !streaming) { showLanguagePopup(anchor) }
+            option(activity.tr("拍摄预设","Capture presets")) { CapturePresets(activity).show() }
             option(activity.getString(R.string.help_label)) { showHelpDialog() }
         }
         popup.show()
@@ -676,7 +695,7 @@ class UiController(
         val s = settingsManager
         val addresses = if (s.bindAddress.isNotEmpty()) listOf(s.bindAddress)
             else Utils.addresses().map { it.second }.distinct()
-        val paths = if (s.previewStreamEnabled) listOf(s.rtspPath, s.previewPath) else listOf(s.rtspPath)
+        val paths = if (s.recordToDisk) listOf(s.previewPath) else if (s.previewStreamEnabled) listOf(s.rtspPath, s.previewPath) else listOf(s.rtspPath)
         return addresses.flatMap { ip -> paths.map { "rtsp://$ip:${s.rtspPort}$it" } }
     }
 
@@ -946,8 +965,16 @@ class UiController(
             setTextColor(Color.WHITE)
             setLinkTextColor(activity.getColor(R.color.text_accent))
             textSize = 13f
-            autoLinkMask = android.text.util.Linkify.WEB_URLS
-            text = "$version\nhttps://github.com/void-soul/rtsp-camera"
+            val url = "https://github.com/void-soul/rtsp-camera"
+            text = android.text.SpannableString("$version\n$url").apply {
+                setSpan(android.text.style.UnderlineSpan(),version.length+1,length,0)
+                setSpan(android.text.style.ForegroundColorSpan(activity.getColor(R.color.text_accent)),version.length+1,length,0)
+            }
+            setOnClickListener {
+                if (cameraManager.isStreaming || cameraManager.streamManager?.finishingMovie == true) copyUrl(url)
+                else runCatching { activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
+                    .onFailure { copyUrl(url) }
+            }
         }
         val listView = ListView(activity).apply {
             addHeaderView(about, null, false)

@@ -18,6 +18,12 @@ A cross-platform native RTSP camera streaming app that turns your phone into a h
 
 ## Core Features
 
+### Production workflow
+
+- [Preflight and stream diagnostics](API.md#开拍预检和双流诊断) report the main and preview mounts separately. Both support RTSP PAUSE and resume. Enable the optional video-only RTSP preview before starting an MP4 to monitor it remotely on supported devices.
+- Apply portable capture presets from the camera or console. Shooting tools include a grid, focus peaking, zebra stripes, histogram, audio levels, hardware-dependent exposure and white balance locks, and a dim touch lock.
+- [Collect finalized takes](API.md#回收录像素材) by camera ID with resumable downloads and SHA-256 verification. The companion [collection script](tools/collect_recordings.py) keeps originals on each phone.
+
 ### Camera Controls
 
 | Feature | Android | iOS |
@@ -42,7 +48,7 @@ A cross-platform native RTSP camera streaming app that turns your phone into a h
 - **Dynamic bitrate** — 1–60 Mbps, adjustable mid-stream without restart
 - **Recommended profiles** — Endurance, Balanced and Sports select codec, bitrate, GOP and queue for the chosen size and frame rate
 - **Multi-camera console** — Connect up to eight Android or iOS cameras on a trusted LAN or hotspot. Discover a camera or enter its IPv4 address. View two previews per page or turn off previews and keep controls active. Monitor battery and thermal status, adjust camera settings, control individual RTSP streams and schedule a shared MP4 recording start. Each camera writes its own file. See [setup and controls](API.md#多机控制台).
-- **LAN access** — When the camera starts its [HTTP control service](API.md#局域网直连) on TCP port 9124, it displays a notice and accepts requests immediately. Any reachable device with a private or link-local IPv4 address can view thumbnails, read recording status and storage space, change settings, and start or stop streaming and recording. HTTP is unencrypted and requires no authentication. Use a trusted, isolated network and keep this port off the public internet.
+- **LAN access** — When the camera starts its [HTTP control service](API.md#局域网直连) on TCP port 9124, it displays a notice and accepts requests immediately. Any reachable device with a private or link-local IPv4 address can view thumbnails, download finalized camera recordings, read recording status and storage space, change settings, and start or stop streaming and recording. HTTP is unencrypted and requires no authentication. Use a trusted, isolated network and keep this port off the public internet.
 - **Offline MP4 recording** — Select Output in the camera menu to record H.264 or HEVC to the phone or an authorized folder on a connected drive. RTSP and MP4 remember independent video targets. Select the MP4 bitrate before recording, up to 200 Mbps on supported configurations. Choose a single file or split at keyframes by time or size (default 2 GB). [HTTP recording controls](API.md#本地与外接存储录制) include split settings. In both RTSP and MP4 modes, the foreground camera reports available and total space when the recording volume supports it.
 - **Camera discovery** — [GET /v1/capabilities](API.md#一次查询所有镜头能力) lists all lenses, bilingual names, exposure controls and frame rates by resolution, codec and HDR mode without switching inputs.
 - **Remote streaming** — [GET and PUT /v1/stream](API.md#推流启停和参数) list supported formats, start or stop the RTSP server, and adjust FPS, bitrate, GOP and adaptive bitrate. Stop streaming before changing resolution. Keep the app in the foreground on a trusted LAN.

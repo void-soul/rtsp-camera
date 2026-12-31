@@ -75,6 +75,7 @@ struct ConsoleView: View {
     @State private var removing: ConsolePeer?
     @State private var leaving = false
     @State private var stoppingStream: ConsolePeer?
+    @State private var checking = false
 
     var body: some View {
         VStack(spacing: 2) {
@@ -106,6 +107,9 @@ struct ConsoleView: View {
         .onChange(of: phase) { model.setVisible($0 == .active) }
         .onChange(of: model.page) { _ in model.updateTiles() }
         .onChange(of: model.expanded) { _ in model.updateTiles() }
+        .sheet(isPresented: $checking) {
+            ConsolePreflight(peers: model.peers)
+        }
         .sheet(item: $panel) { item in
             NavigationView {
                 Group {
@@ -205,6 +209,9 @@ struct ConsoleView: View {
                 Text(model.statusLine.isEmpty ? model.addresses : model.statusLine)
                     .font(.caption.monospacedDigit()).foregroundColor(model.statusLine.isEmpty ? .secondary : Theme.accent)
                     .frame(maxWidth: .infinity).layoutPriority(-1)
+                Button { checking = true } label: {
+                    Image(systemName:"checkmark.circle").frame(width:36,height:40)
+                }.accessibilityLabel(consoleText("拍摄预检","Preflight")).disabled(model.peers.isEmpty || model.busy)
                 Button { model.controlOnly.toggle() } label: {
                     Label(model.controlOnly ? consoleText("恢复取景", "Show feeds") : consoleText("纯控制", "Controls only"),
                           systemImage: model.controlOnly ? "eye" : "eye.slash")
@@ -303,7 +310,12 @@ private struct CameraTile: View {
             if !peer.problem.isEmpty { return peer.problem }
             if f.flag("stopping") { return consoleText("停止推流中", "Stopping stream") }
             if f.flag("starting") { return consoleText("正在启动", "Starting") }
-            if peer.streaming { return consoleText("RTSP 推流中", "RTSP live") }
+            if peer.streaming {
+                guard let main = f["main"] as? ConsoleJSON else { return "RTSP" }
+                if main.flag("playing") { return "● LIVE" }
+                if (f["preview"] as? ConsoleJSON)?.flag("playing") == true { return consoleText("仅预览流","Preview only") }
+                return consoleText("等待收流","Listening")
+            }
             return peer.streamReady ? consoleText("RTSP 就绪", "RTSP ready") : consoleText("RTSP 未就绪", "RTSP not ready")
         }
         if peer.stopReceipt == .pending || peer.stopReceipt == .failed {
@@ -327,7 +339,10 @@ private struct CameraTile: View {
         return !peer.rtsp && (peer.stopReceipt == .failed || s["folderAvailable"] as? Bool == false ||
             !s.string("error").isEmpty || s.number("freeBytes", -1) == 0)
     }
-    private var live: Bool { peer.rtsp ? f.flag("streaming") : s.flag("recording") }
+    private var live: Bool {
+        if !peer.rtsp { return s.flag("recording") }
+        return ["main","preview"].contains { (f[$0] as? ConsoleJSON)?.flag("playing") == true }
+    }
     private var border: Color { fault ? Theme.liveRed : live ? Theme.liveGreen : Theme.hairline }
     private var stateColor: Color {
         if fault { return Theme.liveRed }
@@ -349,9 +364,10 @@ private struct CameraTile: View {
         if (peer.battery ?? 100) <= 15 { return consoleText("低电量", "Low battery") }
         return ""
     }
-    private var movieRate: Double { f.number("recordingBitrate", f.number("bitrate")) }
+    private var movieRate: Double { s.number("writeMbps") > 0 ? s.number("writeMbps") : f.number("recordingBitrate", f.number("bitrate")) }
     private var performance: String {
         if peer.rtsp && f.flag("streaming") {
+            if f["main"] != nil { return streamText(f,short:true) }
             return String(format: "%.1f fps   %.1f Mb/s", d.number("actualFps"), d.number("mbps"))
         }
         if !peer.rtsp && s.flag("recording") {
@@ -698,9 +714,12 @@ private struct CameraDetails: View {
                                                        s.number("totalBytes") / 1e9), systemImage: "externaldrive")
                 }
             }
+            if peer.format["main"] != nil { Text(streamText(peer.format)).monospacedDigit() }
             if peer.rtsp {
-                Text(peer.streaming ? consoleText("RTSP 推流中", "RTSP live") : "RTSP")
+                Text(peer.streaming ? consoleText("RTSP 服务已开启", "RTSP listening") : "RTSP")
             } else {
+                if !s.string("takeID").isEmpty { Text(s.string("takeID")).font(.caption).textSelection(.enabled) }
+                if !recordingMeters(s).isEmpty { Text(recordingMeters(s)) }
                 Text(s.string("folder") + "  ·  " + s.string("segment"))
                 if !d.string("sessionID").isEmpty { Text(d.string("sessionID")).font(.caption.monospacedDigit()) }
                 if !s.string("file").isEmpty { Text(s.string("file")).font(.caption).textSelection(.enabled) }
@@ -1053,6 +1072,9 @@ private struct CameraAdjustments: View {
                 ProgressView().frame(maxHeight: .infinity)
             } else {
                 Form {
+                    NavigationLink(destination: CapturePresets(peers: peers)) {
+                        Label(consoleText("拍摄预设", "Capture presets"), systemImage: "slider.horizontal.3")
+                    }
                     switch section {
                     case 0: lens
                     case 1: image

@@ -9,6 +9,8 @@
 /* Begin PBXBuildFile section */
 		2B11111228E95F6C000B26E1 /* RTSPCameraApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11111128E95F6C000B26E1 /* RTSPCameraApp.swift */; };
 		2B11111428E95F6C000B26E1 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11111328E95F6C000B26E1 /* ContentView.swift */; };
+		2D10000428E95F6C000B26E1 /* CapturePresets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D10000328E95F6C000B26E1 /* CapturePresets.swift */; };
+		2D10001428E95F6C000B26E1 /* ShootingTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D10001328E95F6C000B26E1 /* ShootingTools.swift */; };
 		2B11111628E95F6C000B26E1 /* CameraManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11111528E95F6C000B26E1 /* CameraManager.swift */; };
 		2B11111828E95F6C000B26E1 /* H264Encoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11111728E95F6C000B26E1 /* H264Encoder.swift */; };
 		CA91111828E95F6C000B26E1 /* MovieRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA91111728E95F6C000B26E1 /* MovieRecorder.swift */; };
@@ -46,6 +48,8 @@
 		2B11110428E95F6C000B26E1 /* RTSPCamera.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RTSPCamera.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		2B11111128E95F6C000B26E1 /* RTSPCameraApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RTSPCameraApp.swift; sourceTree = "<group>"; };
 		2B11111328E95F6C000B26E1 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		2D10000328E95F6C000B26E1 /* CapturePresets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CapturePresets.swift; sourceTree = "<group>"; };
+		2D10001328E95F6C000B26E1 /* ShootingTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShootingTools.swift; sourceTree = "<group>"; };
 		2B11111528E95F6C000B26E1 /* CameraManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraManager.swift; sourceTree = "<group>"; };
 		2B11111728E95F6C000B26E1 /* H264Encoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = H264Encoder.swift; sourceTree = "<group>"; };
 		CA91111728E95F6C000B26E1 /* MovieRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovieRecorder.swift; sourceTree = "<group>"; };
@@ -114,6 +118,8 @@
 			children = (
 				2B11111128E95F6C000B26E1 /* RTSPCameraApp.swift */,
 				2B11111328E95F6C000B26E1 /* ContentView.swift */,
+				2D10000328E95F6C000B26E1 /* CapturePresets.swift */,
+				2D10001328E95F6C000B26E1 /* ShootingTools.swift */,
 				2B11111528E95F6C000B26E1 /* CameraManager.swift */,
 				2B11111728E95F6C000B26E1 /* H264Encoder.swift */,
 				CA91111728E95F6C000B26E1 /* MovieRecorder.swift */,
@@ -224,6 +230,8 @@
 			files = (
 				2B11111228E95F6C000B26E1 /* RTSPCameraApp.swift in Sources */,
 				2B11111428E95F6C000B26E1 /* ContentView.swift in Sources */,
+				2D10000428E95F6C000B26E1 /* CapturePresets.swift in Sources */,
+				2D10001428E95F6C000B26E1 /* ShootingTools.swift in Sources */,
 				2B11111628E95F6C000B26E1 /* CameraManager.swift in Sources */,
 				2B11111828E95F6C000B26E1 /* H264Encoder.swift in Sources */,
 				CA91111828E95F6C000B26E1 /* MovieRecorder.swift in Sources */,

@@ -33,16 +33,17 @@ internal class FormatRates(
     }
 
     fun json(state: CapabilityState) = JSONObject().put("resolution", size)
-        .put("recordingBitrateLimits", limits)
-        .put("captureFps", JSONArray(capture)).put("fps", JSONArray(fps))
-        .put("h264Fps", JSONArray(avc)).put("h265Fps", JSONArray(hevc)).put("hlg10Fps", JSONArray(hlg))
-        .put("availableFps", JSONArray(available(state.codec, state.hdr, state.alternate)))
+        .put("recordingBitrateLimits", if (state.hlgAllowed) limits else JSONObject()
+            .put("h264",limits.get("h264")).put("h265",limits.get("h265")).put("hlg10",JSONObject()))
+        .put("captureFps", JSONArray(capture)).put("fps", JSONArray(if (state.hlgAllowed) fps else capture.filter { it in avc || it in hevc }))
+        .put("h264Fps", JSONArray(avc)).put("h265Fps", JSONArray(hevc)).put("hlg10Fps", JSONArray(if (state.hlgAllowed) hlg else emptyList()))
+        .put("availableFps", JSONArray(if (state.hdr && !state.hlgAllowed) emptyList() else available(state.codec, state.hdr, state.alternate)))
 }
 
 internal data class CapabilityState(
     val lens: String, val ready: Boolean, val streaming: Boolean, val size: String,
     val fps: Int, val codec: String, val hdr: Boolean, val alternate: Boolean, val recording: Boolean,
-    val maxRecordingBitrate: Int, val portrait: Boolean = false
+    val maxRecordingBitrate: Int, val portrait: Boolean = false, val hlgAllowed: Boolean = !portrait
 )
 
 internal class CapabilityCatalog(context: Context, lenses: List<CameraLens>, sizes: List<String>) {
@@ -110,9 +111,9 @@ internal class CapabilityCatalog(context: Context, lenses: List<CameraLens>, siz
         val list = JSONArray()
         for (entry in entries) {
             val formats = entry.formats(state.portrait)
-            val matches = formats.any { it.size == state.size &&
+            val matches = (!state.hdr || state.hlgAllowed) && formats.any { it.size == state.size &&
                 state.fps in it.available(state.codec, state.hdr, false) }
-            entry.info.put("hdr", formats.any { it.hlg.isNotEmpty() })
+            entry.info.put("hdr", state.hlgAllowed && formats.any { it.hlg.isNotEmpty() })
                 .put("selectable", state.ready && (!state.streaming || entry.id == state.lens || matches))
                 .put("formats", JSONArray(formats.map { it.json(state) }))
             list.put(entry.info)

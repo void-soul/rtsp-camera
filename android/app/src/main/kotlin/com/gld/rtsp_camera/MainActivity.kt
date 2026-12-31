@@ -34,6 +34,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cameraControl: RemoteCameraControl
     private lateinit var eventHandlers: MainEventHandlers
 
+    internal fun executeCommand(command: CameraCommand) = cameraControl.handle(command)
+    internal val shootingTools by lazy { ShootingTools(this, streamManager) }
+
     private var recordAfterPicking = false
 
     fun confirmRecording() {
@@ -201,6 +204,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         isOnScreen = true
+        shootingTools.resume()
         // Remote status needs the battery reading even with the local HUD hidden.
         try {
             ContextCompat.registerReceiver(this, batteryReceiver,
@@ -224,6 +228,7 @@ class MainActivity : AppCompatActivity() {
         batteryTempC = null
         super.onStop()
         isOnScreen = false
+        shootingTools.pause()
         cameraManager.finder.clear()
         ad.stop()
         // CameraX may never produce the first format/frame with a stopped lifecycle.
@@ -244,11 +249,12 @@ class MainActivity : AppCompatActivity() {
     private val syncHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val syncRunnable = object : Runnable {
         override fun run() {
+            if (isOnScreen) shootingTools.tick()
             uiController.updateSyncBadge()
             if (hasWindowFocus() && SyncService.takeStartNotice()) {
                 Toast.makeText(this@MainActivity, tr(
-                    "同网设备可取景、查看温度和容量、控制推流和录制。请使用可信网络。",
-                    "Use a trusted LAN. Devices can view status and video, stream and record."
+                    "同网设备可取景、查看温度和容量、控制推流和录制、下载已保存的录像。请使用可信网络。",
+                    "LAN devices can view status, control the camera and download recordings. Use a trusted LAN."
                 ), Toast.LENGTH_LONG).show()
             }
             if (isOnScreen && !streamManager.isStreaming()) cameraManager.refreshFinder()

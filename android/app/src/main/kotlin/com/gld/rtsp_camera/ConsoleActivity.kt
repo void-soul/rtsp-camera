@@ -180,6 +180,9 @@ class ConsoleActivity : AppCompatActivity() {
             updateViewMode()
         }
         updateViewMode()
+        header.add(button("✓",true) { checkCameras() }.apply {
+            contentDescription = tr("拍摄预检","Preflight")
+        })
         header.add(viewMode)
         header.add(button(if (compact) "＋" else tr("＋ 添加机位", "+ Add"),true) { addDialog() }.apply {
             contentDescription = tr("添加机位","Add camera"); minWidth = dp(40)
@@ -573,6 +576,7 @@ class ConsoleActivity : AppCompatActivity() {
                     val d = c.verify()
                     val recording = c.request("recording")
                     val settings = c.request("stream")
+                    check(recording.optString("cameraID") == c.identity && settings.optString("cameraID") == c.identity)
                     if (shown && now >= nextLens) {
                         nextLens = now + 4000
                         runCatching { c.request("camera") }.getOrNull()?.let { lensState = it }
@@ -645,7 +649,7 @@ class ConsoleActivity : AppCompatActivity() {
             val c = client
             formatSnapshot = format
             panel?.onStreamStatus(client, format)
-            val movieRate = format.optInt("recordingBitrate", format.optInt("bitrate", 1))
+            val movieRate = s.optDouble("writeMbps").takeIf { it > 0 } ?: format.optInt("recordingBitrate", format.optInt("bitrate",1)).toDouble()
             val displayRate = if (format.optString("output") == "file") movieRate else format.optInt("bitrate")
             val rtsp = format.optString("output") == "rtsp"
             val heat = d.optInt("heat",-1)
@@ -658,6 +662,9 @@ class ConsoleActivity : AppCompatActivity() {
             val starting = s.optBoolean("starting") || format.optBoolean("starting")
             val saving = s.optBoolean("stopping") || format.optBoolean("stopping")
             val running = if (rtsp) format.optBoolean("streaming") else s.optBoolean("recording")
+            val main = format.optJSONObject("main")
+            val sub = format.optJSONObject("preview")
+            val playing = main?.optBoolean("playing") == true || sub?.optBoolean("playing") == true
             val unavailable = !rtsp && !s.optBoolean("folderAvailable", true)
             if (rtsp) saveFailed = false
             val fault = unavailable || error.isNotBlank() || heat >= 3 || diskFull || saveFailed
@@ -666,6 +673,9 @@ class ConsoleActivity : AppCompatActivity() {
             recordBadge.text = when {
                 starting -> tr("准备中","Starting")
                 saving -> if (rtsp) tr("停止中","Stopping") else tr("保存中","Saving")
+                running && rtsp && main == null -> "RTSP"
+                running && rtsp && !playing -> tr("等待收流","Listening")
+                running && rtsp && main?.optBoolean("playing") != true -> tr("仅预览流","Preview only")
                 running && rtsp -> "● LIVE"
                 running -> "● REC $time #"+s.optInt("part")
                 rtsp -> "RTSP"
@@ -678,15 +688,15 @@ class ConsoleActivity : AppCompatActivity() {
             name.text = title()
             recordBadge.setTextColor(when {
                 fault -> red
-                running -> green
+                running && (!rtsp || playing) -> green
                 starting || saving -> gold
                 else -> Color.WHITE
             })
-            border(fault,running)
+            border(fault,running && (!rtsp || playing))
             val space = when {
                 bytes < 0 -> if (rtsp) "RTSP" else "— GB"
                 rtsp || small -> String.format(Locale.US,"%.1f GB",bytes/1e9)
-                else -> String.format(Locale.US,"%.1f GB  ≈%.1fh",bytes/1e9,bytes/450e6/movieRate.coerceAtLeast(1))
+                else -> String.format(Locale.US,"%.1f GB  ≈%.1fh",bytes/1e9,bytes/450e6/movieRate.coerceAtLeast(0.1))
             }
             val thermal = when (heat) {
                 0 -> tr("正常","Normal")
@@ -729,7 +739,7 @@ class ConsoleActivity : AppCompatActivity() {
                 "1280×720" -> "720p"
                 else -> dimensions
             }
-            val label = if (running) {
+            val label = if (rtsp && running && main != null) streamText(format, short = true) else if (running) {
                 String.format(Locale.US,"%.1f fps   %.1f Mb/s",d.optDouble("actualFps",0.0),d.optDouble("mbps",0.0)) +
                     if (rtsp) "" else "   Δ"+d.optLong("gaps")
             } else "$resolution   "+format.optInt("fps")+" fps   $displayRate Mb/s   K:"+format.optInt("gop")
@@ -758,6 +768,8 @@ class ConsoleActivity : AppCompatActivity() {
             status.setOnClickListener {
                 val details = listOf(
                     powerLabel()+"    "+heatLabel,
+                    streamText(format),
+                    s.optString("takeID"), recordingMeters(s),
                     if (rtsp) "RTSP" else s.optString("folder")+"   "+s.optString("segment"),
                     if (bytes >= 0 && s.has("totalBytes")) tr("录制空间（可用 / 总计）  ","Recording space (free / total)  ") +
                         String.format(Locale.US,"%.1f / %.1f GB",bytes/1e9,s.optLong("totalBytes")/1e9) else "",
@@ -824,6 +836,7 @@ class ConsoleActivity : AppCompatActivity() {
     private fun send(tiles: List<Tile>, route: String, key: String, value: Any) {
         tiles.forEach { tile ->
             val c = tile.client
+            val take = c.last.optString("takeID")
             c.action {
                 try {
                     c.verify()
@@ -833,7 +846,9 @@ class ConsoleActivity : AppCompatActivity() {
                     }
                     val stopping = key == "recording" && value == false
                     val needsFile = c.last.optBoolean("recording")
-                    c.request(route,JSONObject().put(key,value))
+                    val payload = JSONObject().put(key,value)
+                    if (stopping && take.isNotEmpty()) payload.put("takeID",take)
+                    c.request(route,payload)
                     if (key == "recording") tile.saveFailed = false
                     if (route == "camera") tile.nextLens = 0.0
                     c.nextStatus = 0.0
@@ -845,7 +860,7 @@ class ConsoleActivity : AppCompatActivity() {
                         else -> tr("参数已发送","Setting sent")
                     })
                     if (stopping) {
-                        tile.saveFailed = !c.confirmStop(needsFile)
+                        tile.saveFailed = !c.confirmStop(needsFile,take)
                         c.nextStatus = 0.0
                         if (tile.saveFailed) note(tile.displayName()+" · "+tr("停止或保存未确认","Stop or save unconfirmed"))
                     }
@@ -864,6 +879,28 @@ class ConsoleActivity : AppCompatActivity() {
             .setNegativeButton(android.R.string.cancel,null).show()
     }
 
+    private fun checkCameras() {
+        if (working || peers.isEmpty()) return
+        val results = peers.values.map { it.displayName() to it.client }
+        val output = Array(results.size) { "…" }
+        val dialog = AlertDialog.Builder(this).setTitle(tr("拍摄预检","Preflight"))
+            .setMessage(tr("检查中…","Checking…")).setPositiveButton(android.R.string.ok,null).show()
+        results.forEachIndexed { n, (_, client) ->
+            client.action {
+                val result = try {
+                    client.verify()
+                    val status = client.request("preflight")
+                    check(status.optString("cameraID") == client.identity)
+                    preflightText(status)
+                } catch (_: Exception) { tr("无法确认，请检查连接和版本","Unavailable · check connection and version") }
+                runOnUiThread {
+                    output[n] = result
+                    if (dialog.isShowing) dialog.setMessage(results.indices.joinToString("\n\n") { results[it].first+"\n"+output[it] })
+                }
+            }
+        }
+    }
+
     private fun sync(record: Boolean) {
         if (working || peers.isEmpty()) return
         val clients = peers.values.map { it.client }
@@ -878,7 +915,12 @@ class ConsoleActivity : AppCompatActivity() {
                     c.calibrate()
                     if (record) {
                         val s = c.request("recording")
-                        check(s.optBoolean("ready") && c.request("stream").optString("output") == "file") { "MP4 not ready" }
+                        val format = c.request("stream")
+                        if (format.has("main")) {
+                            val status = c.request("preflight")
+                            check(status.optString("cameraID") == c.identity && status.optBoolean("ready")) { "MP4 not ready" }
+                        }
+                        check(s.optBoolean("ready") && format.optString("output") == "file") { "MP4 not ready" }
                     }
                 } catch (e: Exception) { failures.add(c.ip+" "+explain(e)) }
                 finally { done.countDown() }
@@ -908,6 +950,12 @@ class ConsoleActivity : AppCompatActivity() {
             }
             runOnUiThread { working = false; updateControls() }
         }, "TakeCoordinator").start()
+    }
+
+    internal fun showPresets(clients: List<ConsoleClient>) {
+        if (!working && clients.isNotEmpty() && clients.all { it.online && !it.closed }) {
+            CapturePresets(this, clients).show()
+        } else note(tr("请先连接所有选中的机位", "Connect all selected cameras first"))
     }
 
     private fun parameters(tiles: List<Tile>, quick: String? = null) {

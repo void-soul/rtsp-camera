@@ -2,7 +2,7 @@
 
 适用于 Android 和 iOS。PC 通过 `http://<手机局域网 IPv4>:9124` 控制每台手机。HTTP 端口与 RTSP 端口独立，视频地址以手机显示的 RTSP 地址为准。
 
-**仅在可信的隔离局域网使用。** 相机启动控制服务时会显示提示，服务随即接受请求，无需确认。HTTP 使用明文，无需配对、密码或签名。[可访问该端口的局域网设备](#局域网直连)都能查看取景、录制状态和存储容量，启停推流和录制，更改镜头、画面及校时设置。请勿将 9124 端口映射到公网。
+**仅在可信的隔离局域网使用。** 相机启动控制服务时会显示提示，服务随即接受请求，无需确认。HTTP 使用明文，无需配对、密码或签名。[可访问该端口的局域网设备](#局域网直连)都能查看取景、录制状态和存储容量，下载已保存的录像，启停推流和录制，更改镜头、画面及校时设置。请勿将 9124 端口映射到公网。
 
 ## 快速接入
 
@@ -19,6 +19,8 @@ curl --http1.1 -fsS "$base/status"
 
 | 方法和路径 | 用途 | 成功状态码 |
 | --- | --- | --- |
+| [GET /v1/preflight](#开拍预检和双流诊断) | 预检和诊断 | 200 |
+| [GET /v1/files](#回收录像素材) | 已完成分段索引，按编号下载 | 200 或 206 |
 | [GET /v1/capabilities](#一次查询所有镜头能力) | 一次获取设备与全部镜头的格式和控制能力 | 200 或 304 |
 | [GET /v1/recording](#查询录制状态) | 查询控制方式、目录、分段、录制状态、保存结果及可用容量 | 200 |
 | [PUT /v1/recording](#开始和停止录制) | 设置分段或远程启停 MP4 录制 | 200 或 202 |
@@ -36,6 +38,69 @@ curl --http1.1 -fsS "$base/status"
 | [PUT /v1/time](#单次对时) | 设置 App 的采集时间基准，不修改系统时间 | 200 |
 
 使用 HTTP/1.1 和表中完整路径。PUT 使用 JSON 对象，必须有一个 `Content-Length`，正文最多 512 字节，不支持分块传输。下方 curl 示例会自动计算正文长度。写入成功时响应体为 `{}`，请检查 HTTP 状态码。
+
+## 开拍预检和双流诊断
+
+两端相机的「拍摄工具」能查看本机状态。多机控制台用顶部 ✓ 一次检查所有机位，点机位状态查看双流详情。「全部录制」会对支持新版接口的设备自动预检，个别设备在预检后仍可能掉线或无法启动。旧版设备缺失新字段时沿用原有就绪检查。
+
+### GET /v1/preflight
+
+在前台只读检查当前输出，不试录、不抢占 RTSP 客户端。返回 `cameraID, output, ready, errors, warnings, battery, charging, heat, clockState`，有读数时提供 `estimateMS, freeBytes, remainingSeconds, writeMbps, audioPeakDb`。用 `ready` 判断能否开始新任务。已在拍摄时 `busy` 属正常状态。要确认已经出图，按下节检查发送帧计数是否递增，再由接收端确认解码成功。控制台 JPEG 不能证明 RTSP 有人在收流。
+
+| 字段 | 机器码 |
+| --- | --- |
+| errors | camera 相机未就绪、format 格式或方向不支持、microphone 音频权限不足、storage 目录或空间不可用、overheat 严重过热、busy 忙、network 绑定地址不可用 |
+| warnings | lowBattery 低电量、hot 高温、storageUnknown 容量或目录状态未知、lowStorage 余量低、clock 校时待检查、mainBusy 或 previewBusy 有客户端正在播放 |
+
+`remainingSeconds` 用可用空间和当前写入速率估算，未开录时采用目标码率。录制状态也可返回 `writeMbps` 和 `audioPeakDb`，分别表示近期封装器接受的媒体数据速率和音频峰值 dBFS。iOS 速率只计压缩视频，Android 包含已写入的音频。此速率不代表磁盘持续写入上限。缺少音频样本时省略峰值。
+
+### 主流和预览流
+
+`GET /v1/stream` 新增 `rtspPort, mainPath, previewPath, codec, audioEnabled, previewEnabled, main, preview`。路径带前导斜杠，地址为 `rtsp://<手机可达IPv4>:<rtspPort><mainPath 或 previewPath>`，指定绑定地址时使用对应接口。客户端优先用 `main` 和 `preview` 两个独立对象判断状态，兼容旧设备时检查字段是否存在。
+
+| 每路字段 | 含义 |
+| --- | --- |
+| enabled, available | 是否配置开启、该挂载当前能否提供服务。客户端占用另看 playing 和 client |
+| playing, paused, encoding | 是否正在播放、客户端是否已暂停、是否有编码活动。服务启动预热期间也可能编码 |
+| client, transport | 当前客户端和 TCP 或 UDP，未知时空字符串 |
+| fps, mbps, frames | 最近发送帧率、视频发送 Mbps、当前播放已发送帧数。UDP 写入成功不等于接收端收到了帧 |
+| droppedFrames, queue | 丢帧计数、待发送视频帧数 |
+| reason | 可用时为空。常见值包括 disabled、stopped、starting、recording、unsupported、hdr、bind_failed、thermal、memory、slow、encoder、stalled。未知值按暂不可用处理 |
+
+RTSP 主路和预览路各允许一个播放客户端。TCP、UDP 支持 `PAUSE` 和重新 `PLAY`，暂停停止该路发送，另一条流或 MP4 继续工作。暂停的会话可被新客户端接管，恢复失败需重新 SETUP。播放器只在本地冻结显示而未发送 PAUSE 或 TEARDOWN 时，服务端仍按正常播放处理。手机端只知道本机发送情况。
+
+### 录像时监看
+
+空闲时手机网络设置中开启 RTSP 预览流，或单独发送下列请求。默认关闭。选择 MP4 后直接开录，不必另开主流。录制时 `streaming=false`，`main.enabled=false`，按 `preview.available` 和 `previewPath` 建立独立 RTSP 连接。预览无声，目标约 15 fps、1 Mbps。Android 需 Android 10 起、SDR 及可用的副编码器，iOS 需 17.4 起。高负载、热保护、端口冲突或无法组合相机输出时允许仅保留录像。不要因为预览失败自动停掉录像。控制台的 HTTP 取景仍独立使用。
+
+```sh
+curl --http1.1 -fsS -X PUT -H 'Content-Type: application/json' --data '{"previewEnabled":true}' "$base/stream"
+curl --http1.1 -fsS "$base/preflight"
+curl --http1.1 -fsS "$base/stream" | jq '{rtspPort,mainPath,previewPath,main,preview}'
+```
+
+### 拍摄预设和辅助工具
+
+相机与控制台可保存、复制或粘贴同一份 JSON 预设，支持足球、室内、直播、长时间四个内置方案。示例使用 1080p60。
+
+```json
+{"version":1,"name":"训练","resolution":"1920x1080","fps":60,"bitrate":25,"recordingBitrate":60,"gop":5,"adaptiveBitrate":true,"shutter":500,"stabilization":false}
+```
+
+可选的 `orientation`、`codec` 用于检查是否匹配。客户端先核实各机位空闲和格式能力，通过 `PUT /v1/stream` 写入六项视频设置，再利用 `PUT /v1/director` 分别设置快门和防抖，按步骤回读。使用 `stabilizationSupported` 判断是否支持防抖。部分成功时请确认各机位实际参数。所有拍摄辅助只影响手机取景。峰值、斑马纹和直方图按需从低分辨率缩略图估算，长 GOP、性能保护或设备限制会影响刷新。防误触及极暗模式长按解锁，拍摄时保持应用在前台。
+
+## 回收录像素材
+
+每次开录生成一个 `takeID`，同步开录使用请求中的 `sessionID`。所有分段共用这个编号，建议每次使用新编号。通过 `GET /v1/recording` 查询当前或最近任务。停止时可使用 `{"recording":false,"takeID":"M123"}`，编号不匹配返回 409，旧版不带编号的停止请求仍有效。停止后回读，确认没有录制、启动或保存中的状态，检查错误、文件大小和时长。
+
+- `GET /v1/files` 返回 `{"cameraID":"CAM-123456","files":[]}`，每个分段含 `id`（UUID）、`takeID`、`part`（从 1 起）、`name`、`bytes`、`durationMs`、`sha256`。仅列出此版本起由本应用完成封装并登记的文件，不扫描用户目录。已移除的外接盘或已删除的文件仍可能有索引。
+- 首次列出待校验文件会请求后台计算摘要。录像期间优先写入，摘要未就绪时为空字符串，停止后可间隔数秒再查询。仅在摘要可用且本地文件长度和 SHA-256 均匹配后标记回收成功。
+- `GET /v1/files/{id}` 返回 MP4，支持单段 HTTP Range，包括 `bytes=4096-`、`bytes=0-4095` 和 `bytes=-4096`。完整响应 200，部分响应 206 并带 Content-Range，无效范围 416，文件不可用 404 或 409，同时下载已达两路时 503。没有远程删除接口。保留手机原片，先在电脑核验再自行管理。
+- 仓库附带标准库参考工具。使用共同的录像编号，把下方示例的编号和地址替换成实际值。命令只读取文件，按编号、机位和分段保存，并生成 `session.json`。断线后可重跑同一命令。
+
+```sh
+python tools/collect_recordings.py --take M123 --watch --out recordings 192.168.1.50 192.168.1.51
+```
 
 ## 一次查询所有镜头能力
 
@@ -150,7 +215,7 @@ If-None-Match: "abc123"
 Android 和 iOS 均可作为控制台或被控相机。首次选择后会记住上次使用的模式。相机模式下，从右上角菜单进入「多机控制台」，正在推流、录制或保存时须先完成当前任务。控制台只使用网络和显示，不需要本机相机或麦克风。可通过「相机模式」切回。原画保存在各机位，控制台不接收原画。
 
 1. 控制手机打开个人热点，机位连入。也可全部连接同一个局域网。无需外部时间服务器和互联网。使用 WPA2/WPA3 热点，不要允许不可信设备加入。
-2. 每个机位在相机模式下选择输出并保持前台。选 MP4 时先选好录制目录并授予所需的目录权限。选 RTSP 时由收流端连接该机位的 RTSP 地址。同一机位一次只能使用一种输出。
+2. 每个机位在相机模式下选择输出并保持前台。选 MP4 时先选好录制目录并授予所需的目录权限。选 RTSP 时由收流端连接该机位的 RTSP 地址。主流与 MP4 互斥，MP4 录制可同时提供低码率 RTSP 预览。
 3. 在控制端点「＋ 添加机位」，选择发现的机位（Bonjour/DNS-SD `_rtspcam._tcp`）即可连接。若热点限制组播或发现的地址过期，可填写相机在该网络中的 IPv4。机位有多个网络接口时请核对所用地址。机位 IP 改变后需在控制台更新地址。
 4. 支持最多 8 台机位，每页并排显示两路。点页码翻页，点画面放大或还原。每台可独立选择关闭、低（长边 320 像素）或高（长边 640 像素）。控制台按缩略图实际宽高比显示，竖屏画面可在两侧留黑。顶部「纯控制」暂停所有机位的 `GET /v1/preview` 请求，保留状态刷新和控制操作。点「恢复取景」按各机位保存的档位恢复，隐藏机位继续只刷新状态。此开关不改变被控端本机预览、录制或推流。
 5. 左上角显示在线数和在线机位的最低已知电量，点开可查看每台机位的名称、IP、电量、充电标记和温度信息。电量 ≤ 15% 时提醒，无法读取时显示「—」。点列表里的机位可跳到对应页面。点画面下方的状态栏可查看详情和修改机位名称，名称按相机 ID 保存在本控制台。正常录制（REC）和推流（LIVE）显示绿色边框，空闲时为中性边框。已连接后失联、存储不可用、保存未确认或严重过热等异常显示红框。
@@ -223,7 +288,7 @@ Android 10 及以上机位在 SDR 推流且有可用硬件解码器时，可按�
 
 ## 本地与外接存储录制
 
-Android 和 iOS 可任选 RTSP 推流或 MP4 录制。录制不依赖网络。远程控制需要 PC 能访问手机的 HTTP 端口。v1.8.0 及以前的正式版没有录制接口。
+Android 和 iOS 可选 RTSP 主流或 MP4 录制，均可开启独立 RTSP 预览。录制不依赖网络。远程控制需要 PC 能访问手机的 HTTP 端口。v1.8.0 及以前的正式版没有录制接口。
 
 ### 在手机上选择目录
 
@@ -302,7 +367,7 @@ curl --http1.1 -fsS "$base/recording"
 - `controlAccess` 为 `"lan"` 表示通过局域网直接控制。旧版机位可能省略此字段。
 - `consolePaired` 是兼容旧客户端的布尔字段，相机在前台且控制可用时为 true。这个值不标识调用方，也不能用来判断录制是否就绪或容量是否可读。
 - `ready` 表示可以尝试开始一段新录制。实际创建文件时才知道目录是否可写。录制中或正在保存时为 false。
-- iOS 的可选字段 `folderAvailable` 表示最近一次后台只读检查的结果。目录失联、只读或确认无空间时为 false，`ready` 也为 false。重新连接后约每 5 秒复查。缺少此字段或容量读数时不能推断目录不可用。重新可用后可尝试开录，`error` 保留上次录制的结果，直到下一次启动。
+- 两端的可选字段 `folderAvailable` 表示最近一次后台只读检查的结果。目录失联、只读或确认无空间时为 false，`ready` 也为 false。重新连接后约每 5 秒复查。缺少此字段或容量读数时不能推断目录不可用。重新可用后可尝试开录，`error` 保留上次录制的结果，直到下一次启动。
 - `destination` 为 `phone` 或 `folder`。`folder` 是目录显示名或系统标识。`file` 为当前或最近一段的文件名。
 - `segment` 为当前分段配置，`part` 为本次或最近一次启动写入的文件序号。尚未开录时为 0，首段为 1。
 - `seconds` 是录制计时，按秒更新。`savedBytes` 和 `durationMs` 在停止并回读 MP4 后更新，合计本次已成功封装的分段。状态保存在内存中，重新启动后清零。

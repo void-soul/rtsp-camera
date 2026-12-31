@@ -1,6 +1,7 @@
 import AVFoundation
 import VideoToolbox
 import CoreImage
+import Network
 
 // Fail on a stalled encoder teardown instead of leaving CI blocked forever.
 DispatchQueue.global().asyncAfter(deadline: .now() + 45) { fatalError("Test timeout") }
@@ -144,6 +145,107 @@ func checkCaptureOrientation() {
     precondition(DirectorViewfinder.thumbnail(frame, longEdge: 320).extent.size == CGSize(width: 180, height: 320))
 }
 checkCaptureOrientation()
+
+func checkCapturePresets() {
+    let sample = #"{"version":1,"name":"球场","resolution":"1920x1080","fps":60,"bitrate":25,"recordingBitrate":60,"gop":5,"adaptiveBitrate":true,"shutter":500,"stabilization":true,"codec":"h265","orientation":"auto"}"#
+    let p = CapturePreset.parse(sample)!
+    precondition(p.name == "球场" && p.shutter == 500 && p.orientation == "auto")
+    for item in CapturePreset.builtins(chinese: true) + CapturePreset.builtins(chinese: false) + [p] {
+        let encoded = try! JSONEncoder().encode(item)
+        precondition(CapturePreset.parse(String(decoding: encoded, as: UTF8.self)) == item)
+        let payload = try! JSONSerialization.data(withJSONObject: item.stream)
+        precondition(StreamUpdate.parse(payload)?.streaming == nil && StreamUpdate.parse(payload)?.valid == true)
+    }
+    for (from,to) in [("500", "30"), ("\"version\":1", "\"version\":2"), ("true", "1"), ("auto", "tilted")] {
+        precondition(CapturePreset.parse(sample.replacingOccurrences(of: from, with: to)) == nil)
+    }
+    var stream: ConsoleJSON = ["ready": true, "streaming": false, "recording": false, "starting": false,
+                               "stopping": false, "recordingBitrate": 40, "codec": "h265", "orientation": "auto",
+                               "formats": [["resolution": "1920x1080", "fps": [60,30]] as ConsoleJSON]]
+    let meter: ConsoleJSON = ["shutterOptions": [0,500], "stabilizationSupported": true]
+    precondition(p.issue(stream,meter) == nil)
+    stream["orientation"] = "portrait"
+    precondition(p.issue(stream,meter) == "orientation")
+    stream["recording"] = true
+    precondition(p.issue(stream,meter) == "busy")
+}
+checkCapturePresets()
+
+// Exercise the real request state machine without starting a listener or using a device.
+func checkRTSPPause() {
+    let preview = RTSPMount(path: "/preview", videoCodec: "h264", audioEnabled: false, udpBasePort: 50004)
+    let server = SimpleRTSPServer(port: 9527, path: "/live", videoCodec: "h264", audioEnabled: true, preview: preview)
+    func session(_ owner: SimpleRTSPServer) -> RTSPSession {
+        owner.register(NWConnection(host: "127.0.0.1", port: 9527, using: .tcp))
+    }
+    @discardableResult
+    func send(_ client: RTSPSession, _ method: String, _ path: String, _ status: Int = 200, _ transport: String = "") -> Bool {
+        let header = transport.isEmpty ? "" : "Transport: " + transport + "\r\n"
+        let (response, start) = client.processRequest("\(method) rtsp://127.0.0.1:9527\(path) RTSP/1.0\r\nCSeq: 1\r\n\(header)\r\n")
+        precondition(response.hasPrefix("RTSP/1.0 \(status) "), response)
+        if method == "OPTIONS" { precondition(response.contains("PAUSE")) }
+        return start
+    }
+    let tcp = "RTP/AVP/TCP;interleaved=4-5"
+    let main = session(server), small = session(server)
+    var starts = 0, stops = 0, udp = 0
+    var sender = 0
+    server.main.onSessionPlay = { _, _, _, tcp, _, v, a, _, generation in
+        sender = generation
+        precondition(tcp && v == 4 && a == 6)
+        starts += 1
+    }
+    server.main.onSessionStop = { stops += 1 }
+    preview.onSessionPlay = { _, video, _, tcp, _, _, _, _, _ in
+        precondition(!tcp && video == 6000)
+        udp += 1
+    }
+    send(main, "OPTIONS", "/live")
+    send(main, "PAUSE", "/live", 455)
+    send(main, "SETUP", "/live/track0", 200, tcp)
+    send(main, "SETUP", "/live/track1", 200, "RTP/AVP/TCP;interleaved=6-7")
+    send(small, "SETUP", "/preview/track0", 200, "RTP/AVP;client_port=6000-6001")
+    precondition(send(small, "PLAY", "/preview"))
+    small.triggerSessionPlay(small.playGeneration)
+    precondition(send(main, "PLAY", "/live"))
+    let delayed = main.playGeneration
+    send(main, "PAUSE", "/live")
+    precondition(send(main, "PLAY", "/live"))
+    main.triggerSessionPlay(delayed)
+    precondition(starts == 0 && stops == 0)
+    main.triggerSessionPlay(main.playGeneration)
+    precondition(!send(main, "PLAY", "/live"))
+    precondition(starts == 1 && server.main.transport == "TCP")
+    let oldSender = sender
+    precondition(main.acceptsSender(oldSender))
+    send(main, "PAUSE", "/live")
+    precondition(!main.acceptsSender(oldSender))
+    send(main, "PAUSE", "/live", 455)
+    precondition(stops == 1 && server.main.sessionState == "paused" && preview.sessionState == "playing")
+    send(main, "PLAY", "/live")
+    main.triggerSessionPlay(main.playGeneration)
+    precondition(starts == 2 && !server.main.clientIP.isEmpty)
+    precondition(main.acceptsSender(sender) && !main.acceptsSender(oldSender))
+    send(small, "PAUSE", "/preview")
+    send(small, "PLAY", "/preview")
+    small.triggerSessionPlay(small.playGeneration)
+    precondition(udp == 2 && preview.transport == "UDP")
+    send(session(server), "SETUP", "/live/track0", 453, tcp)
+    send(main, "PAUSE", "/live")
+    let replacement = session(server)
+    send(replacement, "SETUP", "/live/track0", 200, tcp)
+    precondition(stops == 2 && server.main.sessionState == "connected" && preview.sessionState == "playing")
+    let low = RTSPMount(path: "/preview", videoCodec: "h264", audioEnabled: false, udpBasePort: 50004)
+    let movie = SimpleRTSPServer(port: 9527, path: "/live", videoCodec: "h264", audioEnabled: false,
+                                 preview: low, mainEnabled: false)
+    send(session(movie), "DESCRIBE", "/live", 503)
+    let monitor = session(movie)
+    send(monitor, "SETUP", "/preview/track0", 200, tcp)
+    send(monitor, "PLAY", "/preview")
+    monitor.triggerSessionPlay(monitor.playGeneration)
+    precondition(movie.main.sessionState == "idle" && low.sessionState == "playing")
+}
+checkRTSPPause()
 
 func checkPreviewPaths() {
     precondition(RTSPMount.normalize("live") == "/live")
@@ -1308,3 +1410,106 @@ func checkConsoleStop() {
     Swift.print("Console stop receipt tests passed")
 }
 checkConsoleStop()
+
+func checkRecordingControlAndRates() {
+    func parse(_ payload: String) -> CameraCommand? { CameraCommand.parseRecording(Data(payload.utf8)) }
+    precondition(parse(#"{"takeID":"M43","recording":false}"#) == .stopTake("M43"))
+    precondition(parse(#"{"recording":false,"takeID":"a-b_C"}"#) == .stopTake("a-b_C"))
+    for bad in [#"{"recording":true,"takeID":"A"}"#, #"{"takeID":"A","recording":0}"#,
+                #"{"recording":false,"takeID":""}"#, #"{"recording":false,"takeID":"../A"}"#,
+                #"{"takeID":"A","recording":false,"takeID":"B"}"#] {
+        precondition(parse(bad) == nil)
+    }
+    precondition(CameraCommand.preflight.requiresForeground && CameraCommand.stopTake("A").requiresForeground)
+    let plan = TakePlan(sessionID: "M43", startAt: 1700000000000, offsetMs: 0, uncertaintyMs: 1)
+    precondition(TakeStats(plan, takeID: "unused").takeID == "M43")
+    precondition(TakeStats(takeID: "A").snapshot["takeID"] as? String == "A")
+    precondition(StreamUpdate.parse(Data(#"{"previewEnabled":false}"#.utf8))?.previewEnabled == false)
+    precondition(StreamUpdate.parse(Data(#"{"previewEnabled":true,"fps":30}"#.utf8)) == nil)
+    precondition(StreamUpdate.parse(Data(#"{"previewEnabled":1}"#.utf8)) == nil)
+    var rate = DeliveryRate()
+    rate.update(frames: 0, bytes: 0, at: 0)
+    rate.update(frames: 30, bytes: 250_000, at: 2)
+    precondition(rate.fps == 15 && rate.mbps == 1)
+    rate.update(frames: 0, bytes: 0, at: 3)
+    precondition(rate.fps == 0 && rate.mbps == 0)
+}
+checkRecordingControlAndRates()
+
+func checkMovieAudioBoundary() throws {
+    let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000,
+                               channels: 1, interleaved: true)!
+    let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1024)!
+    pcm.frameLength = 1024
+    let data = pcm.int16ChannelData![0]
+    for i in 0..<1024 { data[i] = i < 480 ? Int16(0) : -16384 }
+    let origin = CMTime(value: 480_000, timescale: 48_000)
+    var source: CMSampleBuffer?
+    precondition(CMAudioSampleBufferCreateWithPacketDescriptions(
+        allocator: nil, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil,
+        formatDescription: format.formatDescription, sampleCount: 1024,
+        presentationTimeStamp: origin, packetDescriptions: nil, sampleBufferOut: &source) == noErr)
+    precondition(CMSampleBufferSetDataBufferFromAudioBufferList(
+        source!, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
+        flags: 0, bufferList: pcm.audioBufferList) == noErr)
+    let cut = CMTime(value: 10_010, timescale: 1000)
+    let (left, right) = try MovieAudio.split(source!, at: cut)
+    guard let left, let right else { fatalError("Lost PCM at a segment boundary") }
+    precondition(left.numSamples == 480 && right.numSamples == 544)
+    precondition(MovieAudio.end(left) == cut && right.presentationTimeStamp == cut)
+    precondition(MovieAudio.end(right) == MovieAudio.end(source!))
+    let level = AudioPeakMeter()
+    level.measure(left)
+    precondition(level.consume() == -96)
+    level.measure(right)
+    precondition(abs((level.consume() ?? 0) + 6.0206) < 0.001)
+    precondition(level.consume() == nil)
+}
+try checkMovieAudioBoundary()
+
+func checkMovieLibrary() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let url = root.appendingPathComponent("test.mp4")
+    let folder = MovieFolder(bookmark: nil, name: "test", localDirectory: root)
+    let data = Data("abc".utf8)
+    try data.write(to: url)
+    let library = MovieLibrary(directory: root, localDirectory: root)
+    precondition(library.snapshot().isEmpty) // Never enumerate pre-existing files.
+    library.setRecording(true)
+    library.add(url, folder: folder, takeID: "A", part: 2, bytes: 3, duration: 1.125)
+    let entry = library.snapshot()[0]
+    precondition(entry["takeID"] as? String == "A" && entry["part"] as? Int == 2)
+    precondition(entry["durationMs"] as? Int64 == 1125 && entry["sha256"] as? String == "")
+    let id = entry["id"] as! String
+    precondition(library.file("../test.mp4") == nil && library.file(UUID().uuidString) == nil)
+    let restored = MovieLibrary(directory: root, localDirectory: root)
+    guard let (handle, size, release) = restored.file(id) else { fatalError("Missing indexed part") }
+    let bytes = try handle.read(upToCount: 3)
+    release()
+    precondition(size == 3 && bytes == data)
+    let deadline = Date().addingTimeInterval(3)
+    while restored.snapshot()[0]["sha256"] as? String == "" && Date() < deadline {
+        Thread.sleep(forTimeInterval: 0.02)
+    }
+    precondition(restored.snapshot()[0]["sha256"] as? String ==
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    let moved = root.appendingPathComponent("moved.mp4")
+    try FileManager.default.moveItem(at: url, to: moved)
+    try FileManager.default.createSymbolicLink(at: url, withDestinationURL: moved)
+    precondition(restored.file(id) == nil)
+    try FileManager.default.removeItem(at: url)
+    try data.write(to: url)
+    precondition(restored.file(id) == nil) // Same name and length, different file.
+}
+try checkMovieLibrary()
+Swift.print("Take IDs, preview control, RTP rates, split PCM, metering and recording catalog passed")
+
+precondition(MovieRange.resolve(["bytes=4294967296-"], size: 6_000_000_000) == 4_294_967_296...5_999_999_999)
+precondition(MovieRange.resolve(["bytes=-2"], size: 10) == 8...9)
+precondition(MovieRange.resolve(["bytes=2-99"], size: 10) == 2...9)
+for bad in ["bytes=1-0", "bytes=0-+2", "bytes=-0", "bytes=-", "bytes=10-", "bytes=0-2,4-5", "bytes=9223372036854775808-"] {
+    precondition(MovieRange.resolve([bad], size: 10) == nil)
+}
+precondition(MovieRange.resolve(["bytes=0-1","bytes=2-3"], size: 10) == nil)

@@ -118,6 +118,14 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published private(set) var primaryLens: LocalizedMessage?
     @Published private(set) var highPressure = false
     @Published private(set) var hdr = false
+    @Published private(set) var aeLocked = false
+    @Published private(set) var awbLocked = false
+    var aeLockSupported: Bool {
+        !exposure.supportsISO && controlDevice?.isExposureModeSupported(.locked) == true
+    }
+    var awbLockSupported: Bool {
+        currentWBMode == "AUTO" && controlDevice?.isWhiteBalanceModeSupported(.locked) == true
+    }
     @Published private(set) var exposure = CameraExposure.auto
     @Published private(set) var exposureLimits = ExposureLimits()
     @Published private(set) var exposureNotice: LocalizedMessage?
@@ -240,6 +248,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     var onVideoDrop: ((String?) -> Void)?
     var onVideoSampleBuffer: ((CVPixelBuffer, CMTime, CMClock) -> Void)?
+    var onMicrophoneFailure: (() -> Void)?
     var onAudioSampleBuffer: ((CMSampleBuffer, CMClock) -> Void)?
     private var videoClock = CMClockGetHostTimeClock()
     private var audioClock = CMClockGetHostTimeClock()
@@ -310,12 +319,12 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         log("Camera authorization: \(Self.describe(status))")
         switch status {
         case .authorized:
-            requestAudioIfNeeded(includeAudio) { DispatchQueue.main.async { completion(true) } }
+            requestAudioIfNeeded(includeAudio, completion: completion)
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { granted in
                 self.log("Camera access \(granted ? "granted" : "denied") by user")
                 if granted {
-                    self.requestAudioIfNeeded(includeAudio) { DispatchQueue.main.async { completion(true) } }
+                    self.requestAudioIfNeeded(includeAudio, completion: completion)
                 } else {
                     self.setError(LocalizedMessage("cam_err_denied"), permission: true)
                     DispatchQueue.main.async { completion(false) }
@@ -333,13 +342,18 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
     }
 
-    private func requestAudioIfNeeded(_ includeAudio: Bool, then: @escaping () -> Void) {
-        guard includeAudio, AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined else {
-            then(); return
+    private func requestAudioIfNeeded(_ includeAudio: Bool, completion: @escaping (Bool) -> Void) {
+        let finish: (Bool) -> Void = { granted in
+            DispatchQueue.main.async {
+                if !granted { self.onMicrophoneFailure?() }
+                completion(granted)
+            }
         }
-        AVCaptureDevice.requestAccess(for: .audio) { granted in
-            self.log("Microphone access \(granted ? "granted" : "denied")")
-            then()
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        if includeAudio && status == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio, completionHandler: finish)
+        } else {
+            finish(!includeAudio || status == .authorized)
         }
     }
 
@@ -527,6 +541,11 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     // Only change the microphone input/output. Reconfiguring formats or
     // replacing the video device here would interrupt the other RTSP path.
     private func configureMicrophone() {
+        defer {
+            if demand.microphone && audioDeviceInput == nil {
+                DispatchQueue.main.async { self.onMicrophoneFailure?() }
+            }
+        }
         guard demand.microphone, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             if let audioDeviceInput {
                 audioOutput.setSampleBufferDelegate(nil, queue: nil)
@@ -639,13 +658,19 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 videoDevice.focusMode = .continuousAutoFocus
             }
             let preset = saved.whiteBalance
-            if applyWhiteBalanceLocked(preset, to: videoDevice) {
+            // Entering a stream/recording on the same lens should not reset
+            // temporary AE/AWB holds. A new lens restores its own preferences.
+            if !newLens && preset == "AUTO" && videoDevice.whiteBalanceMode == .locked {
+                wb = preset
+            } else if applyWhiteBalanceLocked(preset, to: videoDevice) {
                 wb = preset
             } else {
                 _ = applyWhiteBalanceLocked("AUTO", to: videoDevice)
             }
             let mode: CameraExposure = limits.allows(requested) ? requested : .auto
-            if limits.allows(mode) {
+            if !newLens && !mode.supportsISO && videoDevice.exposureMode == .locked {
+                applied = mode
+            } else if limits.allows(mode) {
                 ev = applyExposureLocked(mode, to: videoDevice, iso: manual.iso, bias: saved.bias).bias
                 applied = mode
             }
@@ -656,6 +681,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         let focus = position == nil ? videoDevice.focusMode : .locked
         let focusPosition = position ?? videoDevice.lensPosition
         let wbMode = videoDevice.whiteBalanceMode
+        let aeHeld = videoDevice.exposureMode == .locked
+        let wbHeld = wb == "AUTO" && wbMode == .locked
         let torch = videoDevice.isTorchActive
         DispatchQueue.main.async {
             self.activeCameraPosition = videoDevice.position
@@ -676,6 +703,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             self.lensPosition = focusPosition
             self.currentWBMode = wb
             self.whiteBalanceMode = wbMode
+            self.aeLocked = aeHeld
+            self.awbLocked = wbHeld
         }
     }
 
@@ -950,6 +979,29 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         return lenses.first { $0.uniqueID == activeLensID }
     }
 
+    // A temporary hold never overwrites the user's manual lens presets.
+    func setCaptureLock(exposure: Bool, enabled: Bool) {
+        guard let device = controlDevice, (exposure ? aeLockSupported : awbLockSupported) else { return }
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            if exposure {
+                if enabled {
+                    device.exposureMode = .locked
+                } else {
+                    guard Self.limits(device).allows(self.exposure) else { return }
+                    _ = applyExposureLocked(self.exposure, to: device, iso: nil, bias: exposureBias)
+                }
+                aeLocked = enabled
+            } else {
+                if enabled { device.whiteBalanceMode = .locked }
+                else if !applyWhiteBalanceLocked("AUTO", to: device) { return }
+                whiteBalanceMode = device.whiteBalanceMode
+                awbLocked = enabled
+            }
+        } catch { log("Camera lock failed: \(error.localizedDescription)") }
+    }
+
     private func applyZoomLocked(_ factor: CGFloat, to device: AVCaptureDevice, caps: CameraCapabilities) {
         let zoom = min(caps.maxZoom, max(caps.minZoom, factor)) / caps.zoomScale
         device.videoZoomFactor = max(device.minAvailableVideoZoomFactor, min(zoom, device.maxAvailableVideoZoomFactor))
@@ -1034,6 +1086,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 DispatchQueue.main.async {
                     guard self.activeLensID == id else { return }
                     self.exposure = mode
+                    self.aeLocked = false
                     self.exposureBias = result.bias
                     self.exposureNotice = nil
                 }
@@ -1052,7 +1105,12 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             let minBias = device.minExposureTargetBias
             let maxBias = device.maxExposureTargetBias
             let clampBias = max(minBias, min(bias, maxBias))
-            device.setExposureTargetBias(clampBias, completionHandler: nil)
+            if aeLocked {
+                _ = applyExposureLocked(exposure, to: device, iso: nil, bias: clampBias)
+                aeLocked = false
+            } else {
+                device.setExposureTargetBias(clampBias, completionHandler: nil)
+            }
             device.unlockForConfiguration()
 
             LensSettings(device.uniqueID).bias = clampBias
@@ -1143,6 +1201,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             guard applyWhiteBalanceLocked(preset, to: device) else { return }
             LensSettings(device.uniqueID).whiteBalance = preset
             currentWBMode = preset
+            awbLocked = false
             whiteBalanceMode = device.whiteBalanceMode
         } catch { log("White balance: \(error.localizedDescription)") }
     }

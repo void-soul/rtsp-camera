@@ -64,15 +64,55 @@ internal enum class MovieSegment(val code: String, private val seconds: Long = 0
     }
 }
 
+internal class MovieSample(val video: Boolean, val pts: Long, val data: ByteArray, val key: Boolean)
+
+/**
+ * Codec callbacks are ordered within a track, not across tracks. Merge by capture
+ * PTS before splitting so late audio stays with the previous part and early audio
+ * waits for the next one. A keyframe owns audio at the exact cut. Bound lookahead
+ * even if a microphone stalls. Held samples still count against MovieBudget.
+ */
+internal class MovieInterleaver(private val write: (MovieSample) -> Unit) {
+    private val video = ArrayDeque<MovieSample>()
+    private val audio = ArrayDeque<MovieSample>()
+    private var bytes = 0
+
+    fun add(sample: MovieSample) {
+        (if (sample.video) video else audio).addLast(sample)
+        bytes += sample.data.size
+        drain(false)
+    }
+
+    fun finish() = drain(true)
+
+    private fun drain(finishing: Boolean) {
+        while (video.isNotEmpty() || audio.isNotEmpty()) {
+            val track = when {
+                video.isEmpty() -> audio
+                audio.isEmpty() -> video
+                video.first().pts <= audio.first().pts -> video
+                else -> audio
+            }
+            if (!finishing && (audio.isEmpty() || video.isEmpty()) &&
+                track.last().pts - track.first().pts < 250_000L && bytes < 6 * 1024 * 1024 &&
+                track.size < 60) return
+            val next = track.removeFirst()
+            bytes -= next.data.size
+            write(next)
+        }
+    }
+}
+
 /** All I/O, even closing a removed volume, stays off the codec and UI threads. */
 internal class MovieRecorder(
     private val context: Context, private val tree: String, private val audio: Boolean,
-    private val segment: MovieSegment, private val stats: TakeStats,
+    private val segment: MovieSegment, private val stats: TakeStats, private val takeID: String,
     private val thumbnails: KeyframeFinder?,
     private val started: (String) -> Unit, private val failed: (Int) -> Unit
 ) {
     private val io = Executors.newSingleThreadExecutor()
     private val budget = MovieBudget()
+    private val interleaver = if (audio) MovieInterleaver(::writeSample) else null
     private var accepting = true
     @Volatile private var error = 0
     private var output: MovieFile? = null
@@ -87,6 +127,8 @@ internal class MovieRecorder(
     @Volatile var frames = 0L
         private set
     @Volatile var videoBytes = 0L
+        private set
+    @Volatile var writtenBytes = 0L
         private set
     private var savedBytes = 0L
     private var durationMs = 0L
@@ -108,22 +150,25 @@ internal class MovieRecorder(
         if (video && stats.plan != null && pts / 1000.0 < stats.plan.deadline) return
         val size = data.remaining()
         if (!budget.take(size)) return fail(R.string.disk_slow)
-        val payload = ByteArray(size)
-        data.get(payload)
+        val sample = MovieSample(video, pts, ByteArray(size).also { data.get(it) }, key)
         io.execute {
-            try {
-                if (error == 0) write(video, format, payload, pts, key)
-            } catch (e: Exception) {
-                Log.e("MovieRecorder", "Write failed", e)
-                fail(R.string.disk_error)
-            } finally {
-                budget.release(size)
-            }
+            if (video) videoFormat = format else audioFormat = format
+            if (interleaver == null) writeSample(sample) else interleaver.add(sample)
         }
     }
 
-    private fun write(video: Boolean, format: MediaFormat, data: ByteArray, pts: Long, key: Boolean) {
-        if (video) videoFormat = format else audioFormat = format
+    private fun writeSample(sample: MovieSample) {
+        try {
+            if (error == 0) write(sample.video, sample.data, sample.pts, sample.key)
+        } catch (e: Exception) {
+            Log.e("MovieRecorder", "Write failed", e)
+            fail(R.string.disk_error)
+        } finally {
+            budget.release(sample.data.size)
+        }
+    }
+
+    private fun write(video: Boolean, data: ByteArray, pts: Long, key: Boolean) {
         if (video && key && output != null && segment.shouldSplit(pts - origin, bytes)) closePart()
         if (output == null) {
             if (!video || !key || (audio && audioFormat == null)) return
@@ -147,13 +192,14 @@ internal class MovieRecorder(
         if (video) videoPts = time else audioPts = time
         val flags = if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
         file.write(video, data, time, flags)
+        writtenBytes += data.size
         if (video) {
             stats.append(pts, bytes == 0L)
             if (bytes == 0L) started(lastName)
             bytes += data.size
             frames++
             videoBytes += data.size
-            if (key) thumbnails?.offer(format, data, pts)
+            if (key) thumbnails?.offer(checkNotNull(videoFormat), data, pts)
         }
     }
 
@@ -164,6 +210,9 @@ internal class MovieRecorder(
         savedBytes += size
         durationMs += duration
         bytes = 0
+        // Index failures must not interrupt the next recording part.
+        runCatching { MovieLibrary.register(context, takeID, part, lastName, size, duration, file.savedUri) }
+            .onFailure { Log.w("MovieRecorder", "Could not index completed recording", it) }
     }
 
     @Synchronized fun finish(done: (Int, String, Long, Long) -> Unit) {
@@ -171,6 +220,7 @@ internal class MovieRecorder(
         accepting = false
         io.execute {
             try {
+                interleaver?.finish()
                 closePart()
             } catch (e: Exception) {
                 Log.e("MovieRecorder", "Could not finalize MP4", e)
@@ -201,6 +251,7 @@ private class MovieFile(context: Context, private val tree: String, private val 
     private val legacy = if (Build.VERSION.SDK_INT < 29 && tree.isEmpty())
         File(checkNotNull(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES)), name) else null
     private var uri: Uri? = null
+    val savedUri: Uri get() = uri ?: Uri.fromFile(checkNotNull(legacy))
     private var descriptor: ParcelFileDescriptor? = null
     private var muxer: MediaMuxer? = null
     private var running = false

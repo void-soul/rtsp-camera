@@ -56,6 +56,7 @@ object SyncService {
     const val HTTP_PORT = 9124
     @Volatile internal var cameraControl: RemoteCameraControl? = null
 
+    private lateinit var app: Context
     private lateinit var prefs: SharedPreferences
     var cameraID = ""; private set
     /** NTP server on the LAN; empty while the PC has not set one. */
@@ -83,6 +84,7 @@ object SyncService {
     @Synchronized
     fun init(context: Context) {
         if (::prefs.isInitialized) return
+        app = context.applicationContext
         prefs = PreferenceManager.getDefaultSharedPreferences(context.applicationContext)
         cameraID = prefs.getString("camera_id", null)
             ?: ("CAM-" + UUID.randomUUID().toString().take(6).uppercase(java.util.Locale.ROOT))
@@ -312,6 +314,7 @@ object SyncService {
         @Volatile private var stopped = false
         @Volatile private var listener: ServerSocket? = null
         // Bound concurrent connections as before, but reuse workers during polling.
+        private val transfers = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>()
         private val workers = ThreadPoolExecutor(0, 32, 10L, TimeUnit.SECONDS, SynchronousQueue()) { task ->
             Thread(task, "SyncHttpClient").apply { isDaemon = true }
         }
@@ -343,6 +346,7 @@ object SyncService {
         fun stop() {
             stopped = true
             workers.shutdown()
+            transfers.forEach { runCatching { it.close() } }
             try { listener?.close() } catch (_: Exception) {}
         }
 
@@ -394,9 +398,17 @@ object SyncService {
                 request = ControlRequest.parse(buffer, length)
             }
             if (stopped) return
+            if (request.line.startsWith("GET /v1/files/")) {
+                transfers.add(client)
+                try {
+                    if (!stopped) MovieLibrary.send(app, client, request) { stopped }
+                } finally { transfers.remove(client) }
+                return
+            }
             val received = SyncClock.now()
             var body = "{}"
             val code = when (request.line) {
+                "GET /v1/files HTTP/1.1" -> { body = MovieLibrary.list(app); "200 OK" }
                 "GET /v1/probe HTTP/1.1" -> { body = JSONObject().put("tick", ConsoleClock.now()).toString(); "200 OK" }
                 "GET /v1/status HTTP/1.1" -> { body = status().toJson(); "200 OK" }
                 ControlRequest.PUT_NTP -> request.body?.let { changeSource(it, caller) } ?: "400 Bad Request"
@@ -432,6 +444,7 @@ object SyncService {
 /** A parsed HTTP control request. [body] is null when a PUT has no usable body. */
 internal class ControlRequest(val line: String, val body: ByteArray?, val validators: List<String> = emptyList()) {
     fun cameraCommand(): CameraCommand? = when (line) {
+        "GET /v1/preflight HTTP/1.1" -> CameraCommand.Preflight
         "GET /v1/preview HTTP/1.1" -> CameraCommand.Director(view = true, low = "low" in validators)
         "GET /v1/director HTTP/1.1" -> CameraCommand.Director()
         PUT_DIRECTOR -> body?.let { CameraCommand.Director(it) }
@@ -470,7 +483,7 @@ internal class ControlRequest(val line: String, val body: ByteArray?, val valida
             val validators = when (lines[0]) {
                 "GET /v1/capabilities HTTP/1.1" -> header("If-None-Match")
                 "GET /v1/preview HTTP/1.1" -> header("X-Preview")
-                else -> emptyList()
+                else -> if (lines[0].startsWith("GET /v1/files/")) header("Range") else emptyList()
             }
             fun parsed(body: ByteArray? = null) = ControlRequest(lines[0], body, validators)
             if (!lines[0].startsWith("PUT ")) return parsed()

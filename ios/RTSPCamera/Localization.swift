@@ -119,9 +119,10 @@ enum L {
         "disk_min": ["en": "min", "zh": "分钟"],
         "disk_sec": ["en": "sec", "zh": "秒"],
         "lan_sharing_notice": [
-            "en": "Any device on this network can view the camera, control streaming and recording, and check battery, thermal state and storage. Use a trusted network.",
-            "zh": "局域网内的任何设备都能查看画面、控制推流和录像，并查看电量、热状态和存储空间。请仅在可信网络使用。"
+            "en": "Any device on this network can view the camera, control streaming and recording, download saved videos, and check battery, thermal state and storage. Use a trusted network.",
+            "zh": "局域网内的任何设备都能查看画面、控制推流和录像、下载已保存的录像，并查看电量、热状态和存储空间。请仅在可信网络使用。"
         ],
+        "audio_failed": ["en": "Microphone unavailable. Allow microphone access or turn off audio.", "zh": "麦克风无法使用，请允许麦克风权限或关闭音频。"],
         "disk_free": ["en": "Free", "zh": "可用"],
         "disk_unknown": ["en": "Space unknown", "zh": "容量未知"],
         "disk_unavailable": ["en": "Reconnect drive or choose another folder", "zh": "请重连硬盘或重选可写目录"],

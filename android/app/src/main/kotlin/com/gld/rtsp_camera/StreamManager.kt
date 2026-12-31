@@ -16,6 +16,7 @@ import android.util.Log
 import android.view.Surface
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
+import org.json.JSONObject
 
 class StreamManager(
     private val activity: Activity,
@@ -32,7 +33,7 @@ class StreamManager(
     private var encoderHeight = 0
     private var startingAddress: String? = null
     // Microphone startup and teardown run on the serial camera executor.
-    private var audioEncoder: AudioEncoder? = null
+    @Volatile private var audioEncoder: AudioEncoder? = null
     private var audioActive = false
     private var preview: RemotePreview? = null
     val mainPlaying get() = videoSender != null || recording
@@ -80,6 +81,8 @@ class StreamManager(
     @Volatile private var memoryPressureUntil = 0.0
 
     @Volatile private var rtspserver: SimpleRTSPServer? = null
+    private var listenerReady = false
+    private var previewBindFailed = false
     private var listening = false
     private val startTimeout = Runnable {
         if (isStarting()) onCameraFailure(activity.getString(if (recording) R.string.disk_error else R.string.stream_start_timeout))
@@ -119,6 +122,11 @@ class StreamManager(
     private var movieMbps = 0.0
     private var previousFrames = 0L
     private var previousBytes = 0L
+    private var previousWritten = 0L
+    private var muxerMbps = 0.0
+    val writeMbps: Double? get() = if (recording) muxerMbps else null
+    val audioPeakDbfs: Double? get() = if (recording) movieAudio?.peakDbfs
+        else if (audioSender != null) audioEncoder?.peakDbfs else null
     fun getSentFrames(): Long = movie?.frames ?: videoSender?.totalSentFrames ?: 0L
     internal val encodedFrames get() = videoProvider.totalEncodedFrames
     fun getMissingFrames() = videoProvider.missingFrames
@@ -134,6 +142,27 @@ class StreamManager(
     fun getSentMbps(): Double = if (recording) movieMbps else (videoSender?.currentBitrateBps ?: 0L) / 1e6
     /** Capture to socket write in ms; negative when unknown. */
     fun getLatencyMs(): Double = videoSender?.latencyMs ?: -1.0
+
+    fun streamDiagnostics(): JSONObject {
+        val s = settingsManager
+        val state = when {
+            !isStreaming() -> "stopped"
+            previewBindFailed -> "bind_failed"
+            !listenerReady -> "starting"
+            else -> ""
+        }
+        val local = recording || s.recordToDisk
+        val main = mountDiagnostics(!local, if (local) "recording" else state,
+            rtspserver, videoSender, !local && cameraManager.encoderInputEnabled &&
+                videoEncoder?.encoding == true, videoProvider)
+        val sub = preview?.diagnostics(state) ?: mountDiagnostics(s.remotePreview, when {
+            !s.remotePreview -> "disabled"
+            s.hdr -> "hdr"
+            !s.previewStreamEnabled -> "unsupported"
+            else -> state
+        }, null, null, false, null)
+        return JSONObject().put("main", main).put("preview", sub)
+    }
 
     fun getActiveCodecName(): String {
         return if (cameraManager.isStreaming) {
@@ -201,12 +230,17 @@ class StreamManager(
 
     internal var takeStats = TakeStats()
         private set
+    var takeID = ""
+        private set
     internal fun startScheduled(plan: TakePlan) = startOutput(true,plan)
 
     private fun prepareMovie(plan: TakePlan?) {
+        takeID = plan?.id ?: java.util.UUID.randomUUID().toString()
         takeStats = TakeStats(plan,settingsManager.fps)
         previousFrames = 0
         previousBytes = 0
+        previousWritten = 0
+        muxerMbps = 0.0
         movieFps = 0.0
         movieMbps = 0.0
         movieError = ""
@@ -217,7 +251,7 @@ class StreamManager(
         movieFinder = if (cameraManager.canDecodeFinder || cameraManager.usesUhd60Mode())
             KeyframeFinder(cameraManager.finder) { movie === writer && !cameraManager.finderAnalysisActive }
         else null
-        writer = MovieRecorder(activity.applicationContext, settingsManager.movieTree, audioActive, settingsManager.movieSegment, takeStats,
+        writer = MovieRecorder(activity.applicationContext, settingsManager.movieTree, audioActive, settingsManager.movieSegment, takeStats, takeID,
             thumbnails = movieFinder,
             started = { name -> handler.post {
                 if (movie !== writer && !finishingMovie) return@post
@@ -227,11 +261,14 @@ class StreamManager(
                     movieStart = System.nanoTime()
                     handler.removeCallbacks(startTimeout)
                     listening = true
+                    // Only offer the optional mount once the first MP4 sample is safe.
+                    startListener()
                     callback?.onStreamingChanged(true)
                 }
             } },
             failed = { handler.post { if (movie === writer) stopAll() } })
         moviePart = 0
+        MovieLibrary.writing = true
         movie = writer
         movieName = ""
         if (audioActive) {
@@ -255,6 +292,7 @@ class StreamManager(
         movieAudio = null
         finishingMovie = true
         writer.finish { error, name, size, duration -> handler.post {
+            MovieLibrary.writing = false
             savedMovieBytes = size
             movieDurationMs = duration
             elapsedSeconds = duration / 1000
@@ -285,8 +323,8 @@ class StreamManager(
             reportError(activity.getString(if (rotated) R.string.orientation_unsupported else R.string.format_invalid))
             return
         }
-        val bindAddress = if (local) null else settingsManager.bindAddress.ifEmpty { null }
-        if (bindAddress != null && Utils.addresses().none { it.second == bindAddress }) {
+        val bindAddress = settingsManager.bindAddress.ifEmpty { null }
+        if (!local && bindAddress != null && Utils.addresses().none { it.second == bindAddress }) {
             reportError(activity.getString(R.string.bind_missing, bindAddress))
             return
         }
@@ -305,6 +343,7 @@ class StreamManager(
         cameraManager.isStreaming = true
 
         startingAddress = bindAddress
+        previewBindFailed = false
         activeCodec = settingsManager.videoCodec
         videoProvider.prepare()
         videoProvider.keyframeRequester = { requestEncoderSyncFrame() }
@@ -320,12 +359,15 @@ class StreamManager(
     }
 
     private fun startListener() {
-        if (recording || rtspserver != null || !isStreaming()) return
+        if (rtspserver != null || !isStreaming()) return
+        val local = recording
+        if (local && (!listening || !settingsManager.previewStreamEnabled)) return
         val server = SimpleRTSPServer(settingsManager.rtspPort, settingsManager.rtspPath, videoProvider, audioProvider, audioActive, activeCodec,
             startingAddress, SyncService.cameraID)
+        server.available = !local
         if (settingsManager.previewStreamEnabled) {
-            preview = RemotePreview(cameraManager, settingsManager, audioProvider, ::updatePlaybackLocks).also {
-                it.tick(currentHeat() != Heat.NORMAL)
+            preview = RemotePreview(cameraManager, settingsManager, audioProvider, ::onPreviewChanged).also {
+                it.tick(if (currentHeat() != Heat.NORMAL) "thermal" else "")
                 server.addPreview(it.mount)
             }
         }
@@ -348,8 +390,13 @@ class StreamManager(
         server.setErrorCallback { msg ->
             activity.runOnUiThread {
                 if (rtspserver === server) {
-                    stopAll()
-                    callback?.onStreamError(activity.getString(R.string.server_failed, msg))
+                    if (local) {
+                        previewBindFailed = true
+                        Log.w(tag, "Recording preview listener unavailable: $msg")
+                    } else {
+                        stopAll()
+                        callback?.onStreamError(activity.getString(R.string.server_failed, msg))
+                    }
                 }
             }
         }
@@ -359,7 +406,9 @@ class StreamManager(
         rtspserver = server
         server.start {
             handler.post {
-                if (rtspserver !== server || !isStarting()) return@post
+                if (rtspserver !== server) return@post
+                listenerReady = true
+                if (local || !isStarting()) return@post
                 handler.removeCallbacks(startTimeout)
                 listening = true
                 startForegroundService()
@@ -582,6 +631,11 @@ class StreamManager(
         }
     }
 
+    private fun onPreviewChanged() {
+        SyncClock.setLive(videoSender != null || previewPlaying)
+        updatePlaybackLocks()
+    }
+
     private fun stopSenders() {
         synchronized(senderLock) {
             videoSender?.stop(); videoSender = null
@@ -592,7 +646,7 @@ class StreamManager(
             wantsRecoveryWindow = false
             videoProvider.setConsumerActive(false)
             updateRecoveryWindow()
-            SyncClock.setLive(false)
+            SyncClock.setLive(previewPlaying)
         }
         handler.post { updatePlaybackLocks() }
     }
@@ -612,6 +666,7 @@ class StreamManager(
         if (listening && !recording) stopForegroundService()
         finishMovie()
         listening = false
+        listenerReady = false
         val server = rtspserver
         rtspserver = null
         server?.stop()
@@ -642,7 +697,7 @@ class StreamManager(
     fun onMemoryPressure() {
         if (!cameraManager.isStreaming) return
         Log.w(tag, "Memory pressure: dropping queued frames")
-        preview?.suspendPreview()
+        preview?.suspendPreview("memory")
         cameraManager.finder.suspendPreview()
         memoryPressureUntil = now() + 15
         updateRecoveryWindow()
@@ -740,6 +795,9 @@ class StreamManager(
         movie?.let {
             val frames = it.frames
             val bytes = it.videoBytes
+            val written = it.writtenBytes
+            muxerMbps = (written - previousWritten) * 8 / elapsed / 1e6
+            previousWritten = written
             movieFps = (frames - previousFrames) / elapsed
             movieMbps = (bytes - previousBytes) * 8 / elapsed / 1e6
             previousFrames = frames
@@ -754,13 +812,22 @@ class StreamManager(
         val expectingVideo = foreground && cameraManager.encoderInputEnabled && (mainPlaying || !previewPlaying)
         slowSince = if (expectingVideo && mainPlaying && fps < settingsManager.fps * 0.9) slowSince ?: now else null
         val slow = slowSince?.let { now - it >= 4 } ?: false
+        // Give the recorder a chance to recover before the four-second stall
+        // watchdog fires. Ignore a single partial interval at startup.
+        val recordingPressure = recording && previewPlaying && expectingVideo &&
+            (!delivered || slowSince?.let { now - it >= 1 } == true)
 
         val heat = currentHeat()
         if (slow) cameraManager.finder.suspendPreview()
         cameraManager.refreshFinder()
         videoEncoder?.thumbnails?.idleCheck()
         movieFinder?.idleCheck()
-        preview?.tick(heat != Heat.NORMAL || slow || memoryPressureUntil > now)
+        preview?.tick(when {
+            heat != Heat.NORMAL -> "thermal"
+            slow || recordingPressure -> "slow"
+            memoryPressureUntil > now -> "memory"
+            else -> ""
+        }, foreground)
         thermal.update(heat, slow, now)
         if (heat == Heat.CRITICAL) {
             stopAll()
@@ -782,7 +849,7 @@ class StreamManager(
         // can still use in-band parameters and PLAY will request a fresh IDR.
         if (delivered && videoEncoder != null) startListener()
         handleVideoAction(watchdog.tick(expectingVideo, delivered, starting = encoded == 0L,
-            canDetach = !mainPlaying && !previewPlaying))
+            canDetach = !mainPlaying && !previewPlaying, inputEnabled = cameraManager.encoderInputEnabled))
         if (previewPlaying && !needsMainInput) videoEncoder?.setInputPaused(true)
         if (isStreaming()) callback?.onWarning(warnings(heat, slow))
     }
@@ -793,9 +860,13 @@ class StreamManager(
             VideoWatchdog.Action.RESTART -> restartEncoder()
             VideoWatchdog.Action.STOP -> onCameraFailure(activity.getString(R.string.video_stalled))
             VideoWatchdog.Action.DETACH_INPUT -> {
-                if (videoSender != null) return
+                if (mainPlaying || previewPlaying) return
                 cameraManager.encoderInputEnabled = false
-                cameraManager.bindCameraUseCases()
+                if ((activity as? LifecycleOwner)?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) == false)
+                    cameraManager.unbind()
+                else cameraManager.bindCameraUseCases()
+                // The lifecycle may already have released the last producer.
+                videoEncoder?.getInputSurface()?.let { if (!cameraManager.ownsInput(it)) onInputDetached(it) }
                 videoProvider.trimPool()
             }
         }
@@ -821,7 +892,7 @@ class StreamManager(
         } else if (heat == Heat.SERIOUS) {
             list.add(activity.getString(R.string.warn_hot))
         }
-        if (preview?.mount?.available == false) list.add(activity.getString(R.string.busy_preview))
+        if (previewBindFailed || preview?.mount?.available == false) list.add(activity.getString(R.string.busy_preview))
         if (slow) list.add(activity.getString(R.string.warn_low_fps))
         if (memoryPressureUntil > 0) list.add(activity.getString(R.string.warn_memory))
         try {

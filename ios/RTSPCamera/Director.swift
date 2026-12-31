@@ -24,11 +24,24 @@ final class DirectorViewfinder {
     private let lock = NSLock()
     private let work = DispatchQueue(label: "camera.director.thumbnail", qos: .utility)
     private lazy var context = CIContext(options: [.cacheIntermediates: false])
-    private var requested = 0.0
-    private var last = 0.0
+    private struct Cache {
+        var requested = 0.0
+        var stamp = 0.0
+        var jpeg = ""
+
+        func due(_ now: Double, interval: Double) -> Bool {
+            requested > 0 && now - requested < DirectorViewfinder.lifetime && now - stamp >= interval
+        }
+
+        mutating func store(_ image: String?, at now: Double) {
+            guard let image, !image.isEmpty else { return }
+            stamp = now
+            jpeg = image
+        }
+    }
+
+    private var low = Cache(), high = Cache()
     private var busy = false
-    private var frame = ""
-    private var longEdge = 640
     private var epoch = 0
 
     // Reads and clearing run on main. Only active preview requests need
@@ -45,8 +58,8 @@ final class DirectorViewfinder {
         }
         lock.lock(); defer { lock.unlock() }
         epoch += 1
-        frame = ""
-        requested = 0
+        low = Cache()
+        high = Cache()
     }
 
     // Keep the viewer lease alive, but discard both queued and cached JPEGs
@@ -54,16 +67,17 @@ final class DirectorViewfinder {
     func invalidateFrame() {
         lock.lock(); defer { lock.unlock() }
         epoch += 1
-        frame = ""
-        last = 0
+        low = Cache(requested: low.requested)
+        high = Cache(requested: high.requested)
     }
 
     func read(small: Bool) -> Data {
         lock.lock()
-        requested = SyncClock.now
-        longEdge = small ? 320 : 640
-        let stamp = last
-        let jpg = requested - last < 1 ? frame : ""
+        let now = SyncClock.now
+        if small { low.requested = now } else { high.requested = now }
+        let cached = small ? low : high
+        let stamp = cached.stamp
+        let jpg = now - stamp < 1 ? cached.jpeg : ""
         lock.unlock()
         if let expiry {
             expiry.fireDate = Date(timeIntervalSinceNow: Self.lifetime)
@@ -87,25 +101,38 @@ final class DirectorViewfinder {
     func offer(_ pixel: CVPixelBuffer) {
         let now = SyncClock.now
         lock.lock()
-        let size = longEdge, generation = epoch, elapsed = now - last
-        guard !busy, requested > 0, now - requested < Self.lifetime, now - last >= (size == 320 ? 0.19 : 0.063)
-        else { lock.unlock(); return }
+        let generation = epoch
+        let small = low.due(now, interval: 0.19)
+        let large = high.due(now, interval: 0.063)
+        guard !busy, small || large else { lock.unlock(); return }
         busy = true
         lock.unlock()
         work.async {
             let heat = ProcessInfo.processInfo.thermalState
-            let jpeg: String = autoreleasepool {
-                if heat == .critical || (heat == .serious && elapsed < 0.45) { return "" }
-                let image = CIImage(cvPixelBuffer: pixel)
-                let scaled = Self.thumbnail(image, longEdge: heat == .serious ? 320 : size)
-                let option = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
-                return self.context.jpegRepresentation(of: scaled, colorSpace: CGColorSpaceCreateDeviceRGB(),
-                    options: [option: 0.48])?.base64EncodedString() ?? ""
+            let hot = heat == .serious
+            self.lock.lock()
+            let eligible = self.epoch == generation && heat != .critical
+            let needLow = eligible && small && (!hot || now - self.low.stamp >= 0.45)
+            let needHigh = eligible && large && (!hot || now - self.high.stamp >= 0.45)
+            self.lock.unlock()
+            var lowJPEG: String?, highJPEG: String?
+            if needLow || needHigh {
+                autoreleasepool {
+                    let image = CIImage(cvPixelBuffer: pixel)
+                    let option = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+                    func encode(_ edge: Int) -> String? {
+                        let scaled = Self.thumbnail(image, longEdge: edge)
+                        return self.context.jpegRepresentation(of: scaled, colorSpace: CGColorSpaceCreateDeviceRGB(),
+                            options: [option: 0.48])?.base64EncodedString()
+                    }
+                    if needLow || hot { lowJPEG = encode(320) }
+                    if needHigh { highJPEG = hot ? lowJPEG : encode(640) }
+                }
             }
             self.lock.lock()
-            if self.epoch == generation && !jpeg.isEmpty {
-                self.frame = jpeg
-                self.last = now
+            if self.epoch == generation {
+                if needLow { self.low.store(lowJPEG, at: now) }
+                if needHigh { self.high.store(highJPEG, at: now) }
             }
             self.busy = false
             self.lock.unlock()
@@ -116,12 +143,14 @@ final class DirectorViewfinder {
 // These counters refer to MP4 samples, independently of packet or preview delivery.
 final class TakeStats {
     let plan: TakePlan?
+    let takeID: String
     private let fps: Double
     private let lock = NSLock()
     private var first = 0.0, previous = 0.0, partStart = 0.0
     private var frames = 0, gaps = 0, maxGap = 0.0
-    init(_ plan: TakePlan? = nil, fps: Int = 60) {
+    init(_ plan: TakePlan? = nil, fps: Int = 60, takeID: String = "") {
         self.plan = plan
+        self.takeID = plan?.sessionID ?? takeID
         self.fps = Double(max(1, fps))
     }
     func append(_ pts: Double, newPart: Bool) {
@@ -139,6 +168,7 @@ final class TakeStats {
     var snapshot: [String: Any] {
         lock.lock(); defer { lock.unlock() }
         var json: [String: Any] = ["frames": frames, "gaps": gaps, "maxGapMs": maxGap]
+        json["takeID"] = takeID
         if let plan {
             json["sessionID"] = plan.sessionID
             json["startAt"] = plan.startAt
@@ -168,7 +198,7 @@ extension StreamManager {
             if obj["startAt"] != nil {
                 guard let plan = TakePlan.parse(body, now: SyncClock.now * 1000) else { return .unsupported }
                 if takeStats.plan?.sessionID == plan.sessionID { return recording ? .accepted : .busy }
-                guard !isServerRunning, !isStopping, !camera.changingLens, camera.isRunning, recordToDisk, movieFolderReady,
+                guard !isServerRunning, !isStopping, !camera.changingLens, camera.isRunning, captureFormatReady, recordToDisk, movieFolderReady,
                       !s.audioEnabled || AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return .busy }
                 startServer(local: true, plan: plan)
                 return recording ? .accepted : .busy
@@ -228,6 +258,7 @@ extension StreamManager {
             state["shutterDenominator"] = camera.exposure.shutterDenominator
             state["shutterOptions"] = camera.exposureLimits.shutterOptions
             let format = lens.activeFormat
+            state["stabilizationSupported"] = format.isVideoStabilizationModeSupported(.standard)
             // Round inwards so every integer offered by the console passes the device's floating-point limits.
             let minISO = format.minISO.rounded(.up), maxISO = format.maxISO.rounded(.down)
             let hasISO = minISO > 0 && minISO <= maxISO && maxISO.isFinite

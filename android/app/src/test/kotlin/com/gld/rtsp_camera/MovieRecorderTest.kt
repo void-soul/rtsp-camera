@@ -4,6 +4,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MovieRecorderTest {
+    @Test fun interleavesBothArrivalOrdersAtSegmentBoundaries() {
+        fun frame(video: Boolean, pts: Long) = MovieSample(video, pts, byteArrayOf(), video)
+        val late = frame(false, 9_990_000)
+        val cut = frame(true, 10_000_000)
+        val tied = frame(false, 10_000_000)
+        val early = frame(false, 10_010_000)
+        for (arrival in listOf(listOf(cut, late, tied, early), listOf(late, tied, early, cut))) {
+            val written = mutableListOf<MovieSample>()
+            val mux = MovieInterleaver { written.add(it) }
+            arrival.forEach(mux::add)
+            mux.finish()
+            assertEquals(listOf(late, cut, tied, early), written)
+        }
+    }
+
+    @Test fun stalledAudioDoesNotBlockVideoForever() {
+        val written = mutableListOf<Long>()
+        val mux = MovieInterleaver { written.add(it.pts) }
+        for (pts in listOf(0L, 100_000L, 250_000L)) mux.add(MovieSample(true, pts, byteArrayOf(), pts == 0L))
+        assertEquals(listOf(0L), written)
+        mux.finish()
+        assertEquals(listOf(0L, 100_000L, 250_000L), written)
+    }
+
     @Test fun validateRecordingCommands() {
         for (value in listOf(true, false)) {
             val payload = """ { "recording" : $value } """.toByteArray()

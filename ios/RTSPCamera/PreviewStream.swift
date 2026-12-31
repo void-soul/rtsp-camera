@@ -23,7 +23,7 @@ struct PreviewCadence {
 @available(iOS 17.4, *)
 final class PreviewPipeline {
     private let encoder = H264Encoder(requireHardware: true)
-    private let frames = FrameProvider<EncodedVideo>(capacity: 3, byteLimit: 512 * 1024)
+    fileprivate let frames = FrameProvider<EncodedVideo>(capacity: 3, byteLimit: 512 * 1024)
     private let work = DispatchQueue(label: "com.gld.rtsp_camera.preview", qos: .utility)
     private let slot = DispatchSemaphore(value: 1)
     private var cadence = PreviewCadence()
@@ -39,14 +39,15 @@ final class PreviewPipeline {
         self.onFailure = onFailure
         frames.keyframeRequester = { [weak encoder] in encoder?.requestKeyframe() }
         frames.setConsumer { send($0.data, $0.timestampUs) }
-        encoder.setCallback { [weak frames] data, key, pts in
+        encoder.setCallback(onDrop: { [weak frames] in frames?.recordEncoderDrop() }) { [weak frames] data, key, pts in
             frames?.add(data, timestampUs: pts, isKeyFrame: key)
         }
     }
 
     // Called on the serial camera queue, after submitting the main frame.
     func offer(_ source: CVPixelBuffer, pts: Int64) {
-        guard cadence.accept(pts), slot.wait(timeout: .now()) == .success else { return }
+        guard cadence.accept(pts) else { return }
+        guard slot.wait(timeout: .now()) == .success else { frames.recordEncoderDrop(); return }
         work.async {
             defer { self.slot.signal() }
             guard !self.failed, self.frames.hasConsumer else { return }
@@ -77,7 +78,7 @@ final class PreviewPipeline {
         guard let pool, let transfer else { return false }
         var destination: CVPixelBuffer?
         let status = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, limit, &destination)
-        if status == kCVReturnWouldExceedAllocationThreshold { return true }
+        if status == kCVReturnWouldExceedAllocationThreshold { frames.recordEncoderDrop(); return true }
         guard status == kCVReturnSuccess, let destination else { return false }
         // Never stretch a queued frame from another format to fit this PLAY.
         guard CVPixelBufferGetWidth(source) * CVPixelBufferGetHeight(destination) ==
@@ -98,6 +99,23 @@ final class PreviewPipeline {
     }
 }
 
+struct DeliveryRate {
+    private var previous: (frames: Int64, bytes: Int64, time: Double)?
+    private(set) var fps = 0.0
+    private(set) var mbps = 0.0
+
+    mutating func update(frames: Int64, bytes: Int64, at time: Double) {
+        defer { previous = (frames, bytes, time) }
+        guard let previous, time > previous.time, frames >= previous.frames, bytes >= previous.bytes else {
+            fps = 0
+            mbps = 0
+            return
+        }
+        fps = Double(frames - previous.frames) / (time - previous.time)
+        mbps = Double(bytes - previous.bytes) * 8e-6 / (time - previous.time)
+    }
+}
+
 /// Control and telemetry run on main. The camera queue only takes a snapshot
 /// of the current input closure and never waits for a player or encoder.
 final class PreviewStream {
@@ -113,8 +131,12 @@ final class PreviewStream {
     private var input: ((CVPixelBuffer, Int64) -> Void)?
     private var teardown: (() -> Void)?
     private var sender: RTPSender?
+    private weak var frames: FrameProvider<EncodedVideo>?
+    private(set) var rate = DeliveryRate()
+    private(set) var failureReason = ""
+    var droppedFrames: Int64 { Int64(frames?.totalDroppedFrames ?? 0) + (sender?.deliveryStats.failedFrames ?? 0) }
+    var queueDepth: Int { frames?.queueDepth ?? 0 }
     private weak var server: SimpleRTSPServer?
-    private weak var connection: NWConnection?
     private var lastFrames: Int64 = 0
     private var stalledTicks = 0
     private var resumeAfter = 0.0
@@ -123,41 +145,53 @@ final class PreviewStream {
     var sentFrames: Int64 { sender?.deliveryStats.frames ?? 0 }
     var sentBytes: Int64 { sender?.deliveryStats.bytes ?? 0 }
 
-    func offer(_ buffer: CVPixelBuffer, pts: Int64) {
+    func offer(_ buffer: CVPixelBuffer, pts: @autoclosure () -> Int64) {
         guard lock.try() else { return }
         let current = input
         lock.unlock()
-        current?(buffer, pts)
+        current?(buffer, pts())
     }
 
     func play(server: SimpleRTSPServer, host: String, port: UInt16, tcp: Bool, connection: NWConnection,
-              channel: Int, state: SharedStreamState) {
+              channel: Int, state: SharedStreamState, generation: Int) {
         guard #available(iOS 17.4, *), !paused, let mount = server.preview else {
-            server.failSession(connection, reason: "Preview unavailable")
+            server.failSession(connection, reason: "Preview unavailable", expected: generation)
             return
         }
         stop()
         self.server = server
-        self.connection = connection
         let sender = RTPSender(clientHost: host, clientPort: port, localPort: tcp ? nil : mount.udpBasePort,
                                codec: mount.videoCodec, isTcp: tcp, tcpConnection: connection,
                                tcpChannel: channel, sharedState: state)
         self.sender = sender
-        let fail: (String) -> Void = { [weak server, weak connection] reason in
-            if let connection { server?.failSession(connection, reason: reason) }
+        failureReason = ""
+        rate.update(frames: 0, bytes: 0, at: ProcessInfo.processInfo.systemUptime)
+        let fail: (String) -> Void = { [weak self, weak server, weak connection, weak sender] reason in
+            DispatchQueue.main.async {
+                guard let self, let sender, sender === self.sender, let connection else { return }
+                if reason == "encoder", let server {
+                    self.protect(true, server: server, now: ProcessInfo.processInfo.systemUptime, reason: reason)
+                } else {
+                    server?.failSession(connection, reason: reason, expected: generation)
+                }
+            }
         }
         sender.onFailure = fail
-        let activity = { [weak server, weak connection] in
-            if let connection { server?.recordActivity(connection) }
+        let activity: () -> Void = { [weak self, weak sender, weak server, weak connection] in
+            DispatchQueue.main.async {
+                guard let sender, sender === self?.sender, let connection else { return }
+                server?.recordActivity(connection, expected: generation)
+            }
         }
         sender.onDelivery = activity
         sender.onPacketLoss = { _ in activity() }
         sender.start()
         let pipeline = PreviewPipeline(hdr: mount.videoCodec == "h265", onFailure: {
-            fail("Preview scaling or hardware encoder unavailable")
+            fail("encoder")
         }) { [weak sender] frame, pts in
             sender?.sendFrame(.video(frame), timestampUs: pts)
         }
+        frames = pipeline.frames
         teardown = { pipeline.stop() }
         lock.lock()
         input = { pipeline.offer($0, pts: $1) }
@@ -170,34 +204,43 @@ final class PreviewStream {
         lock.unlock()
         sender?.stop()
         sender = nil
+        frames = nil
+        rate = DeliveryRate()
         teardown?()
         teardown = nil
-        connection = nil
         server = nil
         lastFrames = 0
         stalledTicks = 0
     }
 
-    func protect(_ stressed: Bool, server: SimpleRTSPServer, now: Double) {
-        if stressed { resumeAfter = now + 15 }
+    func protect(_ stressed: Bool, server: SimpleRTSPServer, now: Double, reason: String = "thermal") {
+        if stressed {
+            resumeAfter = now + 15
+            failureReason = reason
+        }
         let suspend = now < resumeAfter
         guard suspend != paused else { return }
         paused = suspend
-        if paused { stop() }
+        if paused { stop() } else { failureReason = "" }
         server.pausePreview(paused)
     }
 
     func checkProgress() {
-        guard let sender, let connection else { return }
-        let count = sender.deliveryStats.frames
+        guard let sender, let server else { return }
+        let stats = sender.deliveryStats
+        let count = stats.frames
+        rate.update(frames: count, bytes: stats.bytes, at: ProcessInfo.processInfo.systemUptime)
         stalledTicks = count == lastFrames ? stalledTicks + 1 : 0
         lastFrames = count
-        if stalledTicks >= 5 { server?.failSession(connection, reason: "Preview stalled") }
+        if stalledTicks >= 5 {
+            protect(true, server: server, now: ProcessInfo.processInfo.systemUptime, reason: "stalled")
+        }
     }
 
     func reset() {
         stop()
         paused = false
+        failureReason = ""
         resumeAfter = 0
     }
 }

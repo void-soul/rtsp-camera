@@ -239,6 +239,7 @@ struct ContentView: View {
 
     @ObservedObject private var streamManager = StreamManager.shared
     @ObservedObject private var cameraManager = StreamManager.shared.cameraManager
+    @StateObject private var shootingTools = ShootingTools()
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("cameraRole") private var role = "camera"
     @State private var showCameraLog = false
@@ -254,6 +255,7 @@ struct ContentView: View {
     @State private var startAfterPicking = false
     @State private var showNetworkDialog = false
     @State private var showHelpDialog = false
+    @State private var showCapturePresets = false
     @State private var showImageSettings = false
     @State private var isUiVisible = true
     @State private var editIP = ""
@@ -342,6 +344,7 @@ struct ContentView: View {
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
             if !visiblePreview { Color.black.ignoresSafeArea() }
+            ShootingOverlay(tools: shootingTools, stream: streamManager, visible: visiblePreview)
 
             // Layer 2: Camera status with the reason and a log when the camera is not running;
             // otherwise the stream address when the preview is turned off.
@@ -427,6 +430,9 @@ struct ContentView: View {
                 helpDialogOverlay
             }
         }
+        .sheet(isPresented: $showCapturePresets) {
+            NavigationView { CapturePresets() }.navigationViewStyle(.stack)
+        }
         .overlay {
             if showCopiedToast {
                 VStack {
@@ -455,6 +461,18 @@ struct ContentView: View {
                     .allowsHitTesting(false)
             }
         }
+        .sheet(isPresented: $shootingTools.details) {
+            ShootingStatus(stream: streamManager, tools: shootingTools)
+        }
+        .overlay {
+            if shootingTools.locked {
+                ZStack {
+                    Color.black.opacity(shootingTools.dim ? 1 : 0.18).ignoresSafeArea()
+                    Text(consoleText("长按解除锁定","Hold to unlock")).foregroundColor(shootingTools.dim ? .gray : .white)
+                }.contentShape(Rectangle()).onLongPressGesture { shootingTools.unlock() }
+            }
+        }
+        .onDisappear { shootingTools.unlock() }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             interfaces = Utils.addresses()
@@ -506,6 +524,7 @@ struct ContentView: View {
             get: { streamManager.movieResult != nil }, set: { if !$0 { streamManager.movieResult = nil } }
         )) { Button("OK") { streamManager.movieResult = nil } }
         .onChange(of: scenePhase) { phase in
+            if phase != .active { shootingTools.unlock() }
             cameraManager.setCameraForeground(phase == .active)
             if phase == .active {
                 isUiVisible = true
@@ -915,6 +934,7 @@ struct ContentView: View {
 
     private var moreMenu: some View {
         Menu {
+            ShootingMenu(tools: shootingTools, camera: cameraManager)
             Button {
                 guard !streamManager.isServerRunning, !streamManager.isStopping, !streamManager.finishingMovie else { return }
                 streamManager.endForegroundControl()
@@ -971,6 +991,9 @@ struct ContentView: View {
                     Text("English").tag("en")
                 }
             } label: { Label(L.tr("language_menu"), systemImage: "globe") }
+            Button { showCapturePresets = true } label: {
+                Label(consoleText("拍摄预设", "Capture presets"), systemImage: "slider.horizontal.3")
+            }
             Button { showHelpDialog = true } label: {
                 Label(L.tr("help"), systemImage: "questionmark.circle")
             }
@@ -1174,7 +1197,14 @@ struct ContentView: View {
                             Text(verbatim: "\(L.tr("app_version")) \(Self.appVersion) · \(L.tr("app_build")) \(Self.appBuild)")
                                 .fontWeight(.semibold)
                             if let url = Self.repository {
-                                Link(destination: url) {
+                                Button {
+                                    if streamManager.isServerRunning || streamManager.isStopping || streamManager.finishingMovie {
+                                        UIPasteboard.general.string = url.absoluteString
+                                        showCopiedToast = true
+                                    } else {
+                                        UIApplication.shared.open(url)
+                                    }
+                                } label: {
                                     Text(verbatim: url.absoluteString).underline()
                                 }
                                 .accessibilityLabel(L.tr("repository"))
@@ -1527,7 +1557,7 @@ struct ContentView: View {
                     }
                     if let port = UInt16(editPort), port > 0, let path = RTSPMount.normalize(editPath) {
                         let base = "rtsp://\(item.ip):\(port)"
-                        streamLink(L.tr("main_path"), base + path)
+                        if !recordToDisk { streamLink(L.tr("main_path"), base + path) }
                         if editRemotePreview, validPaths, let preview = RTSPMount.normalize(editPreviewPath) {
                             streamLink(L.tr("preview_path"), base + preview)
                         }

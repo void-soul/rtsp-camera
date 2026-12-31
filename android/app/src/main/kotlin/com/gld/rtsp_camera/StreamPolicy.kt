@@ -85,12 +85,15 @@ internal class VideoWatchdog {
         return Action.RESTART
     }
 
-    fun tick(expecting: Boolean, delivered: Boolean, starting: Boolean, canDetach: Boolean): Action {
+    fun tick(expecting: Boolean, delivered: Boolean, starting: Boolean, canDetach: Boolean,
+             inputEnabled: Boolean = expecting): Action {
         if (delivered) {
             primed = true
             attemptedRecovery = false
         }
-        val idle = expecting && primed && canDetach
+        // A stopped lifecycle suppresses stall detection, but a disconnected
+        // player must still let go of its input and put the drain thread to sleep.
+        val idle = inputEnabled && primed && canDetach
         silentTicks = if (expecting && !idle && !delivered) silentTicks + 1 else 0
         if (silentTicks >= (if (starting) 10 else 4)) return failure()
 

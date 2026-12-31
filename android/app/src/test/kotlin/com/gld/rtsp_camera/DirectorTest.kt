@@ -6,6 +6,28 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class DirectorTest {
+    @Test fun finderTiersKeepIndependentFramesDemandAndHotThrottle() {
+        val low = FinderTier(320, 190)
+        val high = FinderTier(640, 63)
+        low.read(1_000.0)
+        assertFalse(high.wanted(1_000.0))
+        high.read(1_010.0)
+        low.publish(1_020.0, "low")
+        high.publish(1_020.0, "high")
+        assertEquals("low", low.read(1_030.0).jpeg)
+        assertEquals("high", high.read(1_040.0).jpeg)
+        assertFalse(low.due(1_100.0, false))
+        assertTrue(high.due(1_100.0, false))
+        assertFalse(high.due(1_100.0, true))
+        assertTrue(high.due(1_520.0, true))
+        assertFalse(low.wanted(2_230.0))
+        assertTrue(high.wanted(2_230.0))
+        high.clear(keepDemand = true)
+        assertTrue(high.due(2_230.0, false))
+        high.clear(keepDemand = false)
+        assertFalse(high.due(2_230.0, false))
+    }
+
     @Test fun slowStatusDoesNotBlockViewfinderAndControlOnlySkipsIt() {
         val client = ConsoleClient("10.0.0.1")
         val started = CountDownLatch(1)

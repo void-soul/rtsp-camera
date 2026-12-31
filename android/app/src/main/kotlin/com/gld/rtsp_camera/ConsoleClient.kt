@@ -99,11 +99,12 @@ internal class ConsoleClient(val ip: String) {
     }
 
     // Never retry the command itself. A 202 acknowledges the request, not the saved file.
-    fun confirmStop(needsFile: Boolean): Boolean {
+    fun confirmStop(needsFile: Boolean, take: String = ""): Boolean {
         val until = ConsoleClock.now() + 6500
         while (!closed && ConsoleClock.now() < until) {
             val state = try { request("recording") } catch (_: IOException) { null }
             if (state != null) {
+                if (take.isNotEmpty() && state.optString("takeID") != take) return false
                 if (state.optString("cameraID") != identity || state.optString("error").isNotEmpty()) return false
                 if (listOf("recording", "starting", "stopping").all { state.opt(it) == false }) {
                     return !needsFile || (state.optString("file").isNotBlank() &&

@@ -10,9 +10,38 @@ import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.util.Log
 import androidx.core.content.ContextCompat
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.log10
+
+/** PCM16 peak with a short release so UI polling can still see transients. */
+internal class AudioPeak {
+    @Volatile private var level = -96.0
+    @Volatile private var last = Long.MIN_VALUE
+
+    fun accept(samples: ByteBuffer, count: Int, now: Long) {
+        if (count < 2) return
+        samples.order(ByteOrder.nativeOrder())
+        var peak = 0
+        for (i in 0 until count - 1 step 2) peak = maxOf(peak, abs(samples.getShort(i).toInt()))
+        val current = if (peak == 0) -96.0 else 20.0 * log10(peak / 32768.0)
+        val previous = last
+        level = if (previous == Long.MIN_VALUE || now - previous >= 1_000_000_000L) current
+            else maxOf(current, level - (now - previous) * 24.0 / 1e9)
+        last = now
+    }
+
+    fun read(now: Long): Double? {
+        val stamp = last
+        return if (stamp != Long.MIN_VALUE && now - stamp < 1_000_000_000L) level else null
+    }
+}
 
 class AudioEncoder(private val frameProvider: AudioFrameProvider) {
+    private val peak = AudioPeak()
+    internal val peakDbfs get() = if (running.get()) peak.read(System.nanoTime()) else null
     internal var movie: MovieRecorder? = null
     private val tag = "AudioEncoder"
     private var encoder: MediaCodec? = null
@@ -74,6 +103,7 @@ class AudioEncoder(private val frameProvider: AudioFrameProvider) {
                         if (!running.get()) break
                         check(read >= 0) { "AudioRecord read failed ($read)" }
                         val count = read
+                        peak.accept(inputBuffer, count, System.nanoTime())
                         val samples = count / 2 // 16-bit mono
                         val ptsUs = maxOf(lastPtsUs + 1, captureTimeUs(ar, framesRead, samples, sampleRate))
                         lastPtsUs = ptsUs

@@ -1,4 +1,6 @@
 import AVFoundation
+import CryptoKit
+import Darwin
 import Foundation
 
 enum MovieSegment: String, CaseIterable {
@@ -103,6 +105,224 @@ struct MovieFolder {
     }
 }
 
+// Only successfully closed, validated segments enter this catalog. Never
+// enumerate a user's directory or accept a path supplied by a controller.
+final class MovieLibrary {
+    private struct Entry: Codable {
+        let id: String
+        let takeID: String
+        let part: Int
+        let name: String
+        let bytes: Int64
+        let durationMs: Int64
+        let bookmark: Data?
+        let inode: UInt64
+        let seconds: Int64
+        let nanos: Int64
+        var sha256 = ""
+
+        var json: [String: Any] {
+            ["id": id, "takeID": takeID, "part": part, "name": name, "bytes": bytes,
+             "durationMs": durationMs, "sha256": sha256]
+        }
+
+        func matches(_ info: stat) -> Bool {
+            info.st_size == bytes && info.st_ino == inode &&
+                info.st_mtimespec.tv_sec == seconds && info.st_mtimespec.tv_nsec == nanos
+        }
+    }
+
+    typealias OpenFile = (FileHandle, Int64, () -> Void)
+    static let shared = MovieLibrary(directory: FileManager.default.urls(for: .applicationSupportDirectory,
+                                                                        in: .userDomainMask)[0])
+    static func list() -> [[String: Any]] { shared.snapshot() }
+    static func open(_ id: String) -> OpenFile? { shared.file(id) }
+
+    private let index: URL
+    private let localDirectory: URL?
+    private let lock = NSLock()
+    private let work = DispatchQueue(label: "camera.files.hash", qos: .utility)
+    private let persistence = NSLock()
+    private var entries: [Entry] = []
+    private var hashing = false
+    private var recording = false
+
+    init(directory: URL, localDirectory: URL? = nil) {
+        self.localDirectory = localDirectory
+        index = directory.appendingPathComponent("recorded-segments.json")
+        if let data = try? Data(contentsOf: index),
+           let stored = try? JSONDecoder().decode([Entry].self, from: data) { entries = stored }
+    }
+
+    func setRecording(_ active: Bool) {
+        lock.lock()
+        recording = active
+        lock.unlock()
+    }
+
+    // Writer and digest queues can update independently. Never hold the
+    // recording-state lock during file I/O or JSON encoding.
+    private func save() {
+        persistence.lock(); defer { persistence.unlock() }
+        lock.lock()
+        let copy = entries
+        lock.unlock()
+        do {
+            try FileManager.default.createDirectory(at: index.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try JSONEncoder().encode(copy).write(to: index, options: .atomic)
+        } catch {
+            // A catalog error must never turn a valid video into a failed take.
+            print("[MovieLibrary] Index unavailable: \(error.localizedDescription)")
+        }
+    }
+
+    private static func descriptor(_ url: URL) -> (FileHandle, stat)? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
+            Darwin.close(fd)
+            return nil
+        }
+        return (FileHandle(fileDescriptor: fd, closeOnDealloc: true), info)
+    }
+
+    // Called on the movie writer queue, with the destination scope still open.
+    func add(_ url: URL, folder: MovieFolder, takeID: String, part: Int, bytes: Int64, duration: Double) {
+        guard url.pathExtension == "mp4", bytes > 0, duration.isFinite, duration > 0,
+              let (handle, info) = Self.descriptor(url) else { return }
+        defer { try? handle.close() }
+        guard info.st_size == bytes else { return }
+        let entry = Entry(id: UUID().uuidString, takeID: takeID, part: part, name: url.lastPathComponent,
+                          bytes: bytes, durationMs: Int64((duration * 1000).rounded()), bookmark: folder.bookmark,
+                          inode: info.st_ino, seconds: Int64(info.st_mtimespec.tv_sec),
+                          nanos: Int64(info.st_mtimespec.tv_nsec))
+        lock.lock()
+        entries.insert(entry, at: 0)
+        lock.unlock()
+        save()
+    }
+
+    func snapshot() -> [[String: Any]] {
+        lock.lock()
+        let copy = entries
+        let pending = !recording && !hashing ? copy.filter { $0.sha256.isEmpty } : []
+        if !pending.isEmpty { hashing = true }
+        lock.unlock()
+        if !pending.isEmpty {
+            work.async {
+                for entry in pending {
+                    if !self.canHash { break }
+                    self.digest(entry.id)
+                }
+                self.lock.lock()
+                self.hashing = false
+                self.lock.unlock()
+            }
+        }
+        return copy.map(\.json)
+    }
+
+    private var canHash: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !recording
+    }
+
+    private func digest(_ id: String) {
+        guard let (handle, bytes, release) = file(id) else { return }
+        defer { release() }
+        var hash = SHA256(), remaining = bytes
+        while remaining > 0 {
+            guard canHash, let data = try? handle.read(upToCount: Int(min(remaining, 256 * 1024))),
+                  !data.isEmpty else { return }
+            hash.update(data: data)
+            remaining -= Int64(data.count)
+        }
+        let hex = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        var info = stat()
+        guard fstat(handle.fileDescriptor, &info) == 0 else { return }
+        lock.lock()
+        guard !recording, let position = entries.firstIndex(where: { $0.id == id }),
+              entries[position].matches(info) else { lock.unlock(); return }
+        entries[position].sha256 = hex
+        lock.unlock()
+        save()
+    }
+
+    func file(_ id: String) -> OpenFile? {
+        guard UUID(uuidString: id) != nil else { return nil }
+        lock.lock()
+        let item = entries.first { $0.id.caseInsensitiveCompare(id) == .orderedSame }
+        lock.unlock()
+        guard let item, !item.name.contains("/"), item.name.hasSuffix(".mp4") else { return nil }
+        let folder = MovieFolder(bookmark: item.bookmark, name: "", localDirectory: localDirectory)
+        guard let directory = try? folder.open() else { return nil }
+        let release = { if item.bookmark != nil { directory.stopAccessingSecurityScopedResource() } }
+        guard let (handle, info) = Self.descriptor(directory.appendingPathComponent(item.name)) else {
+            release()
+            return nil
+        }
+        guard item.matches(info) else {
+            try? handle.close()
+            release()
+            return nil
+        }
+        return (handle, item.bytes, {
+            try? handle.close()
+            release()
+        })
+    }
+}
+
+// The capture route delivers linear PCM. Cut at the first sample on or
+// after the next IDR, retaining both sides even when callbacks arrive out of order.
+enum MovieAudio {
+    static func end(_ sample: CMSampleBuffer) -> CMTime {
+        if sample.duration.isNumeric && sample.duration > .zero {
+            return sample.presentationTimeStamp + sample.duration
+        }
+        guard let description = sample.formatDescription,
+              let rate = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee.mSampleRate,
+              rate > 0 else { return sample.presentationTimeStamp }
+        return sample.presentationTimeStamp + CMTime(value: Int64(sample.numSamples), timescale: CMTimeScale(rate.rounded()))
+    }
+
+    static func split(_ sample: CMSampleBuffer, at cut: CMTime) throws -> (CMSampleBuffer?, CMSampleBuffer?) {
+        guard let description = sample.formatDescription,
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description),
+              let format = AVAudioFormat(streamDescription: asbd), format.sampleRate > 0 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let rate = CMTimeScale(format.sampleRate.rounded())
+        let offset = CMTimeConvertScale(cut - sample.presentationTimeStamp, timescale: rate,
+                                        method: .roundTowardPositiveInfinity).value
+        if offset <= 0 { return (nil, sample) }
+        if offset >= sample.numSamples { return (sample, nil) }
+
+        func slice(_ start: Int, _ count: Int) throws -> CMSampleBuffer {
+            guard let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            pcm.frameLength = AVAudioFrameCount(count)
+            let stamp = sample.presentationTimeStamp + CMTime(value: Int64(start), timescale: rate)
+            var result: CMSampleBuffer?
+            guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: Int32(start), frameCount: Int32(count),
+                                                               into: pcm.mutableAudioBufferList) == noErr,
+                  CMAudioSampleBufferCreateWithPacketDescriptions(
+                    allocator: nil, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil,
+                    formatDescription: description, sampleCount: count, presentationTimeStamp: stamp,
+                    packetDescriptions: nil, sampleBufferOut: &result) == noErr,
+                  let result, CMSampleBufferSetDataBufferFromAudioBufferList(
+                    result, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
+                    flags: 0, bufferList: pcm.audioBufferList) == noErr else { throw CocoaError(.fileReadCorruptFile) }
+            return result
+        }
+        let n = Int(offset)
+        return try (slice(0, n), slice(n, sample.numSamples - n))
+    }
+}
+
 /// Serial disk I/O with a bounded backlog. Capture and VT callbacks never wait for storage.
 final class MovieRecorder {
     private let queue = DispatchQueue(label: "camera.movie", qos: .userInitiated)
@@ -115,9 +335,26 @@ final class MovieRecorder {
         defer { lock.unlock() }
         return (frameCount, videoBytes)
     }
+    private let maxBytes = 12 * 1024 * 1024
+    private let maxBuffers = 180
     private var pending = 0
     private var buffers = 0
+    var underPressure: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return pending >= maxBytes / 2 || buffers >= maxBuffers / 2
+    }
     private var failure: String?
+    private struct Packet {
+        var sample: CMSampleBuffer
+        let key: Bool
+        let size: Int
+    }
+    // Owned by the disk queue. Both lists count toward the existing backlog cap.
+    private var pendingVideo = [Packet]()
+    private var pendingAudio = [Packet]()
+    private var receivedAudio = false
+    private var wroteAudio = false
+    private let library: MovieLibrary?
     private let audio: Bool
     private let folder: MovieFolder
     private var directory: URL?
@@ -133,17 +370,25 @@ final class MovieRecorder {
     private let prefix: String
     private let segment: MovieSegment
     private let stats: TakeStats
-    private let hostTime: (CMTime) -> Double
+    private var scheduledClock: CMClock?
+    private func hostTime(_ pts: CMTime, from clock: CMClock?) -> Double {
+        guard let clock else { return pts.seconds * 1000 }
+        let mapped = CMSyncConvertTime(pts, from: clock, to: CMClockGetHostTimeClock())
+        return (mapped.isNumeric ? mapped.seconds : pts.seconds) * 1000
+    }
     private var firstRequest = true
     private var eligibleUs: Int64 = .max
 
     // Capture queue. Warm up capture and encoder configuration before the common start.
-    func admit(_ pts: CMTime, sync: () -> Void) -> Bool {
+    func admit(_ pts: CMTime, clock: CMClock? = nil, sync: () -> Void) -> Bool {
         guard firstRequest, let plan = stats.plan else { return true }
-        let untilStart = plan.deadline - hostTime(pts)
+        let untilStart = plan.deadline - hostTime(pts, from: clock)
         // Pay first-use hardware costs before the requested frame, not on it.
         if untilStart > 0 { return untilStart <= 500 }
         lock.lock()
+        // The recorder owns a fixed audio/video graph. Freeze its source
+        // clock before the first accepted video packet enters the disk queue.
+        scheduledClock = clock
         eligibleUs = Int64(pts.seconds * 1e6)
         lock.unlock()
         firstRequest = false
@@ -154,13 +399,13 @@ final class MovieRecorder {
     private let onFailure: (String) -> Void
 
     init(folder: MovieFolder, audio: Bool, segment: MovieSegment,
-         stats: TakeStats = TakeStats(), hostTime: @escaping (CMTime) -> Double = { $0.seconds * 1000 },
+         stats: TakeStats = TakeStats(), library: MovieLibrary? = nil,
          onStart: @escaping (String) -> Void, onFailure: @escaping (String) -> Void) {
         self.folder = folder
         self.audio = audio
         self.segment = segment
         self.stats = stats
-        self.hostTime = hostTime
+        self.library = library
         self.onStart = onStart
         self.onFailure = onFailure
         let date = DateFormatter()
@@ -169,7 +414,7 @@ final class MovieRecorder {
         prefix = "RTSP_\(date.string(from: Date()))_\(UUID().uuidString.prefix(6))"
     }
 
-    private func fail(_ message: String) {
+    func fail(_ message: String) {
         lock.lock()
         let first = failure == nil
         if first { failure = message }
@@ -185,9 +430,11 @@ final class MovieRecorder {
             lock.unlock()
             return
         }
-        guard buffers < 180, size <= 12 * 1024 * 1024 - pending else {
+        if !video { receivedAudio = true }
+        guard buffers < maxBuffers, size <= maxBytes - pending else {
+            let noMic = audio && !receivedAudio
             lock.unlock()
-            fail("disk_slow")
+            fail(noMic ? "audio_failed" : "disk_slow")
             return
         }
         pending += size
@@ -196,16 +443,59 @@ final class MovieRecorder {
             self.lock.lock()
             let ok = self.failure == nil
             self.lock.unlock()
-            if ok {
-                do { try self.append(sample, video: video, key: key) }
-                catch { self.fail("disk_error") }
+            guard ok else { return }
+            let packet = Packet(sample: sample, key: key, size: size)
+            if video {
+                self.pendingVideo.append(packet)
+            } else {
+                self.pendingAudio.append(packet)
             }
-            self.lock.lock()
-            self.pending -= size
-            self.buffers -= 1
-            self.lock.unlock()
+            do { try self.drain(final: false) } catch { self.fail("disk_error") }
         }
         lock.unlock()
+    }
+
+    private func release(_ packet: Packet) {
+        lock.lock()
+        pending -= packet.size
+        buffers -= 1
+        lock.unlock()
+    }
+
+    private func drain(final: Bool) throws {
+        // A scheduled take can spend seconds waiting for its first IDR.
+        // Retain only a short PCM lead during that pre-roll.
+        if writer == nil && pendingVideo.isEmpty, let newest = pendingAudio.last {
+            let floor = newest.sample.presentationTimeStamp - CMTime(value: 1, timescale: 4)
+            while let first = pendingAudio.first, MovieAudio.end(first.sample) < floor {
+                release(pendingAudio.removeFirst())
+            }
+        }
+        while let packet = pendingVideo.first {
+            let stamp = packet.sample.presentationTimeStamp
+            if audio && !final {
+                guard let last = pendingAudio.last, MovieAudio.end(last.sample) >= stamp else { return }
+            }
+            let boundary = packet.key && (writer == nil || segment.shouldSplit(elapsed: stamp - origin, bytes: bytes))
+            try flushAudio(before: stamp, split: boundary)
+            try append(packet.sample, video: true, key: packet.key)
+            release(pendingVideo.removeFirst())
+        }
+        if final { try flushAudio(before: nil, split: false) }
+    }
+
+    private func flushAudio(before stamp: CMTime?, split: Bool) throws {
+        while let packet = pendingAudio.first {
+            if let stamp, MovieAudio.end(packet.sample) > stamp {
+                guard split, packet.sample.presentationTimeStamp < stamp else { break }
+                let (head, tail) = try MovieAudio.split(packet.sample, at: stamp)
+                if let head { try append(head, video: false, key: false) }
+                if let tail { pendingAudio[0].sample = tail; break }
+            } else {
+                try append(packet.sample, video: false, key: false)
+            }
+            release(pendingAudio.removeFirst())
+        }
     }
 
     private func begin(_ sample: CMSampleBuffer, stamp: Double) throws {
@@ -243,7 +533,7 @@ final class MovieRecorder {
     }
 
     private func append(_ sample: CMSampleBuffer, video: Bool, key: Bool) throws {
-        let stamp = video ? hostTime(sample.presentationTimeStamp) : 0
+        let stamp = video ? hostTime(sample.presentationTimeStamp, from: scheduledClock) : 0
         if video && key && writer != nil && segment.shouldSplit(elapsed: sample.presentationTimeStamp - origin, bytes: bytes) {
             try closePart(at: sample.presentationTimeStamp)
         }
@@ -258,6 +548,7 @@ final class MovieRecorder {
         }
         guard input.isReadyForMoreMediaData, input.append(sample) else { throw CocoaError(.fileWriteUnknown) }
         if video { stats.append(stamp, newPart: bytes == 0) }
+        else { wroteAudio = true }
         if bytes == 0 { onStart(lastName) }
         if video {
             // Audio here is uncompressed PCM. Count only encoded video toward the size target.
@@ -291,6 +582,8 @@ final class MovieRecorder {
         guard seconds.isFinite && seconds > 0, !asset.tracks(withMediaType: .video).isEmpty else {
             throw CocoaError(.fileReadCorruptFile)
         }
+        library?.add(file.outputURL, folder: folder, takeID: stats.takeID, part: part,
+                     bytes: Int64(size), duration: seconds)
         savedBytes += Int64(size)
         savedDuration += seconds
     }
@@ -298,8 +591,13 @@ final class MovieRecorder {
     func finish(_ done: @escaping (String?, String, Int64, Double) -> Void) {
         lock.lock()
         accepting = false
+        let drain = failure == nil
         lock.unlock()
         queue.async {
+            if drain {
+                do { try self.drain(final: true) } catch { self.fail("disk_error") }
+            }
+            if self.audio && !self.wroteAudio && !self.lastName.isEmpty { self.fail("audio_failed") }
             do { try self.closePart() } catch { self.fail("disk_error") }
             if self.lastName.isEmpty { self.fail("disk_empty") }
             if self.folder.bookmark != nil { self.directory?.stopAccessingSecurityScopedResource() }

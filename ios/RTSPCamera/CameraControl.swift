@@ -2,7 +2,7 @@ import Foundation
 
 /// One change per request. A lens change restores its own saved controls asynchronously.
 enum CameraCommand: Equatable {
-    case recording(Bool?), segment(MovieSegment)
+    case recording(Bool?), segment(MovieSegment), stopTake(String), preflight
     case director(Data?), viewfinder(Bool)
     case stream(StreamUpdate?)
     case orientation(CaptureOrientation)
@@ -30,8 +30,15 @@ enum CameraCommand: Equatable {
 
     static func parseRecording(_ data: Data) -> CameraCommand? {
         guard let text = String(data: data, encoding: .utf8),
-              singleField.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if let id = json["takeID"] as? String {
+            guard json.count == 2, text.filter({ $0 == "," }).count == 1,
+                  id.range(of: #"\A[A-Za-z0-9_-]{1,40}\z"#, options: .regularExpression) != nil,
+                  let value = json["recording"] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID(),
+                  !value.boolValue else { return nil }
+            return .stopTake(id)
+        }
+        guard singleField.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil else { return nil }
         if let value = json["recording"] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() {
             return .recording(value.boolValue)
         }
@@ -126,6 +133,7 @@ struct CameraReply {
 /// A nil update reads the stream. A lifecycle change must be sent separately.
 struct StreamUpdate: Equatable {
     var streaming: Bool?
+    var previewEnabled: Bool?
     var resolution: String?
     var fps: Int?
     var bitrate: Int?
@@ -151,9 +159,11 @@ struct StreamUpdate: Equatable {
             guard pair.count == 2, seen.insert(pair[0]).inserted else { return nil }
             let value = pair[1]
             switch pair[0] {
-            case #""streaming""#, #""adaptiveBitrate""#:
+            case #""streaming""#, #""adaptiveBitrate""#, #""previewEnabled""#:
                 guard let flag = Bool(value) else { return nil }
-                if pair[0] == #""streaming""# { update.streaming = flag } else { update.adaptiveBitrate = flag }
+                if pair[0] == #""streaming""# { update.streaming = flag }
+                else if pair[0] == #""previewEnabled""# { update.previewEnabled = flag }
+                else { update.adaptiveBitrate = flag }
             case #""resolution""#:
                 guard value.range(of: #"\A"[0-9]+x[0-9]+"\z"#, options: .regularExpression) != nil else { return nil }
                 update.resolution = String(value.dropFirst().dropLast())
@@ -167,7 +177,7 @@ struct StreamUpdate: Equatable {
             default: return nil
             }
         }
-        guard !seen.isEmpty, update.streaming == nil || seen.count == 1 else { return nil }
+        guard !seen.isEmpty, (update.streaming == nil && update.previewEnabled == nil) || seen.count == 1 else { return nil }
         return update
     }
 }
@@ -211,19 +221,77 @@ import AVFoundation
 import UIKit
 
 extension StreamManager {
+    var captureFormatReady: Bool {
+        guard let lens = cameraManager.lenses.first(where: { $0.uniqueID == cameraManager.activeLensID }) else { return false }
+        return cameraManager.supportsStream(lens)
+    }
+
+    func preflight() -> [String: Any] {
+        let settings = SettingsManager.shared
+        let device = UIDevice.current
+        device.isBatteryMonitoringEnabled = true
+        let battery = Int((device.batteryLevel * 100).rounded())
+        let clock = SyncService.shared.status
+        let heat = ProcessInfo.processInfo.thermalState
+        var errors = [String](), warnings = [String]()
+        if UIApplication.shared.applicationState != .active || !cameraManager.isRunning ||
+            AVCaptureDevice.authorizationStatus(for: .video) != .authorized { errors.append("camera") }
+        if isServerRunning || isStopping || cameraManager.changingLens { errors.append("busy") }
+        if !captureFormatReady { errors.append("format") }
+        if settings.audioEnabled && AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
+            errors.append("microphone")
+        }
+        if recordToDisk && !movieFolderReady { errors.append("storage") }
+        if !recordToDisk && !settings.bindIP.isEmpty && !Utils.addresses().contains(where: { $0.ip == settings.bindIP }) {
+            errors.append("network")
+        }
+        if heat == .critical { errors.append("overheat") }
+        else if heat == .serious { warnings.append("hot") }
+        if (0...15).contains(battery) { warnings.append("lowBattery") }
+        if recordToDisk {
+            if movieSpace == nil { warnings.append("storageUnknown") }
+            if let free = movieSpace?.free, (1...2_000_000_000).contains(free) { warnings.append("lowStorage") }
+        }
+        if !["manual", "locked", "fair"].contains(clock.state) { warnings.append("clock") }
+        let streams = streamDiagnostics()
+        for key in ["main", "preview"] {
+            if let track = streams[key] as? [String: Any], track["playing"] as? Bool == true {
+                warnings.append(key + "Busy")
+            }
+        }
+        var status: [String: Any] = [
+            "cameraID": SyncService.shared.cameraID, "output": recordToDisk ? "file" : "rtsp",
+            "ready": errors.isEmpty, "errors": errors, "warnings": warnings, "battery": battery,
+            "charging": device.batteryState == .charging || device.batteryState == .full,
+            "heat": heat.rawValue, "clockState": clock.state
+        ]
+        if let estimate = clock.estimateMS, estimate.isFinite { status["estimateMS"] = estimate }
+        if let space = movieSpace {
+            status["freeBytes"] = space.free
+            let rate = (writeMbps ?? 0) > 0 ? (writeMbps ?? 0) : Double(settings.recordingBitrate)
+            status["remainingSeconds"] = Int64(Double(space.free) / 125_000 / max(0.1, rate))
+        }
+        if let writeMbps { status["writeMbps"] = writeMbps }
+        if let audioPeakDb { status["audioPeakDb"] = audioPeakDb }
+        return status
+    }
+
     private func controlRecording(_ enabled: Bool?, foreground: Bool) -> CameraReply {
         let folder = MovieFolder.current
-        let ready = foreground && movieFolderReady && !isServerRunning && !isStopping && !cameraManager.changingLens && cameraManager.isRunning &&
+        let ready = foreground && movieFolderReady && captureFormatReady && ProcessInfo.processInfo.thermalState != .critical &&
+            !isServerRunning && !isStopping && !cameraManager.changingLens && cameraManager.isRunning &&
             (!SettingsManager.shared.audioEnabled || AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
         guard let enabled else {
             var status: [String: Any] = [
                 "cameraID": SyncService.shared.cameraID, "ready": ready, "recording": recording && !movieName.isEmpty,
                 "starting": recording && movieName.isEmpty, "stopping": finishingMovie,
                 "destination": folder.bookmark == nil ? "phone" : "folder", "folder": folder.name,
-                "segment": MovieSegment.current.rawValue, "part": moviePart,
+                "takeID": takeStats.takeID, "segment": MovieSegment.current.rawValue, "part": moviePart,
                 "file": movieName, "seconds": movieSeconds, "error": movieError,
                 "savedBytes": movieBytes, "durationMs": Int((movieDuration * 1000).rounded())
             ]
+            if let writeMbps { status["writeMbps"] = writeMbps }
+            if let audioPeakDb { status["audioPeakDb"] = audioPeakDb }
             // Keep the last take's receipt separate from current drive availability.
             status.merge(CameraCommand.recordingAccess(foreground: foreground, storage: movieStorage)) { _, new in new }
             guard let body = try? JSONSerialization.data(withJSONObject: status) else { return .busy }
@@ -270,6 +338,7 @@ extension StreamManager {
                 "bitrate": s.bitrate, "gop": s.gop, "adaptiveBitrate": s.adaptiveBitrate,
                 "mode": s.streamMode.rawValue, "formats": formats
             ]
+            status.merge(streamDiagnostics()) { _, new in new }
             status.merge(RecordingRate.fields(s.maxRecordingBitrate)) { _, new in new }
             guard let body = try? JSONSerialization.data(withJSONObject: status) else { return .busy }
             return CameraReply(code: "200 OK", body: body)
@@ -277,6 +346,15 @@ extension StreamManager {
 
         if recording { return .busy }
         let ok = CameraReply(code: "200 OK")
+        if let enabled = patch.previewEnabled {
+            guard !isServerRunning, !isStopping else { return .busy }
+            if enabled {
+                guard #available(iOS 17.4, *), RTSPMount.distinct(s.rtspPath, s.previewPath) else { return .unsupported }
+            }
+            s.remotePreviewEnabled = enabled
+            remoteSettingsRevision &+= 1
+            return ok
+        }
         if patch.streaming == false {
             if isStopping { return .accepted }
             guard isServerRunning else { return ok }
@@ -339,6 +417,14 @@ extension StreamManager {
         guard UserDefaults.standard.string(forKey: "cameraRole") == "camera" else { return .busy }
         let foreground = UIApplication.shared.applicationState == .active
         guard foreground || !command.requiresForeground else { return .busy }
+        if case .preflight = command {
+            guard let data = try? JSONSerialization.data(withJSONObject: preflight()) else { return .busy }
+            return CameraReply(code: "200 OK", body: data)
+        }
+        if case .stopTake(let id) = command {
+            guard id == takeStats.takeID else { return .busy }
+            return controlRecording(false, foreground: foreground)
+        }
         if case .director(let body) = command { return director(body) }
         if case .viewfinder(let small) = command {
             return CameraReply(code: "200 OK", body: finder.read(small: small))
@@ -415,7 +501,7 @@ extension StreamManager {
             return .unsupported
         }
         switch command {
-        case .capabilities, .snapshot, .stream, .recording, .segment, .director, .viewfinder: return .busy
+        case .capabilities, .snapshot, .stream, .recording, .stopTake, .preflight, .segment, .director, .viewfinder: return .busy
         case .lens(let id):
             guard let lens = camera.lenses.first(where: { $0.uniqueID == id }), selectable(lens) else {
                 return .unsupported

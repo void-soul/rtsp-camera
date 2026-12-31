@@ -119,8 +119,13 @@ struct ConsoleClient {
             probes.append(.init(before: before, camera: remote, after: ConsoleClock.now))
         }
         if recording {
+            let format = try await request("stream")
             guard try await request("recording")["ready"] as? Bool == true,
-                  try await request("stream")["output"] as? String == "file" else { throw ConsoleError.unavailable }
+                  format["output"] as? String == "file" else { throw ConsoleError.unavailable }
+            if format["main"] != nil {
+                let check = try await request("preflight")
+                guard check["cameraID"] as? String == identity, check["ready"] as? Bool == true else { throw ConsoleError.unavailable }
+            }
         }
         return try ConsoleClock(probes)
     }

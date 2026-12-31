@@ -153,6 +153,7 @@ struct ConsoleLenses {
     @Published private(set) var stopReceipt: StopReceipt?
     private var diskRevision = 0
     private var needsFile = false
+    private var stoppingTake = ""
     var active: Bool { disk.flag("starting") || disk.flag("recording") }
     var ready: Bool { problem.isEmpty && disk.flag("ready") && format.string("output") == "file" }
     var rtsp: Bool { format.string("output") == "rtsp" }
@@ -180,6 +181,7 @@ struct ConsoleLenses {
     }
 
     func stop() async -> StopReceipt {
+        stoppingTake = disk.string("takeID")
         needsFile = disk.flag("recording") || disk.flag("stopping")
         stopReceipt = .pending
         changed()
@@ -188,11 +190,14 @@ struct ConsoleLenses {
             guard !identity.isEmpty else { throw ConsoleError.identity }
             _ = try await client.verify(identity)
             // Never replay a stop after a timeout: a new take may already be running.
-            try await client.request("recording", ["recording": false])
+            var body: ConsoleJSON = ["recording": false]
+            if !stoppingTake.isEmpty { body["takeID"] = stoppingTake }
+            try await client.request("recording", body)
             let deadline = ConsoleClock.now + 6500
             while ConsoleClock.now < deadline {
                 do {
                     let snapshot = try await client.request("recording")
+                    guard stoppingTake.isEmpty || snapshot.string("takeID") == stoppingTake else { break }
                     try Task.checkCancellation()
                     let receipt = StopReceipt.check(snapshot, identity: identity, needsFile: needsFile)
                     if receipt == .failed { break }
@@ -273,7 +278,7 @@ struct ConsoleLenses {
                     if revision == diskRevision {
                         disk = s
                         // A slow disk or a lost response may resolve on a later poll.
-                        if stopReceipt == .failed {
+                        if stopReceipt == .failed && (stoppingTake.isEmpty || s.string("takeID") == stoppingTake) {
                             let late = StopReceipt.check(s, identity: identity, needsFile: needsFile)
                             if late == .saved || late == .stopped { stopReceipt = late }
                         }

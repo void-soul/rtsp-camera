@@ -45,8 +45,9 @@ internal fun <T : Any> cameraOutputOptions(
  * surfaces just because a console starts or stops polling. */
 internal fun reserveFinderSurface(
     encoderBound: Boolean, screen: Boolean, recording: Boolean, uhd60: Boolean,
-    wanted: Boolean, width: Int
+    wanted: Boolean, width: Int, directRecordingPreview: Boolean = false
 ): Boolean {
+    if (directRecordingPreview && recording && encoderBound) return true
     if (!useAnalysisForFinder(encoderBound, recording, uhd60)) return false
     // A spare surface supports late viewers without a decoder at up to 1080p.
     // Leave higher-resolution recordings alone unless a viewer is already active.
@@ -146,6 +147,16 @@ class CameraManager(
     val currentFocusDistance get() = controls.focus ?: 0f
     val currentWbMode get() = controls.wb
     val currentEffectMode get() = controls.effect
+    val aeLockSupported get() = lockAvailable(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE)
+    val awbLockSupported get() = lockAvailable(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE)
+    var aeLocked = false
+    var awbLocked = false
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun lockAvailable(key: CameraCharacteristics.Key<Boolean>): Boolean {
+        val info = camera?.cameraInfo ?: return false
+        return runCatching { Camera2CameraInfo.from(info).getCameraCharacteristic(key) == true }.getOrDefault(false)
+    }
 
     private var dirty = false
     private val saveDial = Runnable { flushControls() }
@@ -216,9 +227,12 @@ class CameraManager(
     // A surface can span several preview/encoder rebinds. Release only after the last use.
     private val users = mutableMapOf<Surface, Int>()
     private val retired = mutableSetOf<Surface>()
+    internal fun ownsInput(surface: Surface) = surface in users
 
     private var relay: VideoRelay? = null
     private var remote: VideoRelay.Output? = null
+    @Volatile private var recordingPreview: H264Encoder? = null
+    private fun vendorRelay(width: Int) = !settingsManager.hdr && Build.DEVICE == "miro" && width <= 1920
 
     fun retire(surface: Surface) {
         if (relay?.primary === surface) {
@@ -264,7 +278,7 @@ class CameraManager(
         // codec on REDMI K80 Pro (miro). Keep direct single-output UHD when aligned.
         val needsRelay = relay != null || degrees != 0 ||
             (settingsManager.previewStreamEnabled && streamManager?.recording != true) ||
-            (!settingsManager.hdr && Build.DEVICE == "miro" && size.width <= 1920)
+            vendorRelay(size.width)
         if (!needsRelay) {
             provideInput(request, generation, surface, surface)
             return
@@ -399,11 +413,14 @@ class CameraManager(
     // capture results even if the only output is the standby viewfinder.
     private fun updateFinderAnalysis(wanted: Boolean) {
         val analysis = ownedCases.firstOrNull { it is ImageAnalysis } as? ImageAnalysis ?: return
-        val needed = wanted || (changingLens && ownedCases.size == 1)
+        val needed = wanted || recordingPreview != null || (changingLens && ownedCases.size == 1)
         if (needed && activeAnalysis == null) {
             activeAnalysis = analysis
             analysis.setAnalyzer(cameraExecutor) { image ->
-                if (activeAnalysis === analysis) finder.analyzer.analyze(image) else image.close()
+                if (activeAnalysis === analysis) {
+                    recordingPreview?.offerPreview(image)
+                    finder.analyzer.analyze(image) // closes the shared ImageProxy
+                } else image.close()
             }
         } else if (!needed && activeAnalysis != null) {
             analysis.clearAnalyzer()
@@ -496,7 +513,9 @@ class CameraManager(
         val reserve = reserveFinderSurface(
             encoderBound = encoderPreview != null, screen = screenPreview != null,
             recording = streamManager?.recording == true, uhd60 = isUhd60Recording(),
-            wanted = wanted || (changingLens && encoderPreview == null), width = targetSize.width)
+            wanted = wanted || (changingLens && encoderPreview == null), width = targetSize.width,
+            directRecordingPreview = settingsManager.previewStreamEnabled && relay == null &&
+                rotation == Surface.ROTATION_90 && !vendorRelay(targetSize.width))
         val remote = if (reserve) {
             // With local preview off this may be the only bound use case.
             // Its capture results must still confirm a remote lens switch.
@@ -511,8 +530,9 @@ class CameraManager(
             return
         }
 
-        // An unused YUV output must not displace the local recording monitor.
-        for (candidate in cameraOutputOptions(encoderPreview, screenPreview, remote, preferRemote = wanted)) {
+        // An optional recording preview must not displace the local monitor.
+        val preferRemote = wanted && !(streamManager?.recording == true && settingsManager.previewStreamEnabled)
+        for (candidate in cameraOutputOptions(encoderPreview, screenPreview, remote, preferRemote = preferRemote)) {
             try {
                 ownedCases = candidate.toTypedArray()
                 updateFinderAnalysis(wanted)
@@ -558,27 +578,46 @@ class CameraManager(
         try { cameraProvider?.let { releaseUseCases(it) } } catch (e: Exception) { Log.w("CameraManager", "unbind failed", e) }
     }
 
-    fun addRemotePreview(provide: (Int, Int) -> Surface?, failed: () -> Unit) {
-        val (width, height) = outputSize.scaled(640)
-        val surface = provide(width, height) ?: return failed()
+    internal val previewSize get() = outputSize.scaled(640)
+    internal val previewNeedsYuv get() = streamManager?.recording == true && relay == null
+    internal val previewSupported get() = !previewNeedsYuv || ownedCases.any { it is ImageAnalysis }
+
+    internal fun addRemotePreview(encoder: H264Encoder, failed: () -> Unit) {
+        if (encoder.imageInput) {
+            if (!previewSupported) return failed()
+            recordingPreview = encoder
+            updateFinderAnalysis(finderWanted)
+            return
+        }
+        val (width, height) = previewSize
+        val surface = encoder.getInputSurface() ?: return failed()
         val output = VideoRelay.Output(surface, width, height) {
             activity.runOnUiThread { if (remote?.surface === surface) failed() }
         }
         remote = output
         relay?.setPreview(output)
-        if (!encoderInputEnabled) {
+        if (!encoderInputEnabled && streamManager?.recording != true) {
             encoderInputEnabled = true
             bindCameraUseCases()
         }
     }
 
     fun removeRemotePreview() {
+        if (recordingPreview != null) {
+            recordingPreview = null
+            updateFinderAnalysis(finderWanted)
+            return
+        }
         remote = null
         relay?.setPreview(null)
     }
 
     private fun useLens(lens: CameraLens) {
         flushControls()
+        if (selectedLens != lens) {
+            aeLocked = false
+            awbLocked = false
+        }
         selectedLens = lens
         settingsManager.useImageLens(lens)
         controls = lenses.getOrPut(lens.key) { LensControls(settingsManager.loadControls(lens)) }
@@ -830,6 +869,8 @@ class CameraManager(
             val caps = camCaps ?: return
             val sm = settingsManager
             val speed = sm.shutter
+            if (aeLockSupported) b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, aeLocked)
+            if (awbLockSupported) b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, awbLocked)
             if (sm.antiBanding in caps.antiBanding) {
                 b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, sm.antiBanding)
             }

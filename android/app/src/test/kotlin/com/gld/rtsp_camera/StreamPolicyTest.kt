@@ -4,6 +4,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class StreamPolicyTest {
+    @Test fun backgroundDisconnectStillPutsInputToSleep() {
+        val watchdog = VideoWatchdog().apply { primed = true }
+        fun tick(active: Boolean) = watchdog.tick(false, false, false, true, inputEnabled = active)
+        assertEquals(VideoWatchdog.Action.WAIT, tick(true))
+        assertEquals(VideoWatchdog.Action.DETACH_INPUT, tick(true))
+        repeat(12) { assertEquals(VideoWatchdog.Action.WAIT, tick(false)) }
+    }
+
     @Test
     fun `automatic reconnects cannot postpone a stalled encoder indefinitely`() {
         for (period in 1..3) {

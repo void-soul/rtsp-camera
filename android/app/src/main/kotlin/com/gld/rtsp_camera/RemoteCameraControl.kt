@@ -8,13 +8,16 @@ import org.json.JSONObject
 internal sealed class CameraCommand {
     data class Director(val data: ByteArray? = null, val view: Boolean = false, val low: Boolean = false) : CameraCommand()
     object Capabilities : CameraCommand()
+    object Preflight : CameraCommand()
     object Snapshot : CameraCommand()
-    data class Recording(val enabled: Boolean? = null, val segment: MovieSegment? = null) : CameraCommand() {
+    data class Recording(val enabled: Boolean? = null, val segment: MovieSegment? = null, val takeID: String? = null) : CameraCommand() {
         companion object {
             private val field = Regex("""\s*\{\s*"recording"\s*:\s*(true|false)\s*\}\s*""")
+            private val stop = Regex("""\s*\{\s*(?:"recording"\s*:\s*false\s*,\s*"takeID"\s*:\s*"([A-Za-z0-9_-]{1,40})"|"takeID"\s*:\s*"([A-Za-z0-9_-]{1,40})"\s*,\s*"recording"\s*:\s*false)\s*\}\s*""")
             private val split = Regex("""\s*\{\s*"segment"\s*:\s*"([a-zA-Z0-9]+)"\s*\}\s*""")
             fun parse(data: ByteArray): Recording? {
                 val text = data.toString(Charsets.UTF_8)
+                stop.matchEntire(text)?.let { return Recording(false, takeID = it.groupValues[1] + it.groupValues[2]) }
                 field.matchEntire(text)?.let { return Recording(it.groupValues[1].toBooleanStrict()) }
                 val code = split.matchEntire(text)?.groupValues?.get(1) ?: return null
                 return Recording(segment = MovieSegment.parse(code) ?: return null)
@@ -87,6 +90,7 @@ internal class RemoteCameraControl(
 ) {
     fun handle(command: CameraCommand): CameraReply {
         if (command is CameraCommand.Director) return stream.director(command)
+        if (command == CameraCommand.Preflight) return stream.preflight()
         if (command == CameraCommand.Capabilities) return stream.capabilities()
         if (command is CameraCommand.Recording) return stream.controlRecording(command)
         if (command is CameraCommand.Stream) return stream.handle(command.update)
@@ -130,7 +134,7 @@ internal class RemoteCameraControl(
         if (!ready) return CameraReply.busy
         if (!command.inRange(caps.minZoom, caps.maxZoom)) return CameraReply.unsupported
         when (command) {
-            CameraCommand.Capabilities, CameraCommand.Snapshot, is CameraCommand.Stream, is CameraCommand.Recording, is CameraCommand.Director -> return CameraReply.busy
+            CameraCommand.Preflight, CameraCommand.Capabilities, CameraCommand.Snapshot, is CameraCommand.Stream, is CameraCommand.Recording, is CameraCommand.Director -> return CameraReply.busy
             is CameraCommand.Lens -> {
                 val target = camera.lensOptions.firstOrNull { it.key == command.id }
                     ?: return CameraReply.unsupported

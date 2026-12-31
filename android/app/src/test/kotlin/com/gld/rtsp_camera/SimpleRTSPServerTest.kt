@@ -61,8 +61,8 @@ class SimpleRTSPServerTest {
 
     @Before
     fun setUp() {
-        port = ServerSocket(0).use { it.localPort }
-        server = SimpleRTSPServer(port, "/live", H264FrameProvider(), AudioFrameProvider(), true, "h264", null, "CAM-1")
+        // Let the listener reserve its own ephemeral port on every restart.
+        server = SimpleRTSPServer(0, "/live", H264FrameProvider(), AudioFrameProvider(), true, "h264", "127.0.0.1", "CAM-1")
         server.onPacketLoss = { losses.add(it) }
         server.setSessionCallback { _, _, _, vS, aS, vR, aR, out, vCh, aCh ->
             listOf(vS, aS, vR, aR).forEach { it?.close() }
@@ -74,7 +74,8 @@ class SimpleRTSPServerTest {
     private fun startAndWait() {
         val bound = LinkedBlockingQueue<Int>()
         server.start { bound.add(it) }
-        assertEquals(port, bound.poll(5, TimeUnit.SECONDS))
+        port = bound.poll(5, TimeUnit.SECONDS) ?: error("RTSP listener did not bind")
+        assertTrue(port > 0)
     }
 
     @After
@@ -400,6 +401,92 @@ class SimpleRTSPServerTest {
     }
 
     @Test
+    fun tcpPauseAndResumeIsolateLateSenderCallbacks() {
+        val stops = LinkedBlockingQueue<Unit>()
+        val outputs = LinkedBlockingQueue<java.io.OutputStream>()
+        server.setStreamingCallbacks({}, { stops.add(Unit) }, {})
+        server.setSessionCallback { _, _, _, _, _, _, _, out, video, audio ->
+            outputs.add(out!!)
+            plays.add(Triple(true, video, audio))
+        }
+        val client = Client()
+        val tcp = "Transport: RTP/AVP/TCP;interleaved="
+        assertTrue(client.request("OPTIONS").second.getValue("public").contains("PAUSE"))
+        assertTrue(client.request("PAUSE").first.startsWith("455"))
+        client.request("SETUP", "/track0", tcp + "4-5")
+        client.request("SETUP", "/track1", tcp + "6-7")
+        val session = client.request("PLAY").second.getValue("session")
+        assertEquals(Triple(true,4,6), plays.poll(3,TimeUnit.SECONDS))
+        val failed = server.currentSessionDisconnect()
+        val oldOutput = outputs.remove()
+        assertEquals("200 OK", client.request("PAUSE").first)
+        assertEquals("paused", server.sessionState)
+        assertEquals("127.0.0.1", server.clientIP)
+        assertEquals("TCP", server.transport)
+        assertTrue(client.request("PAUSE").first.startsWith("455"))
+        assertEquals(Unit, stops.remove())
+        assertEquals(session, client.request("PLAY").second["session"])
+        assertEquals(Triple(true,4,6), plays.poll(3,TimeUnit.SECONDS))
+        oldOutput.write(byteArrayOf(1,2,3))
+        failed()
+        assertEquals("200 OK", client.request("GET_PARAMETER").first)
+        assertEquals("playing", server.sessionState)
+        assertEquals("200 OK", client.request("TEARDOWN").first)
+        assertEquals(Unit, stops.poll(3,TimeUnit.SECONDS))
+        assertEquals("idle", server.sessionState)
+        assertTrue(stops.isEmpty())
+    }
+
+    @Test
+    fun udpResumeMustKeepBothAdvertisedPortPairs() {
+        val handed = LinkedBlockingQueue<List<DatagramSocket>>()
+        server.setSessionCallback { _, _, _, v, a, vr, ar, _, _, _ -> handed.add(listOf(v!!, vr!!, a!!, ar!!)) }
+        val client = Client()
+        val udp = "Transport: RTP/AVP;client_port="
+        client.request("SETUP", "/track0", udp + "6100-6101")
+        client.request("SETUP", "/track1", udp + "6102-6103")
+        assertEquals("200 OK", client.request("PLAY").first)
+        val first = handed.poll(3,TimeUnit.SECONDS) ?: error("no UDP PLAY")
+        val ports = first.map { it.localPort }
+        assertEquals("UDP", server.transport)
+        assertEquals("200 OK", client.request("PAUSE").first)
+        assertTrue(first.all { it.isClosed })
+        DatagramSocket(ports[3]).use {
+            assertTrue(client.request("PLAY").first.startsWith("503"))
+            assertEquals("paused", server.sessionState)
+            assertTrue(handed.isEmpty())
+        }
+        assertEquals("200 OK", client.request("PLAY").first)
+        assertEquals(ports, handed.poll(3,TimeUnit.SECONDS)?.map { it.localPort })
+    }
+
+    @Test
+    fun recordingAllowsOnlyPreviewAndPausedViewerCanBeReplaced() {
+        server.stop()
+        val preview = SimpleRTSPServer(0, "/small", H264FrameProvider(), AudioFrameProvider(), false)
+        val stops = LinkedBlockingQueue<Unit>()
+        preview.setStreamingCallbacks({}, { stops.add(Unit) }, {})
+        server.available = false
+        server.addPreview(preview)
+        startAndWait()
+        assertTrue(Client().request("DESCRIBE").first.startsWith("503"))
+        fun play(): Client {
+            val client = Client("/small")
+            assertEquals("200 OK", client.request("SETUP", "/track0", "Transport: RTP/AVP/TCP").first)
+            assertEquals("200 OK", client.request("PLAY").first)
+            return client
+        }
+        val old = play()
+        assertEquals("200 OK", old.request("PAUSE").first)
+        assertEquals(Unit, stops.remove())
+        val next = play()
+        assertEquals("200 OK", next.request("GET_PARAMETER").first)
+        assertEquals("playing", preview.sessionState)
+        assertEquals("idle", server.sessionState)
+        assertTrue(stops.isEmpty())
+    }
+
+    @Test
     fun independentMountsKeepPrimaryPlaying() {
         server.stop()
         val preview = SimpleRTSPServer(port, "/small", H264FrameProvider(), AudioFrameProvider(), false)
@@ -417,6 +504,12 @@ class SimpleRTSPServerTest {
         assertTrue(Client("/unknown").request("OPTIONS").first.startsWith("404"))
         assertTrue(Client().request("OPTIONS").first.startsWith("453"))
         assertTrue(Client("/small").request("OPTIONS").first.startsWith("453"))
+        assertEquals("200 OK", main.request("PAUSE").first)
+        assertEquals("playing", preview.sessionState)
+        assertEquals("200 OK", main.request("PLAY").first)
+        assertEquals("200 OK", second.request("PAUSE").first)
+        assertEquals("playing", server.sessionState)
+        assertEquals("200 OK", second.request("PLAY").first)
         assertEquals("200 OK", second.request("GET_PARAMETER").first)
         preview.available = false
         preview.disconnectCurrentClient()

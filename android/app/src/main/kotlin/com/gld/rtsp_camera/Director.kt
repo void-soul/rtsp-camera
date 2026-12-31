@@ -98,6 +98,21 @@ internal class FinderPlane(private val data: ByteBuffer, private val rowStride: 
                left: Int, top: Int, rotation: Int) {
         val step = if (index == 0) 1 else 2
         val offset = if (index == 0) 0 else output.width * output.height + (2 - index)
+        sample(step, input, output, left, top, rotation) { x, y, value ->
+            nv21[offset + y * output.width + x * step] = value
+        }
+    }
+
+    fun copyTo(target: FinderPlane, index: Int, input: VideoSize, output: VideoSize,
+               left: Int, top: Int, rotation: Int) {
+        val offset = target.data.position()
+        sample(if (index == 0) 1 else 2, input, output, left, top, rotation) { x, y, value ->
+            target.data.put(offset + y * target.rowStride + x * target.pixelStride, value)
+        }
+    }
+
+    private inline fun sample(step: Int, input: VideoSize, output: VideoSize,
+                              left: Int, top: Int, rotation: Int, put: (Int, Int, Byte) -> Unit) {
         val width = input.width / step
         val height = input.height / step
         var start = data.position() + top / step * rowStride + left / step * pixelStride
@@ -131,57 +146,82 @@ internal class FinderPlane(private val data: ByteBuffer, private val rowStride: 
         for (y in 0 until h) {
             val base = start + y * sourceHeight / h * dy
             for (x in 0 until w) {
-                nv21[offset + y * output.width + x * step] = data[base + x * sourceWidth / w * dx]
+                put(x, y, data[base + x * sourceWidth / w * dx])
             }
         }
     }
 }
 
-// Keep at most the newest viewfinder sample. Reading the cache never rebinds CameraX.
-internal class DirectorFinder {
-    private data class Frame(val stamp: Double, val jpeg: String)
-    @Volatile private var latest = Frame(0.0,"")
-    @Volatile private var since = 0.0
+// Each size has its own demand and newest sample. Alternating two consoles must
+// not give a low-bandwidth viewer the other viewer's 640px JPEG.
+internal class FinderTier(val edge: Int, private val interval: Int) {
+    data class Frame(val stamp: Double, val jpeg: String)
+    @Volatile private var latest = Frame(0.0, "")
     @Volatile private var requested = Double.NEGATIVE_INFINITY
-    @Volatile private var low = true
+
+    fun read(now: Double): Frame {
+        requested = now
+        return latest
+    }
+    fun wanted(now: Double) = now - requested < 1200
+    fun due(now: Double, hot: Boolean) = wanted(now) && now - latest.stamp >= if (hot) 500 else interval
+    fun publish(stamp: Double, jpeg: String) {
+        if (stamp > latest.stamp) latest = Frame(stamp, jpeg)
+    }
+    fun clear(keepDemand: Boolean) {
+        if (!keepDemand) requested = Double.NEGATIVE_INFINITY
+        latest = Frame(0.0, "")
+    }
+}
+
+internal class DirectorFinder {
+    private val low = FinderTier(320, 190)
+    private val high = FinderTier(640, 63)
+    @Volatile private var since = 0.0
     @Volatile var hot = false
     private var lastReport = 0.0
     private var lastSent = 0.0
     private var sent = 0L
-    private val interval get() = if (hot) 500 else if (low) 190 else 63
     @Volatile private var suspendedUntil = 0.0
     fun suspendPreview() { suspendedUntil = ConsoleClock.now() + 15_000 }
     // A new orientation invalidates the old frames, but existing viewers still
     // want the next one. Leaving the foreground also expires their requests.
     @Synchronized fun clear(keepDemand: Boolean = false) {
         since = ConsoleClock.now()
-        if (!keepDemand) requested = Double.NEGATIVE_INFINITY
-        latest = Frame(0.0, "")
+        low.clear(keepDemand)
+        high.clear(keepDemand)
     }
 
     fun isCurrent(stamp: Double) = stamp >= since
-    fun wanted(now: Double) = now >= suspendedUntil && now - requested < 1200
-    fun due(now: Double) = wanted(now) && now - latest.stamp >= interval
+    fun wanted(now: Double) = now >= suspendedUntil && (low.wanted(now) || high.wanted(now))
+    fun due(now: Double) = now >= suspendedUntil && (low.due(now, hot) || high.due(now, hot))
 
-    @Synchronized private fun publish(stamp: Double, jpeg: String) {
-        if (stamp > latest.stamp && isCurrent(stamp) && wanted(ConsoleClock.now()))
-            latest = Frame(stamp, jpeg)
+    @Synchronized private fun publish(tier: FinderTier, stamp: Double, jpeg: String) {
+        val now = ConsoleClock.now()
+        if (isCurrent(stamp) && now >= suspendedUntil && tier.wanted(now)) tier.publish(stamp, jpeg)
+    }
+
+    private inline fun thumbnails(stamp: Double, render: (Int) -> String) {
+        val now = ConsoleClock.now()
+        if (now < suspendedUntil || !isCurrent(stamp)) return
+        if (low.due(now, hot)) publish(low, stamp, render(low.edge))
+        if (high.due(now, hot)) publish(high, stamp, render(high.edge))
     }
 
     fun decoded(image: android.media.Image, stamp: Double) {
         val planes = image.planes
         // Both RTSP mounts and MP4 carry upright pixels already.
-        val jpeg = compress(image.cropRect, 0) { i ->
-            val p = planes[i]
-            FinderPlane(p.buffer, p.rowStride, p.pixelStride)
+        thumbnails(stamp) { edge ->
+            compress(image.cropRect, 0, edge) { i ->
+                val p = planes[i]
+                FinderPlane(p.buffer, p.rowStride, p.pixelStride)
+            }
         }
-        publish(stamp, jpeg)
     }
 
     fun read(small: Boolean): CameraReply {
-        low = small
-        requested = ConsoleClock.now()
-        val frame = latest
+        val requested = ConsoleClock.now()
+        val frame = (if (small) low else high).read(requested)
         val fresh = isCurrent(frame.stamp) && requested - frame.stamp in 0.0..1000.0 &&
             frame.jpeg.isNotEmpty()
         if (fresh && lastSent != frame.stamp) {
@@ -202,22 +242,20 @@ internal class DirectorFinder {
 
     val analyzer = ImageAnalysis.Analyzer { image ->
         try {
-            val now = ConsoleClock.now()
-            if (due(now)) {
-                val jpeg = compress(image.cropRect, image.imageInfo.rotationDegrees) { i ->
+            thumbnails(ConsoleClock.now()) { edge ->
+                compress(image.cropRect, image.imageInfo.rotationDegrees, edge) { i ->
                     val p = image.planes[i]
                     FinderPlane(p.buffer, p.rowStride, p.pixelStride)
                 }
-                publish(now, jpeg)
             }
         } catch (_: Exception) {
             // Losing a thumbnail should never stop the encoder.
         } finally { image.close() }
     }
 
-    private inline fun compress(crop: Rect, rotation: Int, read: (Int) -> FinderPlane): String {
+    private inline fun compress(crop: Rect, rotation: Int, edge: Int, read: (Int) -> FinderPlane): String {
         val input = VideoSize(crop.width(), crop.height())
-        val output = input.rotated(rotation).scaled(if (low || hot) 320 else 640)
+        val output = input.rotated(rotation).scaled(edge)
         val (w, h) = output
         val nv21 = ByteArray(w*h*3/2)
         for (index in 0..2) {

@@ -21,6 +21,12 @@ internal data class VideoSize(val width: Int, val height: Int) {
     fun oriented(portrait: Boolean) =
         if ((width < height) == portrait) this else VideoSize(height, width)
 
+    /** CameraX may substitute a different aspect for the optional YUV output. */
+    fun cropTo(target: VideoSize): VideoSize = VideoSize(
+        minOf(width, height * target.width / target.height) and -2,
+        minOf(height, width * target.height / target.width) and -2
+    )
+
     /** Limit the long edge in either orientation. Both dimensions must be even for YUV 4:2:0. */
     fun scaled(limit: Int): VideoSize {
         val edge = maxOf(width, height)

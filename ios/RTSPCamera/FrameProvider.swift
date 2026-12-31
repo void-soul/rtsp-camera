@@ -30,6 +30,11 @@ final class FrameProvider<Payload: FramePayload> {
         lock.unlock()
     }
 
+    var queueDepth: Int {
+        lock.lock(); defer { lock.unlock() }
+        return frames.count
+    }
+
     var queuedMilliseconds: Double {
         lock.lock()
         defer { lock.unlock() }

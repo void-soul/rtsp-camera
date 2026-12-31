@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.os.Process
 import android.util.Log
 import android.view.Surface
+import androidx.camera.core.ImageProxy
 import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 
@@ -32,11 +33,11 @@ internal class EncoderInputGate {
 
 class H264Encoder(
     width: Int, height: Int, bitrate: Int, framerate: Int, gop: Int, frameProvider: H264FrameProvider,
-    preview: Boolean = false
+    preview: Boolean = false, imageInput: Boolean = false
 ) : SurfaceVideoEncoder(MediaFormat.MIMETYPE_VIDEO_AVC, width, height, bitrate, framerate, gop,
-    frameProvider, preview = preview)
+    frameProvider, preview = preview, imageInput = imageInput)
 
-/** Both codecs take camera surfaces as input and produce Annex B access units. */
+/** Main encoders take camera surfaces. A recording can feed a separate, low-rate YUV preview. */
 abstract class SurfaceVideoEncoder internal constructor(
     private val mime: String,
     private val width: Int,
@@ -46,8 +47,12 @@ abstract class SurfaceVideoEncoder internal constructor(
     private val gop: Int,
     val frameProvider: H264FrameProvider,
     private val hdr: Boolean = false,
-    private val preview: Boolean = false
+    private val preview: Boolean = false,
+    internal val imageInput: Boolean = false
 ) {
+    private val colorFormat = if (imageInput) MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+        else MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+    private var nextPreviewNs = 0L
     private val hevc = mime == MediaFormat.MIMETYPE_VIDEO_HEVC
     private val tag = if (hevc) "H265Encoder" else "H264Encoder"
 
@@ -57,8 +62,11 @@ abstract class SurfaceVideoEncoder internal constructor(
     internal var thumbnails: KeyframeFinder? = null
     private var outputFormat: MediaFormat? = null
     @Volatile var onConfigured: (() -> Unit)? = null
+    @Volatile private var lastFrameNs = 0L
+    internal val encoding: Boolean get() = session?.stopped == false && lastFrameNs != 0L &&
+        System.nanoTime() - lastFrameNs < 1_500_000_000L
 
-    private class Session(val codec: MediaCodec, val surface: Surface, val policy: GopPolicy) {
+    private class Session(val codec: MediaCodec, val surface: Surface?, val policy: GopPolicy) {
         val inputGate = EncoderInputGate()
         @Volatile var stopped = false
         var configured = false
@@ -80,7 +88,7 @@ abstract class SurfaceVideoEncoder internal constructor(
     @Synchronized
     fun start(persistentSurface: Surface? = null): Boolean {
         session?.let { return !it.stopped }
-        val selected = EncoderTuning.selectEncoder(mime, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+        val selected = EncoderTuning.selectEncoder(mime, colorFormat,
             width, height, framerate, hdr, hardwareOnly = preview)
         // Do not let createEncoderByType bypass the rotated size/rate check
         // (including when HEVC startup falls back to AVC).
@@ -95,7 +103,7 @@ abstract class SurfaceVideoEncoder internal constructor(
                         else MediaCodec.createEncoderByType(mime)
                 val policy = GopPolicy(gop, framerate, tuned && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1)
                 codec.configure(buildFormat(selected?.second, tuned, policy), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                val surface = if (persistentSurface != null) {
+                val surface = if (imageInput) null else if (persistentSurface != null) {
                     codec.setInputSurface(persistentSurface)
                     persistentSurface
                 } else {
@@ -125,7 +133,7 @@ abstract class SurfaceVideoEncoder internal constructor(
 
     private fun buildFormat(caps: MediaCodecInfo.CodecCapabilities?, tuned: Boolean, policy: GopPolicy): MediaFormat {
         val format = MediaFormat.createVideoFormat(mime, width, height)
-        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat)
         format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate * 1_000_000)
         format.setInteger(MediaFormat.KEY_FRAME_RATE, framerate)
         policy.applyTo(format)
@@ -136,9 +144,10 @@ abstract class SurfaceVideoEncoder internal constructor(
             format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
             format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
         }
+        if (tuned) EncoderTuning.applyLowLatency(format, caps, framerate)
+        // Leave real-time codec priority to the recording or primary stream.
+        if (preview) format.setInteger(MediaFormat.KEY_PRIORITY, 1)
         if (!tuned) return format
-
-        EncoderTuning.applyLowLatency(format, caps, framerate)
         val profile = if (hdr) CodecProfileLevel.HEVCProfileMain10 else if (hevc) CodecProfileLevel.HEVCProfileMain else CodecProfileLevel.AVCProfileHigh
         val level = if (hevc) EncoderTuning.hevcLevelFor(width, height, framerate)
                     else EncoderTuning.avcLevelFor(width, height, framerate, bitrate * 1_000_000L)
@@ -151,6 +160,42 @@ abstract class SurfaceVideoEncoder internal constructor(
             format.setInteger(MediaFormat.KEY_LEVEL, level)
         }
         return format
+    }
+
+    /** Called on the analysis executor. Never wait for the optional encoder to free a slot. */
+    internal fun offerPreview(image: ImageProxy) {
+        synchronized(codecLock) {
+            val active = session ?: return
+            if (active.stopped || !imageInput) return
+            try {
+                val time = image.imageInfo.timestamp
+                if (time + 2_000_000L < nextPreviewNs) return
+                val index = active.codec.dequeueInputBuffer(0)
+                if (index < 0) return
+                val destination = checkNotNull(active.codec.getInputImage(index))
+                val crop = image.cropRect
+                val rotation = image.imageInfo.rotationDegrees
+                val output = VideoSize(width, height)
+                val source = VideoSize(crop.width(), crop.height())
+                val region = source.cropTo(output.rotated(rotation))
+                val left = crop.left + (((source.width - region.width) / 2) and -2)
+                val top = crop.top + (((source.height - region.height) / 2) and -2)
+                val input = image.planes
+                val planes = destination.planes
+                for (i in 0..2) {
+                    val src = input[i]
+                    val dst = planes[i]
+                    FinderPlane(src.buffer, src.rowStride, src.pixelStride).copyTo(
+                        FinderPlane(dst.buffer, dst.rowStride, dst.pixelStride), i, region, output, left, top, rotation)
+                }
+                active.codec.queueInputBuffer(index, 0, width * height * 3 / 2, time / 1000, 0)
+                nextPreviewNs = time + 1_000_000_000L / framerate
+            } catch (e: Exception) {
+                Log.w(tag, "Recording preview input unavailable", e)
+                active.stopped = true
+                onFatalError?.invoke()
+            }
+        }
     }
 
     private fun drain(active: Session) {
@@ -209,6 +254,7 @@ abstract class SurfaceVideoEncoder internal constructor(
 
     private fun readOutput(active: Session, index: Int, info: MediaCodec.BufferInfo) {
         val config = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+        if (!config) lastFrameNs = System.nanoTime()
         val writer = movie
         if (!config && writer != null) {
             val buffer = checkNotNull(active.codec.getOutputBuffer(index))

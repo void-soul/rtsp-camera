@@ -6,6 +6,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FinderCameraTest {
+    @Test fun reserveDirectRecordingPreviewOnlyWhenRequested() {
+        fun reserve(enabled: Boolean) = reserveFinderSurface(
+            encoderBound = true, screen = true, recording = true, uhd60 = true,
+            wanted = false, width = 3840, directRecordingPreview = enabled)
+        assertFalse(reserve(false))
+        assertTrue(reserve(true))
+    }
+
     @Test fun standbyWithoutLocalPreviewOnlyOpensForActualDemand() {
         fun reserve(screen: Boolean, wanted: Boolean) = reserveFinderSurface(
             encoderBound = false, screen = screen, recording = false, uhd60 = false,

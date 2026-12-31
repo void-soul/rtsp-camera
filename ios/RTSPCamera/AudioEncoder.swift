@@ -1,5 +1,44 @@
 import AVFoundation
 
+// Sample the PCM already delivered to the recorder or AAC encoder. Reading
+// the level never starts capture, retains a buffer, or requests permission.
+final class AudioPeakMeter {
+    private let lock = NSLock()
+    private var peak: Double?
+
+    func consume() -> Double? {
+        lock.lock(); defer { lock.unlock() }
+        defer { peak = nil }
+        return peak
+    }
+
+    func measure(_ sample: CMSampleBuffer) {
+        guard let description = sample.formatDescription,
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
+              asbd.mFormatID == kAudioFormatLinearPCM, let data = CMSampleBufferGetDataBuffer(sample) else { return }
+        var length = 0
+        var start: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(data, atOffset: 0, lengthAtOffsetOut: &length,
+                                          totalLengthOut: nil, dataPointerOut: &start) == noErr,
+              let start, length > 0 else { return }
+        let bytes = UnsafeRawBufferPointer(start: start, count: length)
+        var maximum = 0.0
+        if asbd.mBitsPerChannel == 16 && asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger != 0 {
+            for x in bytes.bindMemory(to: Int16.self) { maximum = max(maximum, abs(Double(x))) }
+            maximum /= 32768
+        } else if asbd.mBitsPerChannel == 32 && asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0 {
+            for x in bytes.bindMemory(to: Float.self) where x.isFinite { maximum = max(maximum, abs(Double(x))) }
+        } else if asbd.mBitsPerChannel == 32 && asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger != 0 {
+            for x in bytes.bindMemory(to: Int32.self) { maximum = max(maximum, abs(Double(x))) }
+            maximum /= 2147483648
+        } else { return }
+        let db = min(0, max(-96, 20 * log10(max(maximum, 1e-6))))
+        lock.lock()
+        peak = max(peak ?? -96, db)
+        lock.unlock()
+    }
+}
+
 /// Convert the capture route's actual PCM format to the AAC-LC format advertised in SDP.
 final class AudioEncoder {
     private let lock = NSLock()

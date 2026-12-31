@@ -1,10 +1,21 @@
 package com.gld.rtsp_camera
 
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.nio.ByteBuffer
 
 class FinderPlaneTest {
+    @Test fun recordingPreviewCropsAndWritesRotatedPixelsToPaddedCodecPlanes() {
+        assertEquals(VideoSize(640, 360), VideoSize(640, 480).cropTo(VideoSize(360, 640).rotated(90)))
+        val source = ByteBuffer.wrap(byteArrayOf(1, 2, 3, 4))
+        val target = ByteBuffer.allocate(10).apply { position(1) }
+        FinderPlane(source, 2, 1).copyTo(FinderPlane(target, 5, 2), 1,
+            VideoSize(4, 4), VideoSize(4, 4), 0, 0, 90)
+        assertArrayEquals(byteArrayOf(0, 3, 0, 1, 0, 0, 4, 0, 2, 0), target.array())
+        assertEquals(1, target.position())
+    }
+
     @Test fun cropAndRotateLumaAndInterleavedChromaTogether() {
         val input = VideoSize(4, 2)
         // Crop starts at (2, 2). Both buffers have a nonzero position and row padding.

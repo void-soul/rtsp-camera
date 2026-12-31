@@ -110,6 +110,7 @@ internal class ConsolePanel(
             header.maxLines = 1; header.ellipsize = android.text.TextUtils.TruncateAt.END
             header.typeface = Typeface.DEFAULT_BOLD
             fill(header)
+            addView(chip(tr("预设","Presets")) { dismiss(); host.showPresets(clients) })
             addView(chip(tr("完成","Done")) { dismiss() }.apply { setTextColor(gold) })
         },-1,-2)
         tabs.setPadding(0,dp(5),0,dp(4))
