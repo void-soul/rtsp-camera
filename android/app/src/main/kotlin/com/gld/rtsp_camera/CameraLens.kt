@@ -11,9 +11,13 @@ import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import kotlin.math.hypot
 
-internal enum class LensKind(val label: Int) {
-    AUTO(R.string.lens_auto), WIDE(R.string.lens_wide), ULTRA(R.string.lens_ultra),
-    TELE(R.string.lens_tele), FRONT(R.string.camera_front), OTHER(R.string.camera_label)
+internal enum class LensKind(val label: Int, val nameZh: String, val nameEn: String) {
+    AUTO(R.string.lens_auto, "自动多摄", "Auto"),
+    WIDE(R.string.lens_wide, "后置主摄", "Wide"),
+    ULTRA(R.string.lens_ultra, "超广角", "Ultra Wide"),
+    TELE(R.string.lens_tele, "长焦", "Telephoto"),
+    FRONT(R.string.camera_front, "前置摄像头", "Front"),
+    OTHER(R.string.camera_label, "其他摄像头", "Other")
 }
 
 internal object LensPolicy {
@@ -115,7 +119,12 @@ internal data class CameraLens(
                     focalMm = if (kind == LensKind.AUTO) null else focalMm(logical), evStep = step))
                 result.addAll(physical)
             }
-            return result.sortedBy { it.kind.ordinal }
+            return result.sortedBy { it.kind.ordinal }.map { lens ->
+                val caps = lens.caps
+                if (K80Pro.uhd60(Build.DEVICE, Build.MODEL, lens.key, caps.durations["3840x2160"], caps.supportedFps))
+                    lens.copy(caps = caps.copy(verifiedUhd60 = true))
+                else lens
+            }
         }
     }
 }

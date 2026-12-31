@@ -162,9 +162,11 @@ object EncoderTuning {
     fun maxRecordingBitrate(width: Int, height: Int, fps: Int, hevc: Boolean, hdr: Boolean): Int =
         limits.getOrPut(Format(width, height, fps, hevc, hdr)) {
             val mime = if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-            val caps = selectEncoder(mime, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
-                width, height, fps, hdr, hardwareOnly = true)?.second
-            val maxBps = caps?.videoCapabilities?.bitrateRange?.upper
+            val encoder = selectEncoder(mime, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+                width, height, fps, hdr, hardwareOnly = true)
+            val maxBps = encoder?.second?.videoCapabilities?.bitrateRange?.upper?.let {
+                K80Pro.hevcLimit(Build.DEVICE, Build.MODEL, encoder.first, width, height, fps, hdr, it)
+            }
             val hardware = maxBps?.let { (it / 1_000_000).coerceAtLeast(1) } ?: 60
             RecordingRate.ceiling(width, height, fps, hevc, hardware)
         }

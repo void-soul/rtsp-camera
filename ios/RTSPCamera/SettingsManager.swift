@@ -7,7 +7,7 @@ class SettingsManager {
     
     private init() {
         if defaults.object(forKey: "recordingBitrate") == nil {
-            defaults.set(bitrate, forKey: "recordingBitrate")
+            defaults.set(savedBitrate, forKey: "recordingBitrate")
         }
     }
 
@@ -15,8 +15,10 @@ class SettingsManager {
         RecordingRate.maximum(width: getWidth(), height: getHeight(), fps: fps, codec: videoCodec)
     }
 
+    private var savedRecordingBitrate: Int { max(1, defaults.integer(forKey: "recordingBitrate")) }
+
     var recordingBitrate: Int {
-        get { min(maxRecordingBitrate, max(1, defaults.integer(forKey: "recordingBitrate"))) }
+        get { min(maxRecordingBitrate, savedRecordingBitrate) }
         set { defaults.set(newValue, forKey: "recordingBitrate") }
     }
     
@@ -45,19 +47,30 @@ class SettingsManager {
         StreamProfile(mode: mode, width: getWidth(), height: getHeight(), fps: fps, hdr: hdr)
     }
 
+    func profileBitrate(_ profile: StreamProfile, local: Bool) -> Int {
+        let limit = RecordingRate.maximum(width: getWidth(), height: getHeight(), fps: fps, codec: profile.codec)
+        return min(local ? savedRecordingBitrate : profile.bitrate, limit)
+    }
+
     @discardableResult
     func applyRecommendation(hdr: Bool) -> Bool {
         guard let profile = profile(for: streamMode, hdr: hdr) else { return false }
-        let reset = bitrate != profile.bitrate || adaptiveBitrate != profile.adaptive
-        if bitrate != profile.bitrate { bitrate = profile.bitrate }
+        let reset = bitrate != profileBitrate(profile, local: false) || adaptiveBitrate != profile.adaptive
+        if savedBitrate != profile.bitrate { bitrate = profile.bitrate }
         if gop != profile.gop { gop = profile.gop }
         if videoCodec != profile.codec { videoCodec = profile.codec }
         if adaptiveBitrate != profile.adaptive { adaptiveBitrate = profile.adaptive }
         return reset
     }
 
+    var maxBitrate: Int { min(60, maxRecordingBitrate) }
+    private var savedBitrate: Int {
+        let saved = defaults.integer(forKey: "bitrate")
+        return saved > 0 ? saved : 30
+    }
+
     var bitrate: Int {
-        get { defaults.integer(forKey: "bitrate") == 0 ? 30 : defaults.integer(forKey: "bitrate") }
+        get { min(savedBitrate, maxBitrate) }
         set { defaults.set(newValue, forKey: "bitrate") } // in Mbps
     }
     

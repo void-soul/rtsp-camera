@@ -377,8 +377,26 @@ private final class ClockWorker {
             let code: String
             var body = Data("{}".utf8)
             let line = lines[0]
-            guard DirectorAccess.shared.permits(caller, path: line) else {
-                self.respond("403 Forbidden", body, to: c); return
+            // Authorize once, after the complete signed body has arrived.
+            var payload = Data()
+            if line.hasPrefix("PUT ") {
+                let lengths = lines.dropFirst().filter { $0.lowercased().hasPrefix("content-length:") }
+                guard lengths.count == 1, let length = Int(lengths[0].dropFirst(15).trimmingCharacters(in: .whitespaces)),
+                      (1...512).contains(length), length <= 4096-end.upperBound,
+                      !lines.contains(where: { $0.lowercased().hasPrefix("transfer-encoding:") }) else {
+                    self.respond("400 Bad Request",body,to:c); return
+                }
+                payload = Data(bytes.dropFirst(end.upperBound))
+                if payload.count < length && !done && error == nil {
+                    self.readHTTP(c, caller, bytes)
+                    return
+                }
+                guard payload.count == length else { self.respond("400 Bad Request",body,to:c); return }
+            }
+            let grant = DirectorAccess.shared.generation
+            let access = DirectorAccess.shared.authorize(caller, lines: lines, body: payload)
+            guard let peer = access.caller else {
+                self.respond("403 Forbidden", body, to: c, challenge: access.challenge); return
             }
             switch lines.first {
             case "GET /v1/probe HTTP/1.1":
@@ -386,43 +404,30 @@ private final class ClockWorker {
                 code = "200 OK"
                 body = Data("{\"tick\":\(tick)}".utf8)
             case "GET /v1/preview HTTP/1.1":
-                self.camera(.viewfinder(lines.contains { $0.lowercased() == "x-preview: low" }, caller), to: c)
+                self.camera(.viewfinder(lines.contains { $0.lowercased() == "x-preview: low" }, peer), to: c, grant: grant)
                 return
             case "GET /v1/director HTTP/1.1":
-                self.camera(.director(nil, caller), to: c)
+                self.camera(.director(nil, peer), to: c, grant: grant, challenge: access.challenge)
                 return
             case "GET /v1/capabilities HTTP/1.1":
-                self.camera(.capabilities, to: c, lines: lines)
+                self.camera(.capabilities, to: c, grant: grant, lines: lines)
                 return
             case "GET /v1/recording HTTP/1.1":
-                self.camera(.recording(nil, caller: caller), to: c)
+                self.camera(.recording(nil, caller: peer), to: c, grant: grant)
                 return
             case "GET /v1/stream HTTP/1.1":
-                self.camera(.stream(nil), to: c)
+                self.camera(.stream(nil), to: c, grant: grant)
                 return
             case "GET /v1/camera HTTP/1.1":
-                self.camera(.snapshot, to: c)
+                self.camera(.snapshot, to: c, grant: grant)
                 return
             case "GET /v1/status HTTP/1.1":
                 self.refresh()
                 code = "200 OK"
                 body = (try? JSONEncoder().encode(self.status)) ?? body
             case "PUT /v1/director HTTP/1.1", "PUT /v1/ntp HTTP/1.1", "PUT /v1/time HTTP/1.1", "PUT /v1/camera HTTP/1.1", "PUT /v1/stream HTTP/1.1", "PUT /v1/recording HTTP/1.1":
-                let lengths = lines.dropFirst().filter { $0.lowercased().hasPrefix("content-length:") }
-                guard lengths.count == 1, let length = Int(lengths[0].dropFirst(15).trimmingCharacters(in: .whitespaces)),
-                      (1...512).contains(length), length <= 4096-end.upperBound,
-                      !lines.contains(where: { $0.lowercased().hasPrefix("transfer-encoding:") }) else {
-                    code = "400 Bad Request"
-                    break
-                }
-                let payload = Data(bytes.dropFirst(end.upperBound))
-                if payload.count < length && !done && error == nil {
-                    self.readHTTP(c, caller, bytes)
-                    return
-                }
-                if payload.count != length { code = "400 Bad Request" }
-                else if lines[0] == "PUT /v1/director HTTP/1.1" {
-                    self.camera(.director(payload, caller), to: c)
+                if lines[0] == "PUT /v1/director HTTP/1.1" {
+                    self.camera(.director(payload, peer), to: c, grant: grant)
                     return
                 }
                 else if lines[0] == "PUT /v1/recording HTTP/1.1" {
@@ -430,7 +435,7 @@ private final class ClockWorker {
                         code = "400 Bad Request"
                         break
                     }
-                    self.camera(command, to: c)
+                    self.camera(command, to: c, grant: grant)
                     return
                 }
                 else if lines[0] == "PUT /v1/stream HTTP/1.1" {
@@ -438,7 +443,7 @@ private final class ClockWorker {
                         code = "400 Bad Request"
                         break
                     }
-                    self.camera(.stream(update), to: c)
+                    self.camera(.stream(update), to: c, grant: grant)
                     return
                 }
                 else if lines[0] == "PUT /v1/camera HTTP/1.1" {
@@ -446,7 +451,7 @@ private final class ClockWorker {
                         code = "400 Bad Request"
                         break
                     }
-                    self.camera(command, to: c)
+                    self.camera(command, to: c, grant: grant)
                     return
                 }
                 else if lines[0].hasPrefix("PUT /v1/ntp") { code = self.changeSource(payload, from: caller) }
@@ -460,25 +465,26 @@ private final class ClockWorker {
         }
     }
 
-    private func camera(_ command: CameraCommand, to c: NWConnection, lines: [String] = []) {
+    private func camera(_ command: CameraCommand, to c: NWConnection, grant: UInt64, lines: [String] = [], challenge: String? = nil) {
         let deadline = DispatchTime.now() + 1
         DispatchQueue.main.async { [weak self, weak c] in
             guard let self, let c else { return }
-            let result: CameraReply = .now() < deadline
+            let result: CameraReply = .now() < deadline && grant == DirectorAccess.shared.generation
                 ? (SyncService.shared.cameraHandler?(command) ?? .busy) : .busy
             self.queue.async {
                 guard self.running, self.clients[ObjectIdentifier(c)] === c else { return }
                 if let capabilities = result.capabilities {
                     self.reply(capabilities.packet(lines), to: c)
                 } else {
-                    self.respond(result.code, result.body, to: c)
+                    self.respond(result.code, result.body, to: c, challenge: challenge)
                 }
             }
         }
     }
 
-    private func respond(_ code: String, _ body: Data, to c: NWConnection) {
-        let header = "HTTP/1.1 \(code)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    private func respond(_ code: String, _ body: Data, to c: NWConnection, challenge: String? = nil) {
+        let extra = challenge.map { "X-Console-Challenge: \($0)\r\n" } ?? ""
+        let header = "HTTP/1.1 \(code)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\n\(extra)Cache-Control: no-store\r\nConnection: close\r\n\r\n"
         reply(Data(header.utf8) + body, to: c)
     }
 }

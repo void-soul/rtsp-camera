@@ -13,7 +13,7 @@
 
 iOS 会错开探测时间。采样失败但仍有响应时，下一批最多采 8 包。发现可能的时钟跳变时立即追加最多两批独立探测。单包往返时间上限为 35 ms，近期链路较快时会收紧。至少 3 个样本的偏移跨度在 6 ms 以内才能采用。推流中遇到超出预测范围的偏移，需 3 批低延迟样本相互印证。未通过时继续使用原有时钟模型并提前重试。每次估算会将最近至多 5 个有效样本按频偏推算到当前时刻，再取中位数。状态中的 `rejectedBatches` 记录当前模型拒绝的批次数。切换时间源或重置模型时清零。
 
-接口没有身份认证，HTTP 与 NTP 均为明文。同一局域网内的设备都可以启停推流、调整镜头和画面参数、修改 App 的时钟，但不能修改系统时间。只在可信的隔离局域网使用。
+HTTP 和 NTP 均为明文。未配对时，局域网设备可以启停推流、调整镜头和画面参数、修改 App 的时钟，但不能修改系统时间。使用[记住此控制台](../API.md#配对授权)时，PUT 与 POST 操作需由被信任的控制台签名。只在可信的隔离局域网使用。
 
 ## HTTP
 
@@ -71,7 +71,7 @@ curl -i -X PUT --data '{"rotated180":true}' "$url"  # 仅 iOS
 
 ### GET /v1/camera
 
-返回 200 和当前相机状态。下例使用示意 ID 和范围。
+返回 200 和当前相机状态。下例使用示意 ID 和范围。界面优先显示中文 `name` 或英文 `nameEn`，旧版机位缺少名称时按 `kind` 显示。名称可能重复，选镜头时用 `id`。
 
 ```json
 {
@@ -79,10 +79,10 @@ curl -i -X PUT --data '{"rotated180":true}' "$url"  # 仅 iOS
   "ready": true, "streaming": true, "switching": false,
   "lens": "0", "physicalLens": "0/1",
   "lenses": [
-    {"id": "0", "kind": "auto", "selectable": true},
-    {"id": "0/1", "kind": "wide", "selectable": true},
-    {"id": "0/2", "kind": "tele", "selectable": true},
-    {"id": "1", "kind": "front", "selectable": false}
+    {"id": "0", "kind": "auto", "name": "自动多摄", "nameEn": "Auto", "selectable": true},
+    {"id": "0/1", "kind": "wide", "name": "后置主摄", "nameEn": "Wide", "selectable": true},
+    {"id": "0/2", "kind": "tele", "name": "长焦", "nameEn": "Telephoto", "selectable": true},
+    {"id": "1", "kind": "front", "name": "前置摄像头", "nameEn": "Front", "selectable": false}
   ],
   "zoom": 1, "minZoom": 0.5, "maxZoom": 10,
   "manualFocusSupported": true, "autoFocusSupported": true, "focus": "auto",

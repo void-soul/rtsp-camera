@@ -80,6 +80,14 @@ class CameraManager(
     private val surfaceView: SurfaceView,
     private val cameraExecutor: ExecutorService
 ) {
+    private val recordMonitor by lazy {
+        activity.findViewById<androidx.camera.view.PreviewView>(R.id.recordMonitor).apply {
+            implementationMode = androidx.camera.view.PreviewView.ImplementationMode.COMPATIBLE
+            scaleType = androidx.camera.view.PreviewView.ScaleType.FIT_CENTER
+            setOnClickListener { surfaceView.performClick() }
+        }
+    }
+
     private var cameraProvider: ProcessCameraProvider? = null
     // ProcessCameraProvider is shared even when two MainActivity instances overlap.
     private var ownedCases = emptyArray<UseCase>()
@@ -170,10 +178,15 @@ class CameraManager(
         val caps = camCaps ?: return emptyList()
         val hevc = if (isStreaming) streamManager?.getActiveCodecName() == "H.265"
             else settingsManager.videoCodec == "h265"
+        val hdr = settingsManager.hdr
+        val alternate = allowAlternate && !isStreaming && settingsManager.autoProfile && !hdr
+        // The catalog is built off the UI thread. Reuse it for repeated stream polls
+        // and menus, but preserve the fallback for incomplete Camera2 metadata.
+        catalog?.format(selectedLens?.key.orEmpty(), size)?.let {
+            return it.available(if (hevc) "h265" else "h264", hdr, alternate)
+        }
         return caps.rates(size).filter { fps ->
-            caps.encoderSupports(size, fps, hevc, settingsManager.hdr) ||
-                (allowAlternate && !isStreaming && settingsManager.autoProfile && !settingsManager.hdr &&
-                    caps.encoderSupports(size, fps, !hevc))
+            caps.encoderSupports(size, fps, hevc, hdr) || (alternate && caps.encoderSupports(size, fps, !hevc))
         }
     }
 
@@ -343,11 +356,16 @@ class CameraManager(
             ResolutionStrategy(targetSize, ResolutionStrategy.FALLBACK_RULE_NONE)
         ).build()
 
+        // K80 Pro: sending the second output to the display SurfaceView stalls UHD
+        // capture. Use a lower-resolution TextureView for the recording monitor.
+        val monitor = settingsManager.previewEnabled && isUhd60Recording()
         var screenPreview: Preview? = null
         if (settingsManager.previewEnabled) {
             // Calculate a lower preview size with the same aspect ratio to save camera ISP/GPU resources
             val aspectRatio = targetSize.width.toFloat() / targetSize.height.toFloat()
-            val previewTargetSize = if (Math.abs(aspectRatio - 1.777f) < 0.1f) {
+            val previewTargetSize = if (monitor) {
+                android.util.Size(640, 360)
+            } else if (Math.abs(aspectRatio - 1.777f) < 0.1f) {
                 android.util.Size(1280, 720) // 16:9
             } else if (Math.abs(aspectRatio - 1.333f) < 0.1f) {
                 android.util.Size(960, 720)  // 4:3
@@ -364,7 +382,8 @@ class CameraManager(
                 .forLens(generation, observe = !isStreaming || !encoderInputEnabled)
                 .apply { if (settingsManager.hdr && isStreaming) setDynamicRange(DynamicRange.HLG_10_BIT) }
                 .build()
-            preview.setSurfaceProvider(ContextCompat.getMainExecutor(activity)) { request ->
+            if (monitor) preview.setSurfaceProvider(recordMonitor.surfaceProvider)
+            else preview.setSurfaceProvider(ContextCompat.getMainExecutor(activity)) { request ->
                 request.provideSurface(surfaceView.holder.surface, ContextCompat.getMainExecutor(activity)) {}
             }
             screenPreview = preview
@@ -382,8 +401,15 @@ class CameraManager(
             encoderPreview = encPreview
         }
 
-        val remote = if (DirectorAccess.peer.isNotEmpty() && (!isStreaming || streamManager?.recording == true)) {
-            finder.analysis(cameraExecutor)
+        // Keep PLAY on its original set of camera surfaces. Once the RTSP
+        // watchdog detaches an idle encoder, use the small standby viewfinder.
+        val remote = if (DirectorAccess.peer.isNotEmpty() &&
+            useAnalysisForFinder(encoderPreview != null, streamManager?.recording == true, isUhd60Recording())) {
+            // With local preview off this may be the only bound use case.
+            // Its capture results must still confirm a remote lens switch.
+            finder.analysis(cameraExecutor) {
+                configureLens(Camera2Interop.Extender(it), generation, screenPreview == null && encoderPreview == null)
+            }
         } else null
         releaseUseCases(provider)
         if (encoderPreview == null && screenPreview == null && remote == null) {
@@ -399,6 +425,10 @@ class CameraManager(
                 ownedCases = candidate.toTypedArray()
                 val bound = provider.bindToLifecycle(activity, cameraSelector, *ownedCases)
                 previewAvailable = screenPreview != null && screenPreview in candidate
+                if (monitor && previewAvailable) {
+                    recordMonitor.visibility = android.view.View.VISIBLE
+                    Log.i("CameraManager", "UHD recording monitor bound")
+                }
                 onBound(bound)
                 if (remote != null) Log.i("CameraManager",
                     "Console camera bound: encoder=${encoderPreview != null} screen=$previewAvailable remote=${remote in candidate}")
@@ -419,6 +449,7 @@ class CameraManager(
 
     private fun releaseUseCases(provider: ProcessCameraProvider) {
         if (ownedCases.isEmpty()) return
+        recordMonitor.visibility = android.view.View.GONE
         provider.unbind(*ownedCases)
         ownedCases = emptyArray()
     }
@@ -533,12 +564,23 @@ class CameraManager(
         if (changingLens) restoreLens() else callback?.onCameraError(message)
     }
 
+    private fun isUhd60Recording() = isStreaming && encoderInputEnabled &&
+        streamManager?.recording == true && usesUhd60Mode()
+
+    internal fun usesUhd60Mode() = selectedLens?.caps?.verifiedUhd60 == true &&
+        settingsManager.resolution == "3840x2160" && settingsManager.fps == 60
+
     @OptIn(ExperimentalCamera2Interop::class)
-    private fun Preview.Builder.forLens(generation: Long, observe: Boolean): Preview.Builder {
-        val lens = selectedLens ?: return this
-        val ext = Camera2Interop.Extender(this)
+    private fun Preview.Builder.forLens(generation: Long, observe: Boolean): Preview.Builder = apply {
+        configureLens(Camera2Interop.Extender(this), generation, observe)
+    }
+
+    private fun configureLens(ext: Camera2Interop.Extender<*>, generation: Long, observe: Boolean) {
+        val lens = selectedLens ?: return
         if (Build.VERSION.SDK_INT >= 28 && lens.pinned) lens.physicalId?.let { ext.setPhysicalCameraId(it) }
-        if (!observe) return this
+        if (isUhd60Recording()) ext.setCaptureRequestOption(
+            CaptureRequest.CONTROL_CAPTURE_INTENT, CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD)
+        if (!observe) return
         // Only cross to the UI thread on the first capture or an optical switch.
         ext.setSessionCaptureCallback(object : CameraCaptureSession.CaptureCallback() {
             private var first = true
@@ -570,7 +612,6 @@ class CameraManager(
                 }
             }
         })
-        return this
     }
 
     // A capture result alone does not prove the negotiated encoder resumed.
@@ -635,6 +676,10 @@ class CameraManager(
     private fun setExposure(index: Int) {
         val caps = camCaps ?: return
         val value = index.coerceIn(caps.minEv, caps.maxEv)
+        if (camera == null) {
+            controls.exposure.replace(value)
+            return
+        }
         submit(controls.exposure, value, { it.setExposureCompensationIndex(value) },
             { it.exposureState.exposureCompensationIndex })
     }
@@ -709,7 +754,7 @@ class CameraManager(
             }
             if (caps.shutterAllowed(speed, sm.fps)) {
                 b.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, 1_000_000_000L / speed)
-                if (Build.VERSION.SDK_INT >= 36 && caps.priority && !(sm.manualIso && !sm.autoProfile && caps.iso != null)) {
+                if (Build.VERSION.SDK_INT >= 36 && caps.autoExposure(speed, sm.manualIso && !sm.autoProfile)) {
                     b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                     b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_PRIORITY_MODE,
                         CaptureRequest.CONTROL_AE_PRIORITY_MODE_SENSOR_EXPOSURE_TIME_PRIORITY)

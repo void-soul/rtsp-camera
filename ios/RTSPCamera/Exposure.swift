@@ -20,12 +20,29 @@ enum CameraExposure: Equatable, Codable {
         case .lowLight, .fixed: return false
         }
     }
+
+    var shutterDenominator: Int {
+        switch self {
+        case .auto, .lowLight: return 0
+        case let .fixed(speed), let .motion(speed): return speed
+        }
+    }
+
+    var supportsISO: Bool {
+        if case .fixed = self { return true }
+        return false
+    }
 }
 
 struct ExposureLimits {
     static let sports = [250, 500, 1000, 2000]
     static let presets = [250, 500, 1000, 2000, 320, 400, 640, 800, 1250, 1600, 3200, 4000,
                           100, 120, 125, 200, 24, 25, 30, 50, 60]
+    private static let directorPresets = ([0] + presets + [8000]).sorted()
+
+    var shutterOptions: [Int] {
+        Self.directorPresets.filter { allows($0 == 0 ? .auto : .fixed($0)) }
+    }
 
     var shortest = 0.0
     var longest = 0.0

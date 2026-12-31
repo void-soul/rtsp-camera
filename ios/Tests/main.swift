@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import VideoToolbox
 
 // Fail on a stalled encoder teardown instead of leaving CI blocked forever.
@@ -723,6 +724,11 @@ checkLongTCPStall(byteLimit: 60 * 62_500, first: 345)
 
 func checkExposureLimits() {
     var limits = ExposureLimits(shortest: 1.0 / 2000, longest: 1.0 / 60, auto: true, custom: true)
+    precondition(CameraExposure.auto.shutterDenominator == 0 && CameraExposure.lowLight.shutterDenominator == 0)
+    precondition(CameraExposure.motion(500).shutterDenominator == 500 && !CameraExposure.motion(500).supportsISO)
+    precondition(CameraExposure.fixed(500).shutterDenominator == 500 && CameraExposure.fixed(500).supportsISO)
+    precondition(limits.shutterOptions.prefix(2) == [0, 60] && limits.shutterOptions.last == 2000)
+    precondition(limits.shutterOptions.dropFirst().allSatisfy { limits.allows(.fixed($0)) })
     precondition(CameraExposure.motion(500).supportsBias)
     precondition(!CameraExposure.fixed(500).supportsBias)
     precondition(!CameraExposure.lowLight.supportsBias)
@@ -740,9 +746,11 @@ func checkExposureLimits() {
     precondition(!limits.allows(ExposureLimits.mains(60)))
     precondition(limits.allows(.motion(500)) && limits.allows(.fixed(500)))
     limits.custom = false
+    precondition(limits.shutterOptions == [0])
     precondition(limits.fineRange == nil && !limits.allows(.fixed(500)))
     precondition(limits.allows(.motion(500)) && limits.allows(.auto))
     limits.auto = false
+    precondition(limits.shutterOptions.isEmpty)
     precondition(!limits.allows(.motion(250)) && !limits.allows(.lowLight))
     precondition(!ExposureLimits().allows(.fixed(500)))
 }
@@ -973,7 +981,11 @@ Swift.print("Stream configuration, lifecycle commands and validation passed")
 
 func checkCapabilityRates() {
     let rates = CapabilityRates(resolution: "3840x2160", capture: [120, 60, 30, 24],
-                                avc: [30, 24], hevc: [60, 30], hlg: [30])
+                                avc: [30, 24], hevc: [60, 30], hlg: [30]) { fps, codec, hdr in
+        if hdr { return 110 }
+        if codec == "h264" { return 92 }
+        return fps == 60 ? 200 : 160
+    }
     let hdr = rates.json("h265", hdr: true)
     precondition(hdr["captureFps"] as? [Int] == [120, 60, 30, 24])
     precondition(hdr["fps"] as? [Int] == [60, 30, 24])
@@ -981,6 +993,18 @@ func checkCapabilityRates() {
     precondition(rates.available("h264", hdr: true).isEmpty)
     precondition(rates.available("h264", hdr: false) == [30, 24])
     precondition(rates.available("h265", hdr: false) == [60, 30])
+    let limits = hdr["recordingBitrateLimits"] as? [String: [String: Int]]
+    precondition(limits?["h264"] == ["30": 92, "24": 92])
+    precondition(limits?["h265"] == ["30": 160, "60": 200])
+    precondition(limits?["hlg10"] == ["30": 110])
+    let fields = RecordingRate.fields(92)
+    precondition(fields["maxBitrate"] as? Int == 60 && fields["maxRecordingBitrate"] as? Int == 92)
+    precondition(fields["bitrateOptions"] as? [Int] == RecordingRate.options(60))
+    precondition(fields["recordingBitrateOptions"] as? [Int] == RecordingRate.options(92))
+    precondition(RecordingRate.fields(37)["maxBitrate"] as? Int == 37)
+    precondition(RecordingRate.options(92, current: 150, presets: [[40,80,92], [40,50,80,100,200]]) == [40,80,92])
+    precondition(RecordingRate.options(92, current: 73, presets: [[40,80]]) == [40,73,80,92])
+    precondition(RecordingRate.options(0, current: 50).isEmpty)
     precondition(JSONSerialization.isValidJSONObject(hdr))
     precondition(CameraCommand.parse(Data(#"{"capabilities":true}"#.utf8)) == nil)
 }
@@ -1031,13 +1055,18 @@ func checkMovieRecording() throws {
         precondition(CameraCommand.parseRecording(Data(text.utf8)) == nil)
     }
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let folder = MovieFolder(bookmark: nil, name: "test", localDirectory: dir)
+    precondition(!folder.inspect().available)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
+    precondition(folder.inspect().available)
+    let contents = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+    precondition(contents.isEmpty)
     for (codec, mode) in [("h264", MovieSegment.seconds10), ("h265", .seconds10), ("h265", .off)] {
         let encoder = H264Encoder()
         var names = [String]()
         // Sparse source timestamps reach each boundary without waiting for wall time.
-        let recorder = MovieRecorder(folder: MovieFolder(bookmark: nil, name: "test", localDirectory: dir),
+        let recorder = MovieRecorder(folder: folder,
                                      audio: false, segment: mode, onStart: { names.append($0) },
                                      onFailure: { fatalError($0) })
         encoder.movie = recorder
@@ -1104,6 +1133,49 @@ func checkDirector() {
     Swift.print("Director schedule, IDR gate, gap accounting and peer authorization passed")
 }
 checkDirector()
+
+func checkRememberedConsole() throws {
+    let key = ConsoleIdentity(key: P256.Signing.PrivateKey())
+    let other = ConsoleIdentity(key: P256.Signing.PrivateKey())
+    let access = DirectorAccess()
+    let ip = "10.0.0.3", moved = "10.0.0.6"
+    let hello = ["GET /v1/director HTTP/1.1", "X-Console-Key: " + key.publicKey]
+    let body = Data(#"{"zoom":2}"#.utf8)
+    let route = "PUT /v1/camera"
+    let now = SyncClock.now
+    func signed(_ signer: ConsoleIdentity, _ token: String) -> [String] {
+        let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let proof = signer.proof(challenge: token, nonce: nonce, line: route, body: body)!
+        return [route + " HTTP/1.1", "X-Console-Nonce: " + nonce, "X-Console-Signature: " + proof,
+                "X-Console-Challenge: " + token]
+    }
+    precondition(key.code.count == 8 && ConsoleIdentity.fingerprint("bad key").isEmpty)
+    precondition(access.authorize(ip, lines: hello, body: Data()).caller == nil)
+    precondition(access.candidate(ip) == key.publicKey)
+    access.configure(peer: ip, key: key.publicKey)
+    let denied = access.authorize(ip, lines: hello, body: Data(), now: now)
+    let token = denied.challenge!
+    precondition(denied.caller == nil)
+    precondition(access.authorize(ip, lines: ["GET /v1/recording HTTP/1.1"], body: Data()).caller == "")
+    let command = signed(key,token)
+    precondition(access.authorize(ip, lines: signed(other,token), body: body).caller == nil)
+    precondition(access.authorize(ip, lines: command, body: Data()).caller == nil)
+    precondition(access.authorize(moved, lines: command, body: body).caller == ip)
+    precondition(access.authorize(moved, lines: command, body: body).caller == nil)
+    let fresh = access.authorize(ip, lines: hello, body: Data(), now: now+61).challenge!
+    precondition(token != fresh)
+    precondition(access.authorize(moved, lines: signed(key,token), body: body, now: now+62).caller == ip)
+    precondition(access.authorize(moved, lines: signed(key,token), body: body, now: now+76).caller == nil)
+    let previous = signed(key,fresh)
+    access.configure(peer: "", key: key.publicKey)
+    precondition(access.authorize(ip, lines: previous, body: body, now: now+76).caller == nil)
+    access.configure(peer: ip, key: key.publicKey)
+    precondition(access.authorize(ip, lines: previous, body: body, now: now+77).caller == nil)
+    access.configure(peer: "", key: "")
+    precondition(access.authorize(ip, lines: previous, body: body, now: now+78).caller == nil)
+    Swift.print("Remembered console identity, IP change, expiry, replay and revocation passed")
+}
+try checkRememberedConsole()
 
 func checkConsoleClock() throws {
     precondition(ConsoleClient("10.0.0.126") != nil && ConsoleClient("192.168.1.33") != nil)

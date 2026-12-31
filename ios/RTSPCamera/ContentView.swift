@@ -79,6 +79,7 @@ struct ParamMenu: View {
     @Binding var selection: String
     var isActive: Bool = false
     var disabled: Bool = false
+    var menuHeading: String?
     /// Maps a raw option value to its display string in the dropdown.
     var optionLabel: ((String) -> String)?
     /// Maps a raw value to the collapsed button label text (defaults to `displayValue`).
@@ -87,6 +88,7 @@ struct ParamMenu: View {
 
     var body: some View {
         Menu {
+            if let menuHeading { Text(menuHeading) }
             ForEach(options, id: \.self) { opt in
                 Button(action: {
                     selection = opt
@@ -195,8 +197,34 @@ struct LabelValueView: View {
     }
 }
 
+/// The camera and console use the same start/stop affordance.
+struct CameraShutter: View {
+    let running: Bool
+    let size: CGFloat
+
+    var body: some View {
+        let unit = size / 68
+        let inner = (running ? 28 : 52) * unit
+        ZStack {
+            Circle().strokeBorder(Color.white, lineWidth: 3 * unit)
+            RoundedRectangle(cornerRadius: (running ? 7 : 26) * unit, style: .continuous)
+                .fill(Theme.liveRed)
+                .frame(width: inner, height: inner)
+        }
+        .frame(width: size, height: size)
+        .shadow(color: .black.opacity(0.35), radius: 6 * unit, y: 2 * unit)
+        .animation(.spring(response: 0.3, dampingFraction: 0.75), value: running)
+    }
+}
+
 // MARK: - Main Content View
 struct ContentView: View {
+    private struct StorageCheck: Equatable {
+        let bookmark: Data?
+        let local: Bool
+        let foreground: Bool
+    }
+
     @ObservedObject private var streamManager = StreamManager.shared
     @ObservedObject private var cameraManager = StreamManager.shared.cameraManager
     @Environment(\.scenePhase) private var scenePhase
@@ -207,9 +235,7 @@ struct ContentView: View {
     @AppStorage("recordToDisk") private var recordToDisk = false
     @AppStorage("movieSegment") private var movieSegment = MovieSegment.gb2.rawValue
     @AppStorage("movieFolder") private var movieBookmark: Data?
-    @State private var pairingConsole = false
     @State private var showingSpaceViewer = false
-    @State private var viewerIP = ""
     @AppStorage("movieFolderName") private var movieFolder = "RTSPCamera"
     @State private var pickingFolder = false
     @State private var askingDestination = false
@@ -232,7 +258,6 @@ struct ContentView: View {
 
     // Settings (inline, directly editable)
     @State private var resolution = SettingsManager.shared.resolution
-    @State private var bitrate = "\(SettingsManager.shared.bitrate)"
     @State private var fps = "\(SettingsManager.shared.fps)"
     @State private var gop = "\(SettingsManager.shared.gop)"
     @State private var codec = SettingsManager.shared.videoCodec
@@ -258,11 +283,14 @@ struct ContentView: View {
     private var minZoom: CGFloat { cameraManager.cameraCaps.minZoom }
     private var maxZoom: CGFloat { cameraManager.cameraCaps.maxZoom }
 
+    private var bitrateLimit: Int {
+        let s = SettingsManager.shared
+        return recordToDisk ? s.maxRecordingBitrate : s.maxBitrate
+    }
+
     private var bitrates: [String] {
         let s = SettingsManager.shared
-        let maximum = recordToDisk ? s.maxRecordingBitrate : 60
-        let current = recordToDisk ? s.recordingBitrate : s.bitrate
-        return Set(RecordingRate.choices.filter { $0 <= maximum } + [current, maximum]).sorted().map(String.init)
+        return RecordingRate.options(bitrateLimit, current: recordToDisk ? s.recordingBitrate : s.bitrate).map(String.init)
     }
     private var fpsList: [String] {
         let rates = cameraManager.cameraCaps.frameRates(for: resolution)
@@ -394,6 +422,7 @@ struct ContentView: View {
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             interfaces = Utils.addresses()
+            if scenePhase == .active { streamManager.resumeConsole() }
             SyncService.shared.resume()
 
             // Preview does not need microphone access.
@@ -406,43 +435,28 @@ struct ContentView: View {
             let current = Utils.addresses()
             if current.map(\.label) != interfaces.map(\.label) { interfaces = current }
         }
-        .task(id: recordToDisk ? movieBookmark ?? Data() : nil) {
-            streamManager.movieSpace = nil
-            guard recordToDisk else { streamManager.spaceViewer = ""; return }
+        .task(id: StorageCheck(bookmark: movieBookmark, local: recordToDisk, foreground: scenePhase == .active)) {
+            streamManager.movieStorage = nil
+            if !recordToDisk { streamManager.clearCapacityAccess() }
+            // HTTP can switch directly to MP4, even while RTSP is selected.
+            guard scenePhase == .active, recordToDisk || movieBookmark != nil else { return }
             let folder = MovieFolder.current
             while !Task.isCancelled {
-                let space = await Task.detached(priority: .utility) { folder.space() }.value
+                let revision = streamManager.movieStorageRevision
+                let storage = await Task.detached(priority: .utility) { folder.inspect() }.value
                 guard !Task.isCancelled else { return }
-                streamManager.movieSpace = space
+                if revision == streamManager.movieStorageRevision { streamManager.movieStorage = storage }
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
             }
         }
         .sheet(isPresented: $showingSpaceViewer) {
-            NavigationView {
-                Form {
-                    Section {
-                        TextField("IPv4", text: $viewerIP).keyboardType(.numbersAndPunctuation)
-                        Button(L.tr(pairingConsole ? "console_confirm" : "disk_allow")) {
-                            streamManager.spaceViewer = viewerIP
-                            if pairingConsole { streamManager.pairConsole(viewerIP) }
-                            showingSpaceViewer = false
-                        }.buttonStyle(.borderedProminent)
-                         .disabled(!SyncService.local(viewerIP) || (pairingConsole && streamManager.isServerRunning))
-                    } footer: { Text(L.tr("disk_consent")) }
-                    if !streamManager.spaceViewer.isEmpty || !streamManager.consoleIP.isEmpty {
-                        Button(L.tr("disk_revoke"), role: .destructive) {
-                            streamManager.spaceViewer = ""
-                            streamManager.pairConsole("")
-                            showingSpaceViewer = false
-                        }
-                    }
-                }
-                .navigationTitle(L.tr(pairingConsole ? "console_pair" : "disk_share")).navigationBarTitleDisplayMode(.inline)
-                .toolbar { Button(L.tr("cancel")) { showingSpaceViewer = false } }
-            }.navigationViewStyle(.stack)
+            ConsoleAccessSheet(manager: streamManager, currentIP: accessIP)
         }
-        .confirmationDialog(L.tr("disk_pick"), isPresented: $askingDestination, titleVisibility: .visible) {
-            Button(L.tr("disk_start") + " · " + (UUID(uuidString: movieFolder) == nil ? movieFolder : L.tr("disk_external"))) { applySettingsAndStart() }
+        .onChange(of: recordToDisk) { _ in showingSpaceViewer = false }
+        .confirmationDialog(L.tr(streamManager.movieFolderIssue ?? "disk_pick"), isPresented: $askingDestination, titleVisibility: .visible) {
+            if streamManager.movieFolderReady {
+                Button(L.tr("disk_start") + " · " + (UUID(uuidString: movieFolder) == nil ? movieFolder : L.tr("disk_external"))) { applySettingsAndStart() }
+            }
             Button(L.tr("disk_pick")) { startAfterPicking = true; pickingFolder = true }
             Button(L.tr("cancel"), role: .cancel) {}
         }
@@ -461,11 +475,12 @@ struct ContentView: View {
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 isUiVisible = true
+                streamManager.resumeConsole()
                 SyncService.shared.resume()
                 cameraManager.resumeAfterForeground(streaming: streamManager.isServerRunning)
             } else if phase == .background {
-                streamManager.spaceViewer = ""
-                streamManager.pairConsole("")
+                showingSpaceViewer = false
+                streamManager.suspendConsole()
                 if streamManager.recording { streamManager.stopServer() }
                 if !streamManager.isServerRunning { SyncService.shared.pause() }
             }
@@ -474,7 +489,6 @@ struct ContentView: View {
             let s = SettingsManager.shared
             resolution = s.resolution
             fps = String(s.fps)
-            bitrate = String(s.bitrate)
             gop = String(s.gop)
             streamMode = s.streamMode
             codec = s.videoCodec
@@ -497,7 +511,6 @@ struct ContentView: View {
         let s = SettingsManager.shared
         guard s.streamMode != .manual else { return }
         if !streamManager.isServerRunning { s.applyRecommendation(hdr: cameraManager.hdr) }
-        bitrate = String(s.bitrate)
         gop = String(s.gop)
         codec = s.videoCodec
         adaptive = s.adaptiveBitrate
@@ -682,16 +695,18 @@ struct ContentView: View {
             VerticalDivider()
             ParamMenu(title: "BITRATE", options: bitrates.map { "\($0) Mbps" },
                       selection: Binding(get: {
-                          recordToDisk ? "\(SettingsManager.shared.recordingBitrate) Mbps" : "\(bitrate) Mbps"
-                      }, set: { _ in }), disabled: streamManager.recording || streamManager.isStopping, onSelect: { val in
-                guard let rate = Int(val.components(separatedBy: " ")[0]) else { return }
+                          let s = SettingsManager.shared
+                          return "\(recordToDisk ? s.recordingBitrate : s.bitrate) Mbps"
+                      }, set: { _ in }), disabled: streamManager.recording || streamManager.isStopping,
+                      menuHeading: (recordToDisk ? "MP4" : "RTSP") + " · ≤ \(bitrateLimit) Mbps", onSelect: { val in
+                guard let rate = Int(val.components(separatedBy: " ")[0]), rate <= bitrateLimit else { return }
                 if recordToDisk {
                     SettingsManager.shared.recordingBitrate = rate
                     streamManager.remoteSettingsRevision &+= 1
                 } else {
                     useManualSettings()
-                    bitrate = String(rate)
                     SettingsManager.shared.bitrate = rate
+                    streamManager.remoteSettingsRevision &+= 1
                     streamManager.applyEncoderSettings(resetNetwork: true)
                 }
             })
@@ -801,8 +816,8 @@ struct ContentView: View {
     private func selectMovieFolder(_ url: URL?) throws {
         guard !streamManager.isServerRunning && !streamManager.isStopping else { return }
         try MovieFolder.select(url)
-        streamManager.movieSpace = nil
-        streamManager.spaceViewer = ""
+        streamManager.movieStorage = nil
+        streamManager.clearCapacityAccess()
         recordToDisk = true
         streamManager.networkError = nil
     }
@@ -814,11 +829,15 @@ struct ContentView: View {
                 String(format: "● REC  %02d:%02d:%02d", time / 3600, time / 60 % 60, time % 60))
         return VStack(spacing: 2) {
             Text(streamManager.recording || streamManager.isStopping ? status + "  #\(streamManager.moviePart)" :
-                 (streamManager.consoleIP.isEmpty ? "MP4 · " : "✓ " + streamManager.consoleIP + " · ") + (UUID(uuidString: movieFolder) == nil ? movieFolder : L.tr("disk_external")))
+                 (streamManager.consoleIP.isEmpty ? "MP4 · " : "✓ " + consoleLabel + " · ") + (UUID(uuidString: movieFolder) == nil ? movieFolder : L.tr("disk_external")))
                 .font(.system(size: 13, weight: .bold, design: .monospaced))
                 .foregroundColor(streamManager.recording ? Theme.liveRed : .white)
-            Text(streamManager.movieSpace.map { L.tr("disk_free") + " " + $0.label } ?? L.tr("disk_unknown"))
-                .font(.caption2).foregroundColor(.white.opacity(0.85))
+            if let issue = streamManager.movieFolderIssue {
+                Text(L.tr(issue)).font(.caption2).foregroundColor(.orange)
+            } else {
+                Text(streamManager.movieSpace.map { L.tr("disk_free") + " " + $0.label } ?? L.tr("disk_unknown"))
+                    .font(.caption2).foregroundColor(.white.opacity(0.85))
+            }
         }
         .lineLimit(1).minimumScaleFactor(0.6).padding(.horizontal, 8)
         .frame(maxWidth: 226, minHeight: 40)
@@ -826,7 +845,7 @@ struct ContentView: View {
     }
 
     @ViewBuilder private var outputChoices: some View {
-        Button { recordToDisk = false; streamManager.networkError = nil } label: {
+        Button { streamManager.clearCapacityAccess(); recordToDisk = false; streamManager.networkError = nil } label: {
             Label(L.tr("disk_rtsp"), systemImage: recordToDisk ? "network" : "checkmark")
         }
         Button {
@@ -853,12 +872,25 @@ struct ContentView: View {
         }
     }
 
+    private var accessIP: String {
+        streamManager.consoleIP.isEmpty ? streamManager.spaceViewer : streamManager.consoleIP
+    }
+
+    private var consoleLabel: String {
+        streamManager.consoleCode.isEmpty ? streamManager.consoleIP : streamManager.consoleCode
+    }
+
+    private var accessTitle: String {
+        let title = L.tr("console_pair")
+        guard !accessIP.isEmpty else { return title }
+        return title + (streamManager.consoleIP.isEmpty ? " · " + L.tr("disk_share") + " " + accessIP : " ✓ " + consoleLabel)
+    }
+
     private var moreMenu: some View {
         Menu {
             Button {
                 guard !streamManager.isServerRunning, !streamManager.isStopping, !streamManager.finishingMovie else { return }
-                streamManager.spaceViewer = ""
-                streamManager.pairConsole("")
+                streamManager.suspendConsole()
                 SyncService.shared.pause()
                 role = "console"
                 cameraManager.stop()
@@ -868,26 +900,10 @@ struct ContentView: View {
             Menu { outputChoices } label: {
                 Label(L.tr("disk_output") + (recordToDisk ? " · MP4" : " · RTSP"), systemImage: "arrow.up.forward.app")
             }.disabled(streamManager.isServerRunning || streamManager.isStopping)
-            if recordToDisk {
-                Button {
-                    pairingConsole = true
-                    let recent = DirectorAccess.shared.recent
-                    viewerIP = recent.isEmpty ? streamManager.spaceViewer : recent
-                    showingSpaceViewer = true
-                } label: {
-                    Label(L.tr("console_pair") + (streamManager.consoleIP.isEmpty ? "" : " ✓ " + streamManager.consoleIP),
-                          systemImage: "rectangle.connected.to.line.below")
-                }
-                if streamManager.consoleIP.isEmpty {
-                    Button {
-                        pairingConsole = false
-                        viewerIP = streamManager.spaceViewer
-                        showingSpaceViewer = true
-                    } label: {
-                        Label(L.tr("disk_share") + (streamManager.spaceViewer.isEmpty ? "" : " · " + streamManager.spaceViewer),
-                              systemImage: "externaldrive")
-                    }
-                }
+            Button {
+                showingSpaceViewer = true
+            } label: {
+                Label(accessTitle, systemImage: "rectangle.connected.to.line.below")
             }
             Menu {
                 Toggle(L.tr("h_horizon"), isOn: $horizonEnabled)
@@ -995,7 +1011,7 @@ struct ContentView: View {
         let s = SettingsManager.shared
         guard let profile = s.profile(for: mode, hdr: cameraManager.hdr),
               let exposure = mode.exposure(fps: s.fps) else { return L.tr("profile_keep") }
-        return "\(recordToDisk ? SettingsManager.shared.recordingBitrate : profile.bitrate) Mbps · GOP \(profile.gop) · \(exposure.localizedLabel)"
+        return "\(s.profileBitrate(profile, local: recordToDisk)) Mbps · GOP \(profile.gop) · \(exposure.localizedLabel)"
     }
 
     private var recommendationMenu: some View {
@@ -1224,18 +1240,7 @@ struct ContentView: View {
                         applySettingsAndStart()
                     }
                 }) {
-                    // Record-style button: red dot to start, red rounded square to stop.
-                    let running = streamManager.isServerRunning
-                    ZStack {
-                        Circle()
-                            .strokeBorder(Color.white, lineWidth: 3)
-                            .frame(width: 68, height: 68)
-                        RoundedRectangle(cornerRadius: running ? 7 : 26, style: .continuous)
-                            .fill(Theme.liveRed)
-                            .frame(width: running ? 28 : 52, height: running ? 28 : 52)
-                    }
-                    .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
-                    .animation(.spring(response: 0.3, dampingFraction: 0.75), value: running)
+                    CameraShutter(running: streamManager.isServerRunning, size: 68)
                 }
                 .buttonStyle(.plain)
                 .disabled(streamManager.isStopping || (!streamManager.isServerRunning && (!cameraManager.isRunning || cameraManager.changingLens || fpsList.isEmpty)))
@@ -1638,7 +1643,6 @@ struct ContentView: View {
         let s = SettingsManager.shared
         s.resolution = resolution
         s.fps = Int(fps) ?? 30
-        s.bitrate = Int(bitrate) ?? 30
         s.gop = Int(gop) ?? 30
         s.videoCodec = codec
         s.audioEnabled = audioEnabled
@@ -1647,4 +1651,110 @@ struct ContentView: View {
         }
     }
 
+}
+
+private struct ConsoleAccessSheet: View {
+    @ObservedObject var manager: StreamManager
+    @Environment(\.dismiss) private var dismiss
+    @State private var viewerIP: String
+    @State private var spaceOnly: Bool
+    @State private var candidate = ""
+    @State private var selectedKey = ""
+    @State private var failed = false
+
+    init(manager: StreamManager, currentIP: String) {
+        self.manager = manager
+        let recent = DirectorAccess.shared.recent
+        let key = manager.approvedConsoleKey
+        let same = !key.isEmpty && key == DirectorAccess.shared.candidate(recent)
+        let address = currentIP.isEmpty || same ? recent : currentIP
+        _viewerIP = State(initialValue: address)
+        _candidate = State(initialValue: DirectorAccess.shared.candidate(address))
+        _selectedKey = State(initialValue: key)
+        _spaceOnly = State(initialValue: manager.consoleIP.isEmpty && !manager.spaceViewer.isEmpty)
+    }
+
+    private var address: String { viewerIP.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var busy: Bool { manager.isServerRunning || manager.isStopping || manager.finishingMovie }
+    private var code: String { candidate.isEmpty ? "" : ConsoleIdentity.fingerprint(candidate) }
+    private var stale: Bool { !selectedKey.isEmpty && selectedKey != candidate }
+    private var remember: Binding<Bool> {
+        Binding(get: { !selectedKey.isEmpty }, set: { selectedKey = $0 ? candidate : "" })
+    }
+
+    private func updateCandidate() {
+        let latest = DirectorAccess.shared.candidate(address)
+        if candidate != latest { candidate = latest }
+    }
+
+    private func confirm() {
+        guard (spaceOnly ? manager.recordToDisk : !busy), SyncService.local(address) else { return }
+        updateCandidate()
+        guard spaceOnly || !stale else { return }
+        do {
+            try manager.approveConsole(ip: address, spaceOnly: spaceOnly, rememberKey: selectedKey)
+            dismiss()
+        } catch { failed = true }
+    }
+
+    var body: some View {
+        NavigationView {
+            Form {
+                if !manager.consoleIP.isEmpty || !manager.spaceViewer.isEmpty {
+                    Section {
+                        if !manager.consoleCode.isEmpty {
+                            Label(L.tr("console_trusted") + " · " + manager.consoleCode, systemImage: "checkmark.shield")
+                                .font(.body.monospacedDigit())
+                            if manager.recordToDisk && manager.spaceViewer.isEmpty {
+                                Text(L.tr("console_space_reset")).font(.footnote)
+                            }
+                        }
+                        Button(L.tr("disk_revoke"), role: .destructive) {
+                            do { try manager.revokeConsole(); dismiss() } catch { failed = true }
+                        }
+                    }
+                }
+                Section {
+                    TextField("IPv4", text: $viewerIP).keyboardType(.numbersAndPunctuation)
+                    if manager.recordToDisk {
+                        Picker(L.tr("console_pair"), selection: $spaceOnly) {
+                            Text(L.tr("console_full")).tag(false)
+                            Text(L.tr("disk_share")).tag(true)
+                        }.pickerStyle(.segmented)
+                    } else {
+                        Label(L.tr("console_rtsp"), systemImage: "viewfinder")
+                    }
+                    if !spaceOnly {
+                        Toggle(L.tr("console_remember"), isOn: remember)
+                            .disabled(code.isEmpty && selectedKey.isEmpty)
+                        if !code.isEmpty {
+                            Label(L.tr("console_code") + " · " + code, systemImage: "checkmark.shield")
+                                .font(.body.monospacedDigit())
+                        }
+                        Text(L.tr(code.isEmpty ? "console_wait" : "console_verify")).font(.footnote)
+                        if stale { Text(L.tr("console_changed")).foregroundColor(.orange) }
+                    }
+                    Button(L.tr(spaceOnly ? "disk_allow" : "console_confirm"), action: confirm)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!SyncService.local(address) || (spaceOnly ? !manager.recordToDisk : busy || stale))
+                } footer: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !spaceOnly && busy { Text(L.tr("console_busy")) }
+                        if spaceOnly && !manager.consoleIP.isEmpty { Text(L.tr("console_downgrade")) }
+                        else if !manager.consoleCode.isEmpty && selectedKey.isEmpty { Text(L.tr("console_temporary")) }
+                        Text(L.tr(!spaceOnly && !selectedKey.isEmpty ? "console_trust_consent" : "disk_consent"))
+                    }
+                }
+            }
+            .onAppear { updateCandidate() }
+            .onChange(of: viewerIP) { _ in updateCandidate() }
+            .onChange(of: spaceOnly) { only in if only { selectedKey = "" } }
+            .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in updateCandidate() }
+            .alert(L.tr("console_save_failed"), isPresented: $failed) {
+                Button("OK") { }
+            }
+            .navigationTitle(L.tr("console_pair")).navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button(L.tr("cancel")) { dismiss() } }
+        }.navigationViewStyle(.stack)
+    }
 }

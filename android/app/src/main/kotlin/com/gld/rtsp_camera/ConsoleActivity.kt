@@ -90,12 +90,15 @@ class ConsoleActivity : AppCompatActivity() {
     private var expanded: Tile? = null
     @Volatile private var visible = false
     private var working = false
+    private var controlsOnly = false
+    private lateinit var viewMode: TextView
     private var discovery: NsdManager.DiscoveryListener? = null
     private val green by lazy { getColor(R.color.live_green) }
     private val red by lazy { getColor(R.color.live_red) }
     private val gold by lazy { getColor(R.color.colorAccent) }
     private val ink = Color.rgb(19,19,19)
     private lateinit var count: TextView
+    private var panel: ConsolePanel? = null
     private var batteryDialog: AlertDialog? = null
     private val batteryRows = mutableMapOf<Tile, TextView>()
     private lateinit var recordAll: TextView
@@ -103,7 +106,7 @@ class ConsoleActivity : AppCompatActivity() {
     private lateinit var footer: LinearLayout
     private lateinit var pageButton: TextView
     private var page = 0
-    private val compact by lazy { resources.configuration.screenWidthDp < 640 }
+    private val compact by lazy { resources.configuration.screenWidthDp < 760 }
     private fun dp(n: Int) = (n * resources.displayMetrics.density).roundToInt()
     private fun row(vertical: Boolean = false) = LinearLayout(this).apply {
         orientation = if (vertical) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
@@ -131,6 +134,14 @@ class ConsoleActivity : AppCompatActivity() {
         minHeight = dp(40)
         setOnClickListener { if (!working) action() }
     }
+    private fun updateViewMode() {
+        viewMode.text = if (controlsOnly) tr("恢复取景","Show feeds") else tr("纯控制","Controls only")
+        viewMode.icon(if (controlsOnly) R.drawable.ic_eye else R.drawable.ic_eye_off)
+        viewMode.setTextColor(if (controlsOnly) gold else Color.WHITE)
+        viewMode.isSelected = controlsOnly
+        peers.values.forEach { it.applyPreview() }
+    }
+
     private fun TextView.enabled(value: Boolean) { isEnabled = value; alpha = if (value) 1f else 0.38f }
     private fun LinearLayout.add(v: View, weight: Float = 0f) {
         val vertical = orientation == LinearLayout.VERTICAL
@@ -148,23 +159,40 @@ class ConsoleActivity : AppCompatActivity() {
         val root = row(true)
         root.setBackgroundColor(Color.BLACK)
         root.setPadding(dp(6),dp(2),dp(6),dp(2))
-        message = text("",12).apply { maxLines = 2; setTextColor(Color.LTGRAY) }
+        message = text("",12).apply {
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setTextColor(Color.LTGRAY)
+            setOnClickListener { AlertDialog.Builder(this@ConsoleActivity)
+                .setTitle(tr("控制台地址","Console addresses")).setMessage(addresses())
+                .setPositiveButton(android.R.string.ok,null).show() }
+        }
         grid = row()
-        val header = row()
-        header.add(text(tr("多机控制台", "Console"),17,true).apply { icon(R.drawable.ic_console,21) })
+        val header = row().apply { setBackgroundResource(R.drawable.bg_scrim_top) }
+        header.add(text(if (compact) "" else tr("多机控制台", "Console"),16,true).apply { icon(R.drawable.ic_console,20) })
         count = button("",true) { showBatteries() }
         header.add(count)
         header.add(message,1f)
-        header.add(button(tr("＋ 添加机位", "+ Add"),true) { addDialog() })
+        controlsOnly = prefs.getBoolean("controlsOnly", false)
+        viewMode = button("") {
+            controlsOnly = !controlsOnly
+            prefs.edit().putBoolean("controlsOnly", controlsOnly).apply()
+            updateViewMode()
+        }
+        updateViewMode()
+        header.add(viewMode)
+        header.add(button(if (compact) "＋" else tr("＋ 添加机位", "+ Add"),true) { addDialog() }.apply {
+            contentDescription = tr("添加机位","Add camera"); minWidth = dp(40)
+        })
         header.add(button(tr("相机模式", "Camera"),icon = R.drawable.ic_flip_camera) {
-            if (peers.values.none { it.active() }) switchRole(false)
-            else AlertDialog.Builder(this).setMessage(tr("离开控制台？机位将继续录制。","Leave console? Cameras will continue recording."))
+            if (peers.values.none { it.active() || it.live() }) switchRole(false)
+            else AlertDialog.Builder(this).setMessage(tr("离开控制台？机位将继续推流或录制。","Leave console? Cameras will keep running."))
                 .setNegativeButton(android.R.string.cancel,null)
                 .setPositiveButton(android.R.string.ok) { _,_ -> switchRole(false) }.show()
         })
         root.add(header)
         root.add(grid,1f)
-        footer = row()
+        footer = row().apply { setBackgroundResource(R.drawable.bg_scrim_bottom) }
         footer.add(button(tr("统一参数","Adjust all"),icon = R.drawable.ic_adjust) { parameters(peers.values.toList()) })
         footer.add(button(tr("同步校时","Sync"),icon = R.drawable.ic_console_sync) { sync(false) })
         footer.add(Space(this),1f)
@@ -174,7 +202,9 @@ class ConsoleActivity : AppCompatActivity() {
         recordAll = button(tr("全部录制","Record all")) { sync(true) }.apply {
             background = null; icon(R.drawable.ic_shutter_pro,40); textSize = 16f
         }
-        stopAll = button(tr("■  全部停止","■  Stop all")) { stop(peers.values.toList()) }.apply { setTextColor(red) }
+        stopAll = button(tr("停止录制","Stop recordings")) {
+            stop(peers.values.filter { it.active() })
+        }.apply { background = null; icon(R.drawable.ic_shutter_stop,40); setTextColor(red) }
         footer.add(recordAll)
         footer.add(stopAll)
         root.add(footer)
@@ -206,6 +236,7 @@ class ConsoleActivity : AppCompatActivity() {
     }
     override fun onStop() {
         visible = false
+        panel?.dismiss()
         message.removeCallbacks(refreshIP)
         peers.values.forEach { it.client.paused = true }
         discovery?.let { runCatching { nsd.stopServiceDiscovery(it) } }
@@ -245,7 +276,7 @@ class ConsoleActivity : AppCompatActivity() {
     private fun addDialog() {
         val panel = row(true).apply { setPadding(dp(16),0,dp(16),0) }
         panel.add(text(addresses(),14,true))
-        panel.add(text(tr("在相机端选择 MP4，在菜单中配对上方控制台地址。","Select MP4 and pair this console IP in the camera menu."),13))
+        panel.add(text(tr("在相机菜单中配对此控制台。同步录制需选择 MP4。","Pair this console in the camera menu. Use MP4 for synced recording."),13))
         val field = EditText(this).apply {
             hint = tr("相机 IPv4","Camera IPv4")
             isSingleLine = true
@@ -271,7 +302,8 @@ class ConsoleActivity : AppCompatActivity() {
         val tile = Tile(ConsoleClient(ip))
         peers[ip] = tile
         tile.client.identity = prefs.getString("id."+ip,"").orEmpty()
-        tile.client.run { tile.poll() }
+        tile.applyPreview()
+        tile.client.run(tile::poll, tile::pollPreview)
     }
     private fun showBatteries() {
         val panel = row(true).apply { setPadding(dp(12),0,dp(12),0) }
@@ -285,7 +317,7 @@ class ConsoleActivity : AppCompatActivity() {
             batteryRows[tile] = entry
             panel.add(entry)
         }
-        batteryDialog = AlertDialog.Builder(this).setTitle(tr("机位电量","Camera batteries"))
+        batteryDialog = AlertDialog.Builder(this).setTitle(tr("电量与温度","Power and temperature"))
             .setView(ScrollView(this).apply { addView(panel) }).setPositiveButton(android.R.string.ok,null)
             .setOnDismissListener { batteryRows.clear(); batteryDialog = null }.show()
         updateControls()
@@ -301,7 +333,10 @@ class ConsoleActivity : AppCompatActivity() {
             label.setTextColor(if ((tile.battery ?: 100) <= 15) red else Color.WHITE)
         }
         recordAll.enabled(!working && peers.isNotEmpty() && peers.values.all { it.client.online && it.ready })
-        stopAll.enabled(!working && peers.values.any { it.active() })
+        val recording = peers.values.any { it.active() }
+        stopAll.enabled(!working && recording)
+        recordAll.visibility = if (recording) View.GONE else View.VISIBLE
+        stopAll.visibility = if (recording) View.VISIBLE else View.GONE
     }
     private fun layoutTiles() {
         grid.removeAllViews()
@@ -324,82 +359,208 @@ class ConsoleActivity : AppCompatActivity() {
         updateControls()
     }
 
+    private fun lensLabels(camera: JSONObject): Map<String, String> {
+        val list = camera.optJSONArray("lenses") ?: return emptyMap()
+        val chinese = resources.configuration.locales[0].language == "zh"
+        return ConsoleLens.labels((0 until list.length()).mapNotNull { i ->
+            val item = list.optJSONObject(i) ?: return@mapNotNull null
+            val id = item.optString("id").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            ConsoleLens(id, item.optString("kind"), item.optString(if (chinese) "name" else "nameEn"),
+                item.optDouble("equivalentFocalLengthMm"))
+        }, chinese)
+    }
+
     private inner class Tile(val client: ConsoleClient) {
-        var rendered = 0L
-        var maxRecordingRate = 0
+        @Volatile var rendered = 0L
+        private var choice = prefs.getInt("preview."+client.ip,1).coerceIn(0,2)
+        private var heatLabel = "—"
+        @Volatile private var lensState = JSONObject()
+        @Volatile var nextLens = 0.0
+        @Volatile var saveFailed = false
+        private val small = resources.configuration.screenWidthDp < 720
+        private val enabledControls = mutableListOf<LinearLayout>()
+        var formatSnapshot = JSONObject()
         @Volatile var shown = false
         var ready = false
         var battery: Int? = null
         var charging = false
         private fun powerLabel() = (battery?.let { "$it%" } ?: "—") + if (charging) " ⚡" else ""
         fun powerText() = displayName()+"     "+client.ip+"     "+
-            if (client.online) powerLabel() else tr("离线","Offline")
+            if (client.online) powerLabel()+"   "+heatLabel else tr("离线","Offline")
+        private fun title(): String {
+            val camera = lensState
+            val lens = lensLabels(camera)[camera.optString("lens")]
+            return if (lens == null || !client.online) displayName() else displayName()+"  ·  "+lens
+        }
         fun displayName() = prefs.getString("alias."+client.identity,"").orEmpty()
             .ifBlank { client.identity.ifEmpty { client.ip } }
         val root = row(true)
-        val name = text(client.ip,13,true).apply { ellipsize = android.text.TextUtils.TruncateAt.END }
-        val recordBadge = text(tr("连接中","Connecting"),13,true).apply {
-            setShadowLayer(4f,0f,1f,Color.BLACK)
+        val name = text(client.ip,13,true).apply {
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            maxLines = 1
         }
+        val recordBadge = text(tr("连接中","Connecting"),12,true)
         val view = ImageView(this@ConsoleActivity)
         val placeholder = text(client.ip,14).apply { setTextColor(Color.LTGRAY) }
-        val status = text("",12).apply { maxLines = 2 }
-        val info = text("",12,true)
-        val rec = button(tr("● 录制","● Rec")) {
-            if (active()) stop(listOf(this)) else send(listOf(this),"recording","recording",true)
-        }.apply { setTextColor(red); enabled(false) }
-        val adjust = button(tr("参数","Adjust"),icon = R.drawable.ic_adjust) { parameters(listOf(this)) }
+        // Keep the camera screen's shutter, scrims and white label / gold value controls.
+        private val rec = ImageButton(this@ConsoleActivity).apply {
+            background = null
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(4),dp(4),dp(4),dp(4))
+            setImageResource(R.drawable.ic_shutter_pro)
+            isEnabled = false
+            setOnClickListener { if (!working && client.online) shutter() }
+        }
+        private val status = text("",if (small) 11 else 12, true).apply {
+            maxLines = 1
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        }
+        private val info = text("",if (small) 10 else 11).apply {
+            maxLines = 1
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setTextColor(Color.LTGRAY)
+        }
+        private val alert = text("",12,true).apply {
+            setBackgroundResource(R.drawable.bg_hud)
+            setTextColor(gold)
+            visibility = View.GONE
+        }
+        private val controls = row().apply { setBackgroundResource(R.drawable.bg_scrim_bottom) }
+        private fun control(title: String, offline: Boolean = false, action: () -> Unit): TextView {
+            val value = text("—",11).apply { maxLines = 1; setTextColor(gold) }
+            val block = row(true).apply {
+                isFocusable = true
+                minimumHeight = dp(44)
+                setBackgroundResource(android.R.drawable.list_selector_background)
+                addView(text(title,12,true).apply { maxLines = 1 })
+                addView(value)
+                setOnClickListener { if (!working) action() }
+            }
+            if (!offline) { block.isEnabled = false; enabledControls.add(block) }
+            controls.add(block,1f)
+            return value
+        }
+        private val adjust = control(tr("参数","Settings")) { parameters(listOf(this)) }
+        private val zoom = control(tr("变焦","Zoom")) { parameters(listOf(this), "zoom") }
+        private val focus = control(tr("对焦","Focus")) { parameters(listOf(this), "focus") }
+        private val preview = control(tr("取景","View"), true) { viewOptions() }
+
         init {
-            root.background = GradientDrawable().apply { setColor(ink); cornerRadius = dp(12).toFloat() }
+            root.background = GradientDrawable().apply { setColor(ink); cornerRadius = dp(10).toFloat() }
             root.clipToOutline = true
             val area = FrameLayout(this@ConsoleActivity)
             area.setBackgroundColor(Color.BLACK)
             area.addView(view,-1,-1)
-            area.addView(placeholder,-1,-1)
+            area.addView(placeholder, FrameLayout.LayoutParams(-1,-1).apply { marginEnd = dp(50) })
             val top = row().apply {
-                setBackgroundColor(0xB3000000.toInt())
-                name.gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                name.maxLines = 1
+                setBackgroundResource(R.drawable.bg_scrim_top)
                 add(name,1f)
                 add(recordBadge)
+                setPadding(dp(4),0,dp(4),dp(8))
+                recordBadge.setShadowLayer(dp(4).toFloat(),0f,1f,Color.BLACK)
+                name.setShadowLayer(dp(4).toFloat(),0f,1f,Color.BLACK)
             }
             area.addView(top,FrameLayout.LayoutParams(-1,-2,Gravity.TOP))
-            info.setBackgroundColor(0x99000000.toInt())
-            info.gravity = Gravity.START or Gravity.CENTER_VERTICAL
-            info.setPadding(dp(8),dp(5),dp(8),dp(5))
-            area.addView(info,FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM))
-            area.setOnClickListener { expanded = if (expanded == null) this else null; layoutTiles() }
-            root.add(area,1f)
-            status.minHeight = dp(24)
-            root.add(status)
-            val bar = row()
-            bar.add(adjust)
-            adjust.enabled(false)
-            bar.add(button(tr("取景","View"),icon = R.drawable.ic_eye) {
-                val choices = arrayOf(tr("关闭取景","Off"),"320 × 180","640 × 360",tr("移除机位","Remove camera"))
-                AlertDialog.Builder(this@ConsoleActivity).setSingleChoiceItems(choices,client.preview) { dialog,n ->
-                    dialog.dismiss()
-                    if (n == 3) {
-                        AlertDialog.Builder(this@ConsoleActivity).setTitle(tr("移除机位？","Remove camera?"))
-                            .setMessage(client.ip+tr(" 的本地录制不会停止。"," will continue any local recording."))
-                            .setNegativeButton(android.R.string.cancel,null)
-                            .setPositiveButton(android.R.string.ok) { _,_ ->
-                                peers.remove(client.ip)
-                                prefs.edit().remove("id."+client.ip).apply()
-                                client.close(); expanded = null; save()
-                            }.show()
-                    } else {
-                        client.preview = n
-                        if (n == 0) { view.setImageDrawable(null); placeholder.text = tr("取景已关闭","View off") }
-                    }
-                }.show()
+            area.addView(rec,FrameLayout.LayoutParams(dp(54),dp(54),Gravity.END or Gravity.CENTER_VERTICAL).apply {
+                marginEnd = dp(6)
             })
-            bar.add(Space(this@ConsoleActivity),1f)
-            bar.add(rec)
-            root.add(bar)
+            val stats = row(true).apply {
+                setBackgroundResource(R.drawable.bg_scrim_bottom)
+                status.setShadowLayer(dp(4).toFloat(),0f,1f,Color.BLACK)
+                info.setShadowLayer(dp(4).toFloat(),0f,1f,Color.BLACK)
+                setPadding(dp(5),dp(13),dp(4),dp(3))
+                addView(status, -1, -2)
+                addView(info, -1, -2)
+                setOnClickListener { status.performClick() }
+            }
+            area.addView(stats,FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM))
+            area.addView(alert,FrameLayout.LayoutParams(-2,-2,Gravity.TOP or Gravity.START).apply {
+                marginStart = dp(8); topMargin = dp(28)
+            })
+            area.setOnClickListener { expanded = if (expanded == null) this else null; layoutTiles() }
+            name.setOnClickListener { if (client.online) parameters(listOf(this), "lens") }
+            root.addView(area,LinearLayout.LayoutParams(-1,0,1f))
+            root.addView(controls,-1,-2)
         }
 
+        fun applyPreview() {
+            client.preview = if (controlsOnly) 0 else choice
+            client.stamp = Double.NaN
+            client.fresh = 0.0
+            client.nextStatus = 0.0
+            view.setImageDrawable(null)
+            view.visibility = if (client.preview == 0) View.GONE else View.VISIBLE
+            preview.text = when (client.preview) { 1 -> "320×180"; 2 -> "640×360"; else -> tr("关闭","Off") }
+            placeholder.textSize = 14f
+            placeholder.setTextColor(Color.LTGRAY)
+            placeholder.text = if (!client.online) client.ip else if (client.preview == 0) tr("纯控制","Controls only")
+                else tr("等待画面","Waiting for preview")
+        }
+
+        private fun viewOptions() {
+            val choices = arrayOf(tr("关闭取景","Off"),"320 × 180","640 × 360",tr("移除机位","Remove camera"))
+            AlertDialog.Builder(this@ConsoleActivity).setSingleChoiceItems(choices,choice) { dialog,n ->
+                dialog.dismiss()
+                if (n == 3) {
+                    AlertDialog.Builder(this@ConsoleActivity).setTitle(tr("移除机位？","Remove camera?"))
+                        .setMessage(client.ip+tr(" 的本地录制不会停止。"," will continue any local recording."))
+                        .setNegativeButton(android.R.string.cancel,null)
+                        .setPositiveButton(android.R.string.ok) { _,_ ->
+                            peers.remove(client.ip)
+                            prefs.edit().remove("id."+client.ip).apply()
+                            client.close(); expanded = null; save()
+                        }.show()
+                } else {
+                    choice = n
+                    prefs.edit().putInt("preview."+client.ip,choice).apply()
+                    if (controlsOnly && n != 0) note(tr("已记住档位，点「恢复取景」启用","Saved. Tap Show feeds to resume."))
+                    applyPreview()
+                }
+            }.show()
+        }
+
+        private fun shutter() {
+            val rtsp = formatSnapshot.optString("output") == "rtsp"
+            when {
+                active() -> stop(listOf(this))
+                rtsp && live() -> AlertDialog.Builder(this@ConsoleActivity)
+                    .setMessage(displayName()+" · "+tr("停止 RTSP 推流？","Stop RTSP streaming?"))
+                    .setNegativeButton(android.R.string.cancel,null)
+                    .setPositiveButton(android.R.string.ok) { _,_ -> send(listOf(this),"stream","streaming",false) }.show()
+                rtsp -> send(listOf(this),"stream","streaming",true)
+                ready -> send(listOf(this),"recording","recording",true)
+            }
+        }
+        fun live() = formatSnapshot.optString("output") == "rtsp" &&
+            (formatSnapshot.optBoolean("streaming") || formatSnapshot.optBoolean("starting"))
         fun active() = client.last.optBoolean("starting") || client.last.optBoolean("recording")
+        // A thumbnail failure must never disable the shutter or mark the camera offline.
+        fun pollPreview() {
+            val c = client
+            val now = ConsoleClock.now()
+            val requested = c.preview
+            if (!shown || !c.online || requested == 0 || (requested == 1 && now-c.fresh < 195)) return
+            try {
+                val p = c.request("preview")
+                if (!shown || !c.online || c.preview != requested || c.paused) return
+                val jpg = p.optString("jpeg")
+                val stamp = p.optDouble("stamp")
+                if (jpg.isEmpty() || c.stamp == stamp || !stamp.isFinite()) return
+                val bytes = Base64.decode(jpg,Base64.DEFAULT)
+                val bitmap = BitmapFactory.decodeByteArray(bytes,0,bytes.size) ?: return
+                runOnUiThread {
+                    if (!c.closed && visible && shown && c.online && c.preview == requested) {
+                        c.stamp = stamp
+                        c.fresh = ConsoleClock.now()
+                        view.setImageBitmap(bitmap)
+                        placeholder.text = ""
+                        rendered++
+                    }
+                }
+            } catch (_: Exception) { /* retry when the next preview is due */ }
+        }
+
         fun poll() {
             val c = client
             val now = ConsoleClock.now()
@@ -409,6 +570,13 @@ class ConsoleActivity : AppCompatActivity() {
                     val d = c.verify()
                     val recording = c.request("recording")
                     val settings = c.request("stream")
+                    if (shown && now >= nextLens) {
+                        nextLens = now + 4000
+                        runCatching { c.request("camera") }.getOrNull()?.let { lensState = it }
+                    }
+                    // Leave room for user commands even when Wi-Fi latency
+                    // exceeds the normal 1.2 s poll period. Keep forced refreshes.
+                    if (c.nextStatus == now + 1200) c.nextStatus = maxOf(c.nextStatus,ConsoleClock.now() + 350)
                     c.last = recording
                     c.online = true
                     if (now - c.lastLog > 4500) {
@@ -424,98 +592,169 @@ class ConsoleActivity : AppCompatActivity() {
                         }
                     }
                 }
-                if (shown && c.online && c.preview > 0 && (c.preview == 2 || now-c.fresh >= 195)) {
-                    val p = c.request("preview")
-                    val jpg = p.optString("jpeg")
-                    if (jpg.isNotEmpty() && c.stamp != p.optDouble("stamp")) {
-                        val bytes = Base64.decode(jpg,Base64.DEFAULT)
-                        val bitmap = BitmapFactory.decodeByteArray(bytes,0,bytes.size) ?: return
-                        c.stamp = p.optDouble("stamp")
-                        c.fresh = now
-                        runOnUiThread { if (!c.closed && visible && shown && c.preview > 0) { view.setImageBitmap(bitmap); placeholder.text = ""; rendered++ } }
-                    }
-                }
             } catch (e: Exception) {
                 c.online = false
                 c.nextStatus = ConsoleClock.now() + 1200
                 runOnUiThread {
                     if (!c.closed) {
                         view.setImageDrawable(null)
+                        border(e.message != "HTTP 403" || active() || live())
                         battery = null
-                        name.text = displayName()
+                        heatLabel = "—"
+                        name.text = title()
                         recordBadge.text = if (e.message == "HTTP 403") tr("等待相机配对","Pair on camera") else tr("离线 · 重连中","Offline · retrying")
                         recordBadge.setTextColor(gold)
+                        placeholder.textSize = 14f
+                        placeholder.setTextColor(Color.LTGRAY)
                         placeholder.text = c.ip
                         status.text = when (e.message) {
                             "HTTP 403" -> tr("在相机菜单中配对本机地址","Pair console in camera menu")
                             "Camera ID changed" -> tr("相机已更换，请移除后重加","Camera changed · remove and re-add")
                             else -> tr("请在相机确认录制状态","Check recording on camera")
                         }
-                        info.text = ""
-                        rec.enabled(false)
-                        adjust.enabled(false)
+                        info.text = if (e.message == "HTTP 403") ConsoleIdentity.shared?.code?.takeIf { it.isNotBlank() }
+                            ?.let { tr("本机校验码  ","Console code  ") + it }.orEmpty() else ""
+                        rec.isEnabled = false
+                        rec.alpha = 0.38f
+                        status.setTextColor(gold)
+                        status.setOnClickListener(null)
+                        ready = false
+                        alert.visibility = View.GONE
+                        enabledControls.forEach { it.isEnabled = false; it.alpha = 0.38f }
+                        adjust.text = "—"; zoom.text = "—"; focus.text = "—"
                         updateControls()
                     }
                 }
             }
         }
 
+        private var borderColor = 0
+        private fun border(fault: Boolean, running: Boolean = false) {
+            // Draw the stroke outside the camera image so it stays visible over bright video.
+            val color = when { fault -> red; running -> green; else -> getColor(R.color.hairline) }
+            if (color == borderColor) return
+            borderColor = color
+            root.foreground = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(if (fault || running) 2 else 1), color)
+            }
+        }
+
         fun render(d: JSONObject, s: JSONObject, format: JSONObject) {
             val c = client
-            maxRecordingRate = if (format.optBoolean("streaming") || s.optBoolean("recording") ||
-                s.optBoolean("stopping") || s.optBoolean("starting")) 0 else format.optInt("maxRecordingBitrate")
+            formatSnapshot = format
             val movieRate = format.optInt("recordingBitrate", format.optInt("bitrate", 1))
             val displayRate = if (format.optString("output") == "file") movieRate else format.optInt("bitrate")
-            val hot = d.optInt("heat") >= 2
-            val bytes = s.optLong("freeBytes",-1)
-            val error = s.optString("error")
+            val rtsp = format.optString("output") == "rtsp"
+            val heat = d.optInt("heat",-1)
+            val hot = heat >= 2
+            val bytes = if (rtsp) -1L else s.optLong("freeBytes",-1)
+            val error = if (rtsp) "" else s.optString("error")
             val stale = shown && c.preview > 0 && c.fresh > 0 && ConsoleClock.now() - c.fresh > 2500
             val secs = s.optInt("seconds")
-            ready = s.optBoolean("ready") && format.optString("output") == "file"
+            val starting = s.optBoolean("starting") || format.optBoolean("starting")
+            val saving = s.optBoolean("stopping") || format.optBoolean("stopping")
+            val running = if (rtsp) format.optBoolean("streaming") else s.optBoolean("recording")
+            val unavailable = !rtsp && !s.optBoolean("folderAvailable", true)
+            if (rtsp) saveFailed = false
+            val fault = unavailable || error.isNotBlank() || heat >= 3 || bytes == 0L || saveFailed
+            ready = s.optBoolean("ready") && format.optString("output") == "file" && !unavailable
+            val time = String.format(Locale.US,"%02d:%02d",secs/60,secs%60)
             recordBadge.text = when {
-                s.optBoolean("starting") -> tr("准备中","Armed")
-                s.optBoolean("recording") -> String.format(Locale.US,"● REC %02d:%02d #%d", secs/60,secs%60,s.optInt("part"))
-                s.optBoolean("stopping") -> tr("保存中","Saving")
-                format.optString("output") != "file" -> "RTSP"
+                starting -> tr("准备中","Starting")
+                saving -> if (rtsp) tr("停止中","Stopping") else tr("保存中","Saving")
+                running && rtsp -> "● LIVE"
+                running -> "● REC $time #"+s.optInt("part")
+                rtsp -> "RTSP"
+                saveFailed -> tr("未确认","Unconfirmed")
+                error.isNotBlank() && ready -> tr("上次录制失败","Last take failed")
                 ready -> tr("● 就绪","● Ready")
                 else -> tr("未就绪","Not ready")
             }
             val sync = c.calibration?.let { String.format(Locale.US,"   ±%.1f ms", it.uncertainty) }.orEmpty()
-            name.text = displayName()
-            recordBadge.setTextColor(if (active()) red else if (ready) green else gold)
-            (root.background as GradientDrawable).setStroke(dp(if (active()) 2 else 1), if (active()) red else 0x28ffffff)
+            name.text = title()
+            recordBadge.setTextColor(when {
+                fault -> red
+                running -> green
+                starting || saving -> gold
+                else -> Color.WHITE
+            })
+            border(fault,running)
             val space = if (bytes >= 0) String.format(Locale.US,"%.1f GB  ≈%.1fh",bytes/1e9,
                 bytes/450e6/movieRate.coerceAtLeast(1)) else "— GB"
-            val heat = if (hot) tr("高温","HOT") else if (d.optInt("heat")==1) tr("温热","Warm") else tr("正常","OK")
+            val thermal = when (heat) {
+                0 -> tr("正常","Normal")
+                1 -> tr("温热","Warm")
+                2 -> tr("高温","Hot")
+                3 -> tr("严重","Critical")
+                else -> "—"
+            }
+            val temp = (d.opt("batteryTempC") as? Number)?.toDouble()?.takeIf { it in -50.0..100.0 }
+            heatLabel = if (temp == null) tr("热状态 ","Thermal ")+thermal else
+                tr("电池 ","Battery ")+String.format(Locale.US,"%.1f°C",temp)+" · "+thermal
             battery = d.optInt("battery",-1).takeIf { it in 0..100 }
             charging = d.optBoolean("charging")
             val warning = when {
+                saveFailed -> tr("停止或保存未确认","Stop or save unconfirmed")
+                bytes == 0L -> tr("存储已满","Disk full")
+                unavailable || error == "disk_error" -> tr("检查存储和目录权限","Check storage access")
+                error == "disk_slow" -> tr("写入过慢","Slow storage")
+                error == "disk_empty" -> tr("未写入视频","No video saved")
                 error.isNotBlank() -> error
+                hot -> tr("请注意散热","Check cooling")
                 bytes in 0..2_000_000_000 -> tr("空间不足","Low disk")
                 (battery ?: 100) <= 15 -> tr("低电量","Low battery")
                 stale -> tr("取景暂停","View paused")
                 else -> ""
             }
-            status.text = space+"     "+heat+"   "+powerLabel()+"  "+warning+"  ›"
-            status.setTextColor(if (warning.isNotEmpty() || hot) gold else Color.LTGRAY)
-            if (stale) { view.setImageDrawable(null); placeholder.text = tr("等待画面","Waiting for preview") }
-            val label = if (s.optBoolean("recording")) String.format(Locale.US,"%.1f fps   %.1f Mb/s   Δ%d",
-                d.optDouble("actualFps"),d.optDouble("mbps"),d.optInt("gaps"))
-                else format.optString("resolution").replace("3840x2160","4K")+"   "+format.optInt("fps")+" fps   "+displayRate+" Mb/s"
+            alert.text = warning
+            alert.visibility = if (warning.isEmpty()) View.GONE else View.VISIBLE
+            alert.setTextColor(if (fault) red else gold)
+            status.text = listOf(powerLabel(),heatLabel,if (rtsp) "RTSP" else if (small) space.substringBefore("  ") else space)
+                .joinToString("    ")+"  ›"
+            status.setTextColor(if (hot || (battery ?: 100) <= 15) gold else Color.WHITE)
+            val resolution = format.optString("resolution").replace("3840x2160","4K")
+                .replace("1920x1080","1080p").replace("1280x720","720p")
+            val label = if (running) {
+                String.format(Locale.US,"%.1f fps   %.1f Mb/s",d.optDouble("actualFps",0.0),d.optDouble("mbps",0.0)) +
+                    if (rtsp) "" else "   Δ"+d.optLong("gaps")
+            } else "$resolution   "+format.optInt("fps")+" fps   $displayRate Mb/s   K:"+format.optInt("gop")
             info.text = label+sync
+            if (c.preview == 0) {
+                info.text = if (running) "$resolution   "+format.optInt("fps")+" fps   $displayRate Mb/s   K:"+format.optInt("gop") else c.ip+sync
+                placeholder.textSize = if (small) 18f else 23f
+                placeholder.setTextColor(if (running) green else Color.WHITE)
+                placeholder.text = when {
+                    running && !rtsp -> time
+                    running -> String.format(Locale.US,"%.1f Mb/s", d.optDouble("mbps",0.0))
+                    rtsp -> "RTSP · $displayRate Mb/s"
+                    else -> "MP4 · $displayRate Mb/s"
+                }
+            } else {
+                placeholder.textSize = 13f
+                placeholder.setTextColor(Color.LTGRAY)
+                if (stale || view.drawable == null) {
+                    view.setImageDrawable(null)
+                    placeholder.text = if (rtsp && running) tr("等待关键帧","Waiting for keyframe") else tr("等待取景","Waiting for preview")
+                }
+            }
+            adjust.text = resolution
+            zoom.text = lensState.optDouble("zoom").takeIf { it.isFinite() }?.let { String.format(Locale.US,"%.2f×",it) } ?: "—"
+            focus.text = when (val f = lensState.optString("focus","—")) { "auto" -> "AF"; else -> f }
             status.setOnClickListener {
                 val details = listOf(
-                    s.optString("folder")+"   "+s.optString("segment"),
+                    powerLabel()+"    "+heatLabel,
+                    if (rtsp) "RTSP" else s.optString("folder")+"   "+s.optString("segment"),
                     if (bytes >= 0) String.format(Locale.US,"%.1f / %.1f GB",bytes/1e9,s.optLong("totalBytes")/1e9) else "",
                     label+"   GOP "+format.optInt("gop"),
-                    tr("帧数 / 估算缺帧","Frames / estimated lost")+"  "+d.optLong("frames")+" / "+d.optLong("gaps"),
-                    tr("最大帧间隔","Largest frame gap")+String.format(Locale.US,"  %.2f ms",d.optDouble("maxGapMs",0.0)),
-                    if (d.has("startAt") && d.has("firstAt")) tr("首帧与预约时间差","First frame vs target")+
+                    if (rtsp) "" else tr("帧数 / 估算缺帧","Frames / estimated lost")+"  "+d.optLong("frames")+" / "+d.optLong("gaps"),
+                    if (rtsp) "" else tr("最大帧间隔","Largest frame gap")+String.format(Locale.US,"  %.2f ms",d.optDouble("maxGapMs",0.0)),
+                    if (!rtsp && d.has("startAt") && d.has("firstAt")) tr("首帧与预约时间差","First frame vs target")+
                         String.format(Locale.US,"  %+.2f ms",d.optDouble("firstAt")-d.optDouble("startAt")) else "",
-                    d.optString("sessionID"), s.optString("file"), error
+                    if (rtsp) "" else d.optString("sessionID"), if (rtsp) "" else s.optString("file"), error
                 )
                 AlertDialog.Builder(this@ConsoleActivity).setTitle(c.identity+" · "+c.ip)
-                    .setNeutralButton(tr("机位名称","Rename")) { _,_ ->
+                    .setNeutralButton(tr("修改机位名称","Rename camera")) { _,_ ->
                         val field = EditText(this@ConsoleActivity).apply {
                             isSingleLine = true
                             filters = arrayOf(android.text.InputFilter.LengthFilter(20))
@@ -523,18 +762,28 @@ class ConsoleActivity : AppCompatActivity() {
                             setText(prefs.getString("alias."+c.identity,""))
                             selectAll()
                         }
-                        AlertDialog.Builder(this@ConsoleActivity).setTitle(tr("机位名称","Camera name")).setView(field)
+                        AlertDialog.Builder(this@ConsoleActivity).setTitle(tr("机位名称","Camera name"))
+                            .setMessage(tr("只在本控制台显示，清空可恢复机位编号。","Local to this console. Clear to restore the camera ID."))
+                            .setView(field)
                             .setNegativeButton(android.R.string.cancel,null)
                             .setPositiveButton(android.R.string.ok) { _,_ ->
                                 prefs.edit().putString("alias."+c.identity,field.text.toString().trim()).apply()
-                                name.text = displayName()
+                                name.text = title()
                             }.show()
                     }
                     .setMessage(details.filter { it.isNotBlank() }.joinToString("\n")).setPositiveButton(android.R.string.ok,null).show()
             }
-            rec.text = if (active()) tr("■ 停止","■ Stop") else tr("● 录制","● Rec")
-            rec.enabled(active() || ready)
-            adjust.enabled(true)
+            val stop = active() || live()
+            rec.contentDescription = when {
+                rtsp && stop -> tr("停止推流","Stop stream")
+                rtsp -> tr("开始推流","Start stream")
+                stop -> tr("停止录制","Stop recording")
+                else -> tr("开始录制","Start recording")
+            }
+            rec.setImageResource(if (stop) R.drawable.ic_shutter_stop else R.drawable.ic_shutter_pro)
+            rec.isEnabled = !saving && (stop || ready || (rtsp && format.optBoolean("ready")))
+            rec.alpha = if (rec.isEnabled) 1f else 0.38f
+            enabledControls.forEach { it.isEnabled = true; it.alpha = 1f }
             updateControls()
         }
     }
@@ -550,6 +799,7 @@ class ConsoleActivity : AppCompatActivity() {
         "HTTP 422" -> tr("参数不支持或时钟过期","Unsupported or expired")
         "HTTP 409" -> tr("相机忙","Busy")
         "HTTP 403" -> tr("请先配对","Pair first")
+        "Output changed" -> tr("输出方式已改变，请重新确认","Output changed. Check camera.")
         "MP4 not ready" -> tr("请检查 MP4 录制设置","Check MP4 settings")
         "Camera ID changed" -> tr("相机已更换，请移除后重加","Camera changed · remove and re-add")
         "RTT > 100 ms", "Clock jitter" -> tr("校时误差过大","Clock jitter")
@@ -562,14 +812,32 @@ class ConsoleActivity : AppCompatActivity() {
             c.action {
                 try {
                     c.verify()
+                    if (key == "streaming" || key == "recording") {
+                        val expected = if (key == "streaming") "rtsp" else "file"
+                        check(c.request("stream").optString("output") == expected) { "Output changed" }
+                    }
+                    val stopping = key == "recording" && value == false
+                    val needsFile = c.last.optBoolean("recording")
                     c.request(route,JSONObject().put(key,value))
+                    if (key == "recording") tile.saveFailed = false
+                    if (route == "camera") tile.nextLens = 0.0
                     c.nextStatus = 0.0
                     note(tile.displayName()+" · "+when {
+                        key == "streaming" && value == false -> tr("正在停止推流","Stopping stream")
+                        key == "streaming" -> tr("正在开始推流","Starting stream")
                         key == "recording" && value == false -> tr("正在保存","Saving")
                         key == "recording" -> tr("准备录制","Starting")
                         else -> tr("参数已发送","Setting sent")
                     })
-                } catch (e: Exception) { note(c.ip+" "+explain(e)) }
+                    if (stopping) {
+                        tile.saveFailed = !c.confirmStop(needsFile)
+                        c.nextStatus = 0.0
+                        if (tile.saveFailed) note(tile.displayName()+" · "+tr("停止或保存未确认","Stop or save unconfirmed"))
+                    }
+                } catch (e: Exception) {
+                    if (key == "recording" && value == false && e.message != "Output changed") tile.saveFailed = true
+                    note(c.ip+" "+explain(e))
+                }
             }
         }
     }
@@ -614,6 +882,7 @@ class ConsoleActivity : AppCompatActivity() {
                         val sync = checkNotNull(c.calibration)
                         c.request("director",JSONObject().put("startAt",start).put("sessionID","M"+utc)
                             .put("offsetMs",utc-anchor+sync.offset).put("uncertaintyMs",sync.uncertainty))
+                        runOnUiThread { peers[c.ip]?.saveFailed = false }
                         c.nextStatus = 0.0
                     } catch (e: Exception) { failures.add(c.ip+" "+explain(e)) }
                     finally { ack.countDown() }
@@ -626,73 +895,18 @@ class ConsoleActivity : AppCompatActivity() {
         }, "TakeCoordinator").start()
     }
 
-    private fun parameters(tiles: List<Tile>) {
-        val first = tiles.firstOrNull()?.client ?: return
-        first.action {
-            try {
-                val d = first.verify()
-                val camera = first.request("camera")
-                val stream = first.request("stream")
-                runOnUiThread {
-                    if (!visible) return@runOnUiThread
-                    val actions = linkedMapOf<String,()->Unit>()
-                    fun choice(label: String, route: String, key: String, options: Map<String,Any>) {
-                        if (options.isEmpty()) return
-                        val title = label+"   "+ (camera.opt(key) ?: d.opt(key) ?: stream.opt(key) ?: "")
-                        actions[title] = {
-                            AlertDialog.Builder(this).setTitle(label).setItems(options.keys.toTypedArray()) { _, i ->
-                                send(tiles,route,key,options.values.elementAt(i))
-                            }.show()
-                        }
-                    }
-                    fun list(label: String, route: String, key: String, options: List<Any>) =
-                        choice(label,route,key,options.associateBy { it.toString() })
-                    fun number(label: String, route: String, key: String, default: Double, integer: Boolean = false) {
-                        actions[label] = {
-                            val input = EditText(this).apply {
-                                inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED or
-                                    android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
-                                setText(if (integer) default.toInt().toString() else default.toString()); selectAll()
-                            }
-                            AlertDialog.Builder(this).setTitle(label).setView(input).setPositiveButton(android.R.string.ok) { _, _ ->
-                                val v = input.text.toString().replace(',','.').toDoubleOrNull()
-                                if (v != null && v.isFinite()) send(tiles,route,key,if (integer) v.toInt() else v)
-                            }.show()
-                        }
-                    }
-                    fun values(obj: JSONObject, key: String): List<Any> {
-                        val array = obj.optJSONArray(key) ?: return emptyList()
-                        return List(array.length()) { array.get(it) }
-                    }
-                    val lenses = values(camera,"lenses").filterIsInstance<JSONObject>().filter { it.optBoolean("selectable") }
-                    if (tiles.size == 1) choice(tr("镜头","Lens"),"camera","lens",lenses.associate {
-                        (it.optString("kind")+" · "+it.getString("id")) to it.getString("id")
-                    })
-                    number(tr("变焦","Zoom")+"  "+camera.optDouble("minZoom")+" – "+camera.optDouble("maxZoom"),
-                        "camera","zoom",camera.optDouble("zoom",1.0))
-                    list(tr("对焦","Focus"),"camera","focus",listOf("auto")+(0..10).map { it/10.0 })
-                    list(tr("白平衡","White balance"),"camera","whiteBalance",values(camera,"whiteBalances"))
-                    list(tr("快门 1/s · 0 自动","Shutter 1/s · 0 auto"),"director","shutter",listOf(0,60,100,120,250,500,1000,2000))
-                    number("ISO","director","iso",d.optDouble("iso",800.0),true)
-                    number(tr("曝光补偿","Exposure bias"),"director","ev",d.optDouble("ev",0.0))
-                    choice(tr("滤镜","Filter"),"director","filter",values(d,"filters").associate {
-                        (when (it) { 0 -> tr("无","Off"); 1 -> tr("黑白","Mono"); 4 -> tr("怀旧","Sepia"); else -> it.toString() }) to it
-                    })
-                    for ((key,label) in listOf("stabilization" to tr("防抖","Stabilization"),"hdr" to "HDR","rotated180" to "180°"))
-                        choice(label,if (key=="rotated180") "camera" else "director",key,mapOf(tr("开","On") to true,tr("关","Off") to false))
-                    val formats = values(stream,"formats").filterIsInstance<JSONObject>()
-                    list(tr("分辨率","Resolution"),"stream","resolution",formats.map { it.getString("resolution") })
-                    list(tr("帧率","FPS"),"stream","fps",formats.filter { it.getString("resolution") == stream.optString("resolution") }.flatMap { values(it,"fps") })
-                    number("RTSP Mbps","stream","bitrate",stream.optDouble("bitrate",20.0),true)
-                    val maximum = tiles.minOf { if (it.client.online) it.maxRecordingRate else 0 }
-                    if (maximum > 0) list("MP4 Mbps", "stream", "recordingBitrate",
-                        RecordingRate.options(maximum, stream.optInt("recordingBitrate")))
-                    number("GOP","stream","gop",stream.optDouble("gop",15.0),true)
-                    list(tr("录制分段","File split"),"recording","segment",MovieSegment.entries.map { it.code })
-                    AlertDialog.Builder(this).setTitle(if (tiles.size==1) tiles.first().displayName() else tr("统一参数","Apply to all"))
-                        .setItems(actions.keys.toTypedArray()) { _, idx -> actions.values.elementAt(idx)() }.show()
-                }
-            } catch (e: Exception) { note(explain(e)) }
+    private fun parameters(tiles: List<Tile>, quick: String? = null) {
+        if (tiles.isEmpty() || working || panel != null) return
+        if (tiles.any { !it.client.online }) {
+            note(tr("请先连接所有选中的机位", "Connect all selected cameras first"))
+            return
         }
+        val single = tiles.singleOrNull()
+        val title = single?.displayName() ?: tr("统一参数", "Adjust all") + " · " + tiles.size
+        val left = single != null && grid.indexOfChild(single.root) > 0 && expanded == null
+        panel = ConsolePanel(this, tiles.map { it.client }, title, left, quick,
+            ::lensLabels, ::explain) { tiles.forEach { it.nextLens = 0.0 } }
+        panel?.setOnDismissListener { panel = null }
+        panel?.show()
     }
 }

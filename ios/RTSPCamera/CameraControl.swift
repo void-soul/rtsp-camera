@@ -153,6 +153,23 @@ struct StreamUpdate: Equatable {
 struct CapabilityRates {
     let resolution: String
     let capture, avc, hevc, hlg: [Int]
+    private let limits: [String: [String: Int]]
+
+    init(resolution: String, capture: [Int], avc: [Int], hevc: [Int], hlg: [Int],
+         limit: (Int, String, Bool) -> Int) {
+        self.resolution = resolution
+        self.capture = capture
+        self.avc = avc
+        self.hevc = hevc
+        self.hlg = hlg
+        func rates(_ fps: [Int], _ codec: String, hdr: Bool = false) -> [String: Int] {
+            var result: [String: Int] = [:]
+            for rate in fps { result[String(rate)] = limit(rate, codec, hdr) }
+            return result
+        }
+        limits = ["h264": rates(avc, "h264"), "h265": rates(hevc, "h265"),
+                  "hlg10": rates(hlg, "h265", hdr: true)]
+    }
 
     func available(_ codec: String, hdr: Bool) -> [Int] {
         if hdr { return codec == "h265" ? hlg : [] }
@@ -162,6 +179,7 @@ struct CapabilityRates {
     func json(_ codec: String, hdr: Bool) -> [String: Any] {
         let fps = capture.filter { avc.contains($0) || hevc.contains($0) || hlg.contains($0) }
         return ["resolution": resolution, "fps": fps, "captureFps": capture,
+                "recordingBitrateLimits": limits,
                 "h264Fps": avc, "h265Fps": hevc, "hlg10Fps": hlg, "availableFps": available(codec, hdr: hdr)]
     }
 }
@@ -173,7 +191,7 @@ import UIKit
 extension StreamManager {
     private func controlRecording(_ enabled: Bool?, caller: String) -> CameraReply {
         let folder = MovieFolder.current
-        let ready = !isServerRunning && !isStopping && !cameraManager.changingLens && cameraManager.isRunning &&
+        let ready = movieFolderReady && !isServerRunning && !isStopping && !cameraManager.changingLens && cameraManager.isRunning &&
             UIApplication.shared.applicationState == .active &&
             (!SettingsManager.shared.audioEnabled || AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
         guard let enabled else {
@@ -186,6 +204,8 @@ extension StreamManager {
                 "file": movieName, "seconds": movieSeconds, "error": movieError,
                 "savedBytes": movieBytes, "durationMs": Int((movieDuration * 1000).rounded())
             ]
+            // Keep the last take's receipt separate from current drive availability.
+            if let storage = movieStorage { status["folderAvailable"] = storage.available }
             if recordToDisk, !spaceViewer.isEmpty, caller == spaceViewer, let space = movieSpace,
                UIApplication.shared.applicationState == .active {
                 status["freeBytes"] = space.free
@@ -224,14 +244,15 @@ extension StreamManager {
                     if !rates.isEmpty { formats.append(["resolution": size.resolutionKey, "fps": rates]) }
                 }
             }
-            let status: [String: Any] = [
+            var status: [String: Any] = [
                 "cameraID": SyncService.shared.cameraID, "ready": ready, "streaming": listening,
                 "recording": recording && !starting, "output": recordToDisk ? "file" : "rtsp",
                 "starting": starting, "stopping": isStopping, "resolution": s.resolution, "fps": s.fps,
-                "recordingBitrate": s.recordingBitrate, "maxRecordingBitrate": s.maxRecordingBitrate,
+                "recordingBitrate": s.recordingBitrate,
                 "bitrate": s.bitrate, "gop": s.gop, "adaptiveBitrate": s.adaptiveBitrate,
                 "mode": s.streamMode.rawValue, "formats": formats
             ]
+            status.merge(RecordingRate.fields(s.maxRecordingBitrate)) { _, new in new }
             guard let body = try? JSONSerialization.data(withJSONObject: status) else { return .busy }
             return CameraReply(code: "200 OK", body: body)
         }
@@ -260,14 +281,17 @@ extension StreamManager {
               capture.streamRates(active, size).contains(fps) else { return .unsupported }
 
         let formatChanged = key != s.resolution || fps != s.fps
-        if let rate = patch.recordingBitrate {
+        if patch.recordingBitrate != nil || patch.bitrate != nil {
             let codec = formatChanged && !patch.manual && s.streamMode != .manual ? "h265" : s.videoCodec
-            guard rate <= RecordingRate.maximum(width: size.width, height: size.height, fps: fps, codec: codec)
+            let limit = RecordingRate.maximum(width: size.width, height: size.height, fps: fps, codec: codec)
+            guard (patch.recordingBitrate ?? 0) <= limit, (patch.bitrate ?? 0) <= min(60, limit)
                 else { return .unsupported }
-            s.recordingBitrate = rate
+            if let rate = patch.recordingBitrate { s.recordingBitrate = rate }
         }
         let resetRate = (patch.bitrate ?? s.bitrate) != s.bitrate ||
             (patch.adaptiveBitrate ?? s.adaptiveBitrate) != s.adaptiveBitrate
+        // An explicit target can equal the current cap but differ from the saved preference.
+        if let bitrate = patch.bitrate { s.bitrate = bitrate }
         let leaveProfile = patch.manual && s.streamMode != .manual
         guard formatChanged || resetRate || leaveProfile || (patch.gop ?? s.gop) != s.gop else {
             if patch.recordingBitrate != nil { remoteSettingsRevision &+= 1 }
@@ -276,7 +300,6 @@ extension StreamManager {
         if leaveProfile { s.streamMode = .manual }
         s.resolution = key
         s.fps = fps
-        if let bitrate = patch.bitrate { s.bitrate = bitrate }
         if let gop = patch.gop { s.gop = gop }
         if let adaptive = patch.adaptiveBitrate { s.adaptiveBitrate = adaptive }
         if formatChanged {
@@ -321,12 +344,15 @@ extension StreamManager {
             guard let catalog = camera.catalog, !camera.lenses.isEmpty else { return .busy }
             let settings = SettingsManager.shared
             return catalog.reply(.init(lens: camera.activeLensID, ready: ready, streaming: isServerRunning, recording: recording,
-                resolution: settings.resolution, fps: settings.fps, codec: settings.videoCodec, hdr: camera.hdr))
+                resolution: settings.resolution, fps: settings.fps, codec: settings.videoCodec, hdr: camera.hdr,
+                maxRecordingBitrate: settings.maxRecordingBitrate))
         }
         if command == .snapshot {
             let lenses: [[String: Any]] = camera.lenses.map { lens in
-                var info: [String: Any] = ["id": lens.uniqueID, "kind": CameraManager.kind(of: lens),
-                                           "selectable": selectable(lens)]
+                let kind = CameraManager.kind(of: lens)
+                let names = CapabilityCatalog.names(for: kind)
+                var info: [String: Any] = ["id": lens.uniqueID, "kind": kind,
+                                           "name": names.zh, "nameEn": names.en, "selectable": selectable(lens)]
                 // On an automatic lens, a zoom request keeps the capture input open.
                 if ready, let active, active.isVirtualDevice,
                    let index = active.constituentDevices.firstIndex(of: lens) {

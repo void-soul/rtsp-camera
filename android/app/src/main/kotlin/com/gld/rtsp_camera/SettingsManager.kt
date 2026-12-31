@@ -9,16 +9,23 @@ class SettingsManager(context: Context) {
 
     init {
         if (!prefs.contains("recording_bitrate")) {
-            prefs.edit().putInt("recording_bitrate", bitrate.coerceIn(1, 60)).apply()
+            prefs.edit().putInt("recording_bitrate", savedBitrate().coerceIn(1, 60)).apply()
         }
     }
 
     val maxRecordingBitrate: Int get() = EncoderTuning.maxRecordingBitrate(
         getWidth(), getHeight(), fps, videoCodec == "h265", hdr)
+    private val savedRecordingBitrate get() = prefs.getInt("recording_bitrate", 10)
     var recordingBitrate: Int
-        get() = prefs.getInt("recording_bitrate", 10).coerceIn(1, maxRecordingBitrate)
+        get() = savedRecordingBitrate.coerceIn(1, maxRecordingBitrate)
         set(value) = prefs.edit().putInt("recording_bitrate", value).apply()
     val outputBitrate: Int get() = if (recordToDisk) recordingBitrate else bitrate
+
+    // A preset may switch codecs. Preview the target format without changing preferences.
+    fun profileBitrate(profile: StreamProfile, local: Boolean): Int {
+        val limit = EncoderTuning.maxRecordingBitrate(getWidth(), getHeight(), fps, profile.codec == "h265", hdr)
+        return if (local) savedRecordingBitrate.coerceIn(1, limit) else minOf(profile.bitrate, limit)
+    }
 
     var recordToDisk: Boolean
         get() = prefs.getBoolean("record_to_disk", false)
@@ -57,9 +64,12 @@ class SettingsManager(context: Context) {
         get() = prefs.getString("language", "auto") ?: "auto"
         set(value) = prefs.edit().putString("language", value).apply()
 
-    var bitrate: Int
-        get() = try { bitrateMbps(prefs.getString("bitrate", null)) }
+    val maxBitrate: Int get() = minOf(60, maxRecordingBitrate)
+    internal fun savedBitrate() = try { bitrateMbps(prefs.getString("bitrate", null)) }
         catch (_: ClassCastException) { bitrateMbps(prefs.getInt("bitrate", 10)) }
+
+    var bitrate: Int
+        get() = savedBitrate().coerceIn(1, maxBitrate)
         set(value) = prefs.edit().putString("bitrate", value.toString()).apply()
 
     var gop: Int

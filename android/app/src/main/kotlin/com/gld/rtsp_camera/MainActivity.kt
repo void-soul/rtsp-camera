@@ -51,7 +51,7 @@ class MainActivity : AppCompatActivity() {
                 val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 contentResolver.takePersistableUriPermission(uri, flags)
                 val old = settingsManager.movieTree
-                uiController.spaceViewer = ""
+                uiController.clearSpaceGrant()
                 settingsManager.movieTree = uri.toString()
                 if (old.isNotBlank() && old != uri.toString()) runCatching {
                     contentResolver.releasePersistableUriPermission(android.net.Uri.parse(old), flags)
@@ -145,6 +145,16 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         isOnScreen = true
+        // Restore before advertising, serving requests or binding camera outputs.
+        uiController.restoreConsoleGrant()
+        // Paired consoles need the same reading even with the local HUD hidden.
+        try {
+            ContextCompat.registerReceiver(this, batteryReceiver,
+                IntentFilter(Intent.ACTION_BATTERY_CHANGED), ContextCompat.RECEIVER_NOT_EXPORTED)
+            batteryListening = true
+        } catch (error: SecurityException) {
+            Log.w("MainActivity", "Battery data unavailable", error)
+        }
         ad.start()
         SyncService.cameraControl = cameraControl
         updateSyncService()
@@ -153,10 +163,15 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         syncHandler.removeCallbacks(syncRunnable)
+        if (batteryListening) {
+            unregisterReceiver(batteryReceiver)
+            batteryListening = false
+        }
+        batteryTempC = null
         super.onStop()
         isOnScreen = false
-        uiController.spaceViewer = ""
-        DirectorAccess.peer = ""
+        // A replacement activity may already own the camera endpoint.
+        if (SyncService.cameraControl === cameraControl) uiController.suspendConsoleGrant()
         ad.stop()
         // CameraX may never produce the first format/frame with a stopped lifecycle.
         // Leave already listening sessions alone.
@@ -371,38 +386,32 @@ class MainActivity : AppCompatActivity() {
     // ACTION_BATTERY_CHANGED supplies the latest reading on registration, then updates
     // on system broadcasts. No extra per-second polling or thermal policy changes.
     private var batteryListening = false
+    internal var batteryTempC: Double? = null
+        private set
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action != Intent.ACTION_BATTERY_CHANGED) return
             val raw = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
             val present = intent.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true)
-            val celsius = PerformanceMonitor.batteryCelsius(raw, present)
-            findViewById<android.widget.TextView>(R.id.tvBatteryTemperature).text =
-                if (celsius == null) getString(R.string.battery_temperature_unavailable)
-                else getString(R.string.battery_temperature, celsius)
+            batteryTempC = PerformanceMonitor.batteryCelsius(raw, present)
+            if (settingsManager.perfMonitorEnabled) showBatteryTemperature()
         }
+    }
+
+    private fun showBatteryTemperature() {
+        findViewById<android.widget.TextView>(R.id.tvBatteryTemperature).text =
+            batteryTempC?.let { getString(R.string.battery_temperature, it) }
+                ?: getString(R.string.battery_temperature_unavailable)
     }
 
     private fun stopPerfMonitor() {
         perfHandler.removeCallbacks(perfRunnable)
-        if (batteryListening) {
-            unregisterReceiver(batteryReceiver)
-            batteryListening = false
-        }
     }
 
     fun updatePerfMonitorPolling() {
         stopPerfMonitor()
         if (settingsManager.perfMonitorEnabled) {
-            val battery = findViewById<android.widget.TextView>(R.id.tvBatteryTemperature)
-            battery.setText(R.string.battery_temperature_unavailable)
-            try {
-                ContextCompat.registerReceiver(this, batteryReceiver,
-                    IntentFilter(Intent.ACTION_BATTERY_CHANGED), ContextCompat.RECEIVER_NOT_EXPORTED)
-                batteryListening = true
-            } catch (error: SecurityException) {
-                Log.w("MainActivity", "Battery data unavailable", error)
-            }
+            showBatteryTemperature()
             perfMonitor = PerformanceMonitor()
             perfHandler.post(perfRunnable)
         }

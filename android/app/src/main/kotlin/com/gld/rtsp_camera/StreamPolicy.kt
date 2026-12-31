@@ -258,6 +258,9 @@ internal object RecordingRate {
         return min(format, hardware)
     }
 
-    fun options(maximum: Int, current: Int) = (choices + maximum + current)
-        .filter { it in 1..maximum }.distinct().sorted()
+    // Older peers only publish a ceiling. Every integer up to it remains writable.
+    fun options(maximum: Int, current: Int = 0, presets: List<List<Int>> = emptyList()): List<Int> {
+        val common = presets.reduceOrNull { a, b -> a.filter { it in b } } ?: choices
+        return (common + maximum + current).filter { it in 1..maximum }.distinct().sorted()
+    }
 }

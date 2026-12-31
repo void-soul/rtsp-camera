@@ -5,7 +5,14 @@ import org.junit.Test
 
 class CapabilityCatalogTest {
     private val rates = FormatRates("3840x2160", listOf(24, 30, 60, 120),
-        listOf(24, 30), listOf(30, 60), listOf(30))
+        listOf(24, 30), listOf(30, 60), listOf(30)) { fps, hevc, hdr ->
+        when {
+            hdr -> 110
+            !hevc -> 92
+            fps == 60 -> 200
+            else -> 160
+        }
+    }
 
     @Test fun noCrossProductBetweenFormatsCodecsAndDynamicRanges() {
         assertEquals(listOf(24, 30, 60), rates.fps)
@@ -18,7 +25,7 @@ class CapabilityCatalogTest {
     }
 
     @Test fun capabilitiesRemainStableWhenChangingConfiguration() {
-        val state = CapabilityState("0", true, true, "3840x2160", 30, "h265", true, false)
+        val state = CapabilityState("0", true, true, "3840x2160", 30, "h265", true, false, false, 110)
         val hdr = rates.json(state)
         val sdr = rates.json(state.copy(hdr = false))
         assertEquals("[24,30,60,120]", hdr.getJSONArray("captureFps").toString())
@@ -26,6 +33,32 @@ class CapabilityCatalogTest {
         assertEquals("[30]", hdr.getJSONArray("availableFps").toString())
         assertEquals("[30,60]", sdr.getJSONArray("availableFps").toString())
         assertEquals(hdr.toString(), rates.json(state).toString())
+    }
+
+    @Test fun recordingLimitsContainOnlyValidCodecFpsPairs() {
+        val state = CapabilityState("0", true, false, "3840x2160", 30, "h265", false, false, false, 160)
+        val limits = rates.json(state).getJSONObject("recordingBitrateLimits")
+        val hevc = limits.getJSONObject("h265")
+        assertEquals(160, hevc.getInt("30"))
+        assertEquals(200, hevc.getInt("60"))
+        assertFalse(hevc.has("120"))
+        assertFalse(hevc.has("24"))
+        assertEquals(92, limits.getJSONObject("h264").getInt("24"))
+        assertEquals(110, limits.getJSONObject("hlg10").getInt("30"))
+        assertFalse(limits.getJSONObject("hlg10").has("60"))
+    }
+
+    @Test fun advertisedPresetsMatchBothMenusAndRespectOlderPeers() {
+        val body = org.json.JSONObject().putBitrates(92)
+        assertEquals(60, body.getInt("maxBitrate"))
+        assertEquals(92, body.getInt("maxRecordingBitrate"))
+        assertEquals(RecordingRate.options(92), body.getJSONArray("recordingBitrateOptions").toList())
+        assertEquals(RecordingRate.options(60), body.getJSONArray("bitrateOptions").toList())
+        assertEquals(37, body.putBitrates(37).getInt("maxBitrate"))
+        assertEquals(listOf(40, 80, 92), RecordingRate.options(92, 150,
+            listOf(listOf(40, 80, 92), listOf(40, 50, 80, 100, 200))))
+        assertEquals(listOf(40, 73, 80, 92), RecordingRate.options(92, 73, listOf(listOf(40, 80))))
+        assertTrue(RecordingRate.options(0, 50).isEmpty())
     }
 
     @Test fun getRequiresNoBody() {

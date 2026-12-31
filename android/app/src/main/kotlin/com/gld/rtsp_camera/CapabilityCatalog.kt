@@ -6,9 +6,23 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Only metadata from normal capture sessions. Never open a camera or an encoder to answer HTTP. */
-internal data class FormatRates(
-    val size: String, val capture: List<Int>, val avc: List<Int>, val hevc: List<Int>, val hlg: List<Int>
+internal fun JSONObject.putBitrates(maximum: Int): JSONObject {
+    val rtsp = minOf(60, maximum)
+    return put("maxBitrate", rtsp).put("bitrateOptions", JSONArray(RecordingRate.options(rtsp)))
+        .put("maxRecordingBitrate", maximum)
+        .put("recordingBitrateOptions", JSONArray(RecordingRate.options(maximum)))
+}
+
+internal class FormatRates(
+    val size: String, val capture: List<Int>, val avc: List<Int>, val hevc: List<Int>, val hlg: List<Int>,
+    limit: (fps: Int, hevc: Boolean, hdr: Boolean) -> Int
 ) {
+    // Built on the discovery worker. Unsupported combinations have no entry.
+    private val limits = JSONObject()
+        .put("h264", JSONObject(avc.associate { it.toString() to limit(it, false, false) }))
+        .put("h265", JSONObject(hevc.associate { it.toString() to limit(it, true, false) }))
+        .put("hlg10", JSONObject(hlg.associate { it.toString() to limit(it, true, true) }))
+
     val fps = capture.filter { it in avc || it in hevc || it in hlg }
 
     fun available(codec: String, hdr: Boolean, alternate: Boolean) = when {
@@ -19,6 +33,7 @@ internal data class FormatRates(
     }
 
     fun json(state: CapabilityState) = JSONObject().put("resolution", size)
+        .put("recordingBitrateLimits", limits)
         .put("captureFps", JSONArray(capture)).put("fps", JSONArray(fps))
         .put("h264Fps", JSONArray(avc)).put("h265Fps", JSONArray(hevc)).put("hlg10Fps", JSONArray(hlg))
         .put("availableFps", JSONArray(available(state.codec, state.hdr, state.alternate)))
@@ -26,7 +41,8 @@ internal data class FormatRates(
 
 internal data class CapabilityState(
     val lens: String, val ready: Boolean, val streaming: Boolean, val size: String,
-    val fps: Int, val codec: String, val hdr: Boolean, val alternate: Boolean, val recording: Boolean = false
+    val fps: Int, val codec: String, val hdr: Boolean, val alternate: Boolean, val recording: Boolean,
+    val maxRecordingBitrate: Int
 )
 
 internal class CapabilityCatalog(context: Context, lenses: List<CameraLens>, sizes: List<String>) {
@@ -44,21 +60,17 @@ internal class CapabilityCatalog(context: Context, lenses: List<CameraLens>, siz
             // advertise those guesses as discovered capabilities.
             if (size !in c.durations) return@mapNotNull null
             val rates = c.rates(size)
+            val width = size.substringBefore('x').toInt()
+            val height = size.substringAfter('x').toInt()
             if (rates.isEmpty()) null else FormatRates(size, rates,
                 rates.filter { c.encoderSupports(size, it, false) },
                 rates.filter { c.encoderSupports(size, it, true) },
-                rates.filter { c.encoderSupports(size, it, true, true) })
-        }
-        val (name, nameEn) = when (lens.kind) {
-            LensKind.AUTO -> "自动多摄" to "Auto"
-            LensKind.WIDE -> "后置主摄" to "Wide"
-            LensKind.ULTRA -> "超广角" to "Ultra Wide"
-            LensKind.TELE -> "长焦" to "Telephoto"
-            LensKind.FRONT -> "前置摄像头" to "Front"
-            LensKind.OTHER -> "其他摄像头" to "Other"
+                rates.filter { c.encoderSupports(size, it, true, true) }) { fps, hevc, hdr ->
+                EncoderTuning.maxRecordingBitrate(width, height, fps, hevc, hdr)
+            }
         }
         val info = JSONObject().put("id", lens.key).put("kind", lens.kind.name.lowercase())
-            .put("name", name).put("nameEn", nameEn).put("position", lens.position)
+            .put("name", lens.kind.nameZh).put("nameEn", lens.kind.nameEn).put("position", lens.position)
             .put("minZoom", c.minZoom).put("maxZoom", c.maxZoom)
             .put("switchZoom", lens.logicalZoom).put("focalLengthMm", lens.focalMm)
             .put("equivalentFocalLengthMm", lens.mm.takeUnless { lens.kind == LensKind.AUTO })
@@ -84,6 +96,9 @@ internal class CapabilityCatalog(context: Context, lenses: List<CameraLens>, siz
         Entry(lens.key, info, formats)
     }
 
+    fun format(lens: String, size: String): FormatRates? =
+        entries.firstOrNull { it.id == lens }?.formats?.firstOrNull { it.size == size }
+
     // After publication only the UI thread accesses this one-entry cache.
     private var cached: Pair<CapabilityState, CameraReply>? = null
 
@@ -97,7 +112,7 @@ internal class CapabilityCatalog(context: Context, lenses: List<CameraLens>, siz
                 .put("formats", JSONArray(entry.formats.map { it.json(state) }))
             list.put(entry.info)
         }
-        val body = root.put("ready", state.ready).put("streaming", state.streaming && !state.recording).put("recording", state.recording)
+        val body = root.putBitrates(state.maxRecordingBitrate).put("ready", state.ready).put("streaming", state.streaming && !state.recording).put("recording", state.recording)
             .put("lens", state.lens).put("resolution", state.size).put("fps", state.fps)
             .put("codec", state.codec).put("hdr", state.hdr).put("lenses", list)
         return CameraReply("200 OK", capabilities = CapabilityResponse(body.toString(), state.streaming)).also { cached = state to it }

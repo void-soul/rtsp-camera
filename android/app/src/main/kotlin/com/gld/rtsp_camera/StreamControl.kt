@@ -68,17 +68,26 @@ internal class StreamControl(
         if (!foreground || command.peer.isEmpty() || command.peer != DirectorAccess.peer) return CameraReply("403 Forbidden")
         if (command.view) return camera.finder.read(command.low)
         val caps = camera.getCameraCaps() ?: return CameraReply.busy
+        val shutter = s.shutter
+        val autoExposure = caps.autoExposure(shutter, s.manualIso && !s.autoProfile)
         val payload = command.data
         if (payload == null) {
             val battery = activity.getSystemService(android.os.BatteryManager::class.java)
+            val adjustable = controlsReady
             val heat = when (stream.thermalStatus()) { in 4..6 -> 3; 3 -> 2; 1,2 -> 1; else -> 0 }
             camera.finder.hot = heat >= 2
             val data = stream.takeStats.snapshot().put("cameraID",SyncService.cameraID).put("heat",heat)
                 .put("battery",battery.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY))
                 .put("charging",battery.isCharging).put("actualFps",stream.getPushFps()).put("mbps",stream.getSentMbps())
                 .put("filter",camera.currentEffectMode).put("filters",JSONArray(caps.supportedEffects))
-                .put("shutter",s.shutter).put("iso",s.sensorIso).put("ev",camera.exposureIndex)
+                .put("shutter",shutter).put("iso",s.sensorIso).put("ev",camera.exposureIndex)
+                .put("shutterDenominator", shutter).put("shutterOptions", JSONArray(caps.shutterOptions(s.fps)))
+                .put("minEV", caps.minEv).put("maxEV", caps.maxEv).put("evStep", camera.selectedLens?.evStep)
+                .put("evAdjustable", adjustable && autoExposure && caps.minEv < caps.maxEv)
+                .put("isoAdjustable", adjustable && shutter != 0 && caps.iso != null)
                 .put("stabilization",s.stabilization).put("hdr",s.hdr)
+            caps.iso?.let { data.put("minISO", it.first).put("maxISO", it.last) }
+            activity.batteryTempC?.let { data.put("batteryTempC", it) }
             return CameraReply("200 OK",data.toString())
         }
         val values = runCatching { JSONObject(String(payload,Charsets.UTF_8)) }.getOrNull()
@@ -104,8 +113,7 @@ internal class StreamControl(
                 s.manualIso = false
             }
             "iso" -> {
-                if (n==null || s.shutter==0 || caps.iso==null || n !in caps.iso) return CameraReply.unsupported
-                val shutter = s.shutter
+                if (n==null || shutter==0 || caps.iso==null || n !in caps.iso) return CameraReply.unsupported
                 s.streamMode = StreamMode.MANUAL
                 s.shutter = shutter
                 s.sensorIso = n
@@ -113,8 +121,8 @@ internal class StreamControl(
             }
             "ev" -> {
                 val value = (v as? Number)?.toDouble() ?: return CameraReply.unsupported
-                if (value!=value.toInt().toDouble() || value.toInt() !in caps.minEv..caps.maxEv ||
-                    (s.shutter!=0 && (!caps.priority || s.manualIso))) return CameraReply.unsupported
+                if (value!=value.toInt().toDouble() || value.toInt() !in caps.minEv..caps.maxEv || !autoExposure)
+                    return CameraReply.unsupported
                 camera.dialExposure(value.toInt())
             }
             "filter" -> {
@@ -181,22 +189,32 @@ internal class StreamControl(
         return if (stream.recording) CameraReply.accepted else CameraReply.busy
     }
 
-    fun capabilities(): CameraReply {
-        val catalog = camera.catalog ?: return CameraReply.busy
-        val lens = camera.selectedLens ?: return CameraReply.busy
-        val active = stream.isStreaming()
+    private fun recordingLimit(size: String, fps: Int, hevc: Boolean) =
+        EncoderTuning.maxRecordingBitrate(size.substringBefore('x').toInt(), size.substringAfter('x').toInt(),
+            fps, hevc, s.hdr)
+
+    // CameraX may negotiate another size and the encoder may fall back to AVC.
+    // Both endpoints must report the same limit for the actual format.
+    private fun currentFormat(active: Boolean): CapabilityState {
         val codec = if (active) {
             if (stream.getActiveCodecName() == "H.265") "h265" else "h264"
         } else s.videoCodec
         val size = if (active && camera.actualVideoWidth > 0)
             "${camera.actualVideoWidth}x${camera.actualVideoHeight}" else s.resolution
-        return catalog.reply(CapabilityState(lens.key, controlsReady, active, size, s.fps, codec, s.hdr,
-            !active && s.autoProfile, stream.recording))
+        return CapabilityState(camera.selectedLens?.key.orEmpty(), controlsReady, active, size, s.fps, codec,
+            s.hdr, !active && s.autoProfile, stream.recording, recordingLimit(size, s.fps, codec == "h265"))
+    }
+
+    fun capabilities(): CameraReply {
+        val catalog = camera.catalog ?: return CameraReply.busy
+        if (camera.selectedLens == null) return CameraReply.busy
+        return catalog.reply(currentFormat(stream.isStreaming()))
     }
 
     fun handle(patch: StreamUpdate?): CameraReply {
         val active = stream.isStreaming()
         if (patch == null) {
+            val current = currentFormat(active)
             val formats = JSONArray()
             if (camera.getCameraCaps() != null) for (size in sizes) {
                 val rates = camera.rates(size)
@@ -206,8 +224,10 @@ internal class StreamControl(
                 .put("ready", ready).put("streaming", active && !stream.isStarting() && !stream.recording)
                 .put("recording", stream.recording && !stream.isStarting()).put("output", if (s.recordToDisk) "file" else "rtsp")
                 .put("starting", stream.isStarting()).put("stopping", stream.finishingMovie)
-                .put("resolution", s.resolution).put("fps", s.fps).put("bitrate", s.bitrate)
-                .put("recordingBitrate", s.recordingBitrate).put("maxRecordingBitrate", s.maxRecordingBitrate)
+                .put("resolution", current.size).put("fps", current.fps)
+                .put("bitrate", minOf(s.bitrate, current.maxRecordingBitrate))
+                .put("recordingBitrate", minOf(s.recordingBitrate, current.maxRecordingBitrate))
+                .putBitrates(current.maxRecordingBitrate)
                 .put("gop", s.gop).put("adaptiveBitrate", s.adaptiveBitrate)
                 .put("mode", s.streamMode.name.lowercase()).put("formats", formats)
             return CameraReply("200 OK", snapshot.toString())
@@ -236,18 +256,20 @@ internal class StreamControl(
         if (active && (sizeChanged || patch.recordingBitrate != null)) return CameraReply.busy
         if (!patch.valid() || size !in sizes || fps !in camera.rates(size, allowAlternate = !patch.manual))
             return CameraReply.unsupported
-        patch.recordingBitrate?.let { rate ->
+        if (patch.recordingBitrate != null || patch.bitrate != null) {
             val hevc = if (!patch.manual && s.autoProfile && (sizeChanged || fpsChanged))
                 camera.getCameraCaps()?.encoderSupports(size, fps, true, s.hdr, true) == true
             else s.videoCodec == "h265"
-            val limit = EncoderTuning.maxRecordingBitrate(size.substringBefore('x').toInt(),
-                size.substringAfter('x').toInt(), fps, hevc, s.hdr)
-            if (rate > limit) return CameraReply.unsupported
+            val limit = recordingLimit(size, fps, hevc)
+            if ((patch.recordingBitrate ?: 0) > limit || (patch.bitrate ?: 0) > minOf(limit, 60))
+                return CameraReply.unsupported
         }
         val resetRate = patch.bitrate?.let { it != s.bitrate } == true ||
             patch.adaptiveBitrate?.let { it != s.adaptiveBitrate } == true
         val gopChanged = patch.gop?.let { it != s.gop } == true
         val leaveProfile = patch.manual && s.autoProfile
+        // An explicit target can equal the current cap but differ from the saved preference.
+        patch.bitrate?.let { s.bitrate = it }
         patch.recordingBitrate?.let { s.recordingBitrate = it }
         if (!sizeChanged && !fpsChanged && !resetRate && !gopChanged && !leaveProfile) {
             if (patch.recordingBitrate != null) ui.refreshBitrateLabel()
@@ -257,7 +279,6 @@ internal class StreamControl(
         if (leaveProfile) s.streamMode = StreamMode.MANUAL
         if (sizeChanged) s.resolution = size
         if (fpsChanged) s.fps = fps
-        patch.bitrate?.let { s.bitrate = it }
         patch.gop?.let { s.gop = it }
         patch.adaptiveBitrate?.let { s.adaptiveBitrate = it }
         ui.deactivateDial()

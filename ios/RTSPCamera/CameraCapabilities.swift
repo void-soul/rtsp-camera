@@ -171,6 +171,17 @@ import UIKit
 /// A read-only snapshot built off the capture queues. Never create an input or a
 /// compression session to probe inactive cameras while another camera is live.
 final class CapabilityCatalog {
+    static func names(for kind: String) -> (zh: String, en: String) {
+        switch kind {
+        case "auto": return ("自动多摄", "Auto")
+        case "front": return ("前置摄像头", "Front")
+        case "ultra": return ("超广角", "Ultra Wide")
+        case "tele": return ("长焦", "Telephoto")
+        case "wide": return ("后置主摄", "Wide")
+        default: return ("其他摄像头", "Other")
+        }
+    }
+
     struct State: Equatable {
         let lens: String
         let ready, streaming, recording: Bool
@@ -178,6 +189,7 @@ final class CapabilityCatalog {
         let fps: Int
         let codec: String
         let hdr: Bool
+        let maxRecordingBitrate: Int
     }
 
     private struct Entry {
@@ -209,14 +221,7 @@ final class CapabilityCatalog {
         let discovered: [Entry] = devices.map { device in
             let caps = CameraCapabilities(device: device)
             let kind = CameraManager.kind(of: device)
-            let names: (String, String)
-            switch kind {
-            case "auto": names = ("自动多摄", "Auto")
-            case "front": names = ("前置摄像头", "Front")
-            case "ultra": names = ("超广角", "Ultra Wide")
-            case "tele": names = ("长焦", "Telephoto")
-            default: names = ("后置主摄", "Wide")
-            }
+            let names = Self.names(for: kind)
             let all = device.formats
             var usable: [AVCaptureDevice.Format] = []
             let formats = caps.resolvedResolutions.compactMap { size -> CapabilityRates? in
@@ -238,10 +243,12 @@ final class CapabilityCatalog {
                 let hevc = codecs.contains(kCMVideoCodecType_HEVC)
                 return CapabilityRates(resolution: size.resolutionKey, capture: capture,
                     avc: codecs.contains(kCMVideoCodecType_H264) ? normal : [],
-                    hevc: hevc ? normal : [], hlg: hevc ? ten : [])
+                    hevc: hevc ? normal : [], hlg: hevc ? ten : []) { fps, codec, _ in
+                    RecordingRate.maximum(width: size.width, height: size.height, fps: fps, codec: codec)
+                }
             }
             var info: [String: Any] = [
-                "id": device.uniqueID, "kind": kind, "name": names.0, "nameEn": names.1,
+                "id": device.uniqueID, "kind": kind, "name": names.zh, "nameEn": names.en,
                 "position": device.position == .front ? "front" : "back",
                 "minZoom": caps.minZoom, "maxZoom": caps.maxZoom,
                 "manualFocus": caps.manualFocus, "autoFocus": device.isFocusModeSupported(.continuousAutoFocus),
@@ -302,7 +309,7 @@ final class CapabilityCatalog {
             info["formats"] = entry.formats.map { $0.json(state.codec, hdr: state.hdr) }
             return info
         }
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "cameraID": SyncService.shared.cameraID, "platform": "ios", "model": model,
             "deviceName": UIDevice.current.model, "osVersion": UIDevice.current.systemVersion,
             "appVersion": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
@@ -310,6 +317,7 @@ final class CapabilityCatalog {
             "resolution": state.resolution, "fps": state.fps, "codec": state.codec,
             "hdr": state.hdr, "lenses": list
         ]
+        body.merge(RecordingRate.fields(state.maxRecordingBitrate)) { _, new in new }
         guard let data = try? JSONSerialization.data(withJSONObject: body) else { return .busy }
         let reply = CameraReply(code: "200 OK", capabilities: CapabilityResponse(data, streaming: state.streaming))
         cached = (state, reply)

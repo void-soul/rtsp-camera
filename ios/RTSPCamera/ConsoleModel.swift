@@ -22,6 +22,51 @@ extension Dictionary where Key == String, Value == Any {
     func string(_ key: String) -> String { self[key] as? String ?? "" }
 }
 
+/// Keep camera IDs strictly as command values, including on older peers that
+/// only send a lens kind. Number duplicates before filtering unavailable lenses.
+struct ConsoleLenses {
+    struct Option: Identifiable {
+        let id: String
+        var title: String
+        let selectable: Bool
+    }
+    let options: [Option]
+    let selected: String
+    let current: String
+
+    init(_ camera: ConsoleJSON) {
+        let lenses = camera["lenses"] as? [ConsoleJSON] ?? []
+        let nameKey = consoleText("name", "nameEn")
+        var seen = Set<String>()
+        var rows = [Option]()
+        var focalLengths = [String: String]()
+        for lens in lenses {
+            let id = lens.string("id")
+            guard !id.isEmpty, seen.insert(id).inserted else { continue }
+            let kind = CapabilityCatalog.names(for: lens.string("kind"))
+            let name = lens.string(nameKey).trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = name.isEmpty || name == id ? consoleText(kind.zh, kind.en) : name
+            rows.append(Option(id: id, title: title, selectable: lens.flag("selectable")))
+            let mm = lens.number("equivalentFocalLengthMm", lens.number("focalLengthMm"))
+            if (0.1...5000).contains(mm) {
+                focalLengths[id] = String(format: mm < 10 ? "%.1f mm" : "%.0f mm", mm)
+            }
+        }
+        let groups = Dictionary(grouping: rows.indices, by: { rows[$0].title })
+        for indices in groups.values where indices.count > 1 {
+            let sizes = indices.compactMap { focalLengths[rows[$0].id] }
+            let distinct = Set(sizes).count == indices.count
+            for (n, index) in indices.enumerated() {
+                rows[index].title += distinct ? " · " + sizes[n] : " \(n + 1)"
+            }
+        }
+        let id = camera.string("lens")
+        selected = id
+        options = rows
+        current = rows.first { $0.id == id }?.title ?? "—"
+    }
+}
+
 // Keep image changes local to one tile. A hidden tile still reports recording health.
 @MainActor final class ConsolePeer: ObservableObject, Identifiable {
     let client: ConsoleClient
@@ -30,14 +75,66 @@ extension Dictionary where Key == String, Value == Any {
     @Published var alias = ""
     @Published var director = ConsoleJSON()
     @Published var disk = ConsoleJSON()
+    @Published var lens = ConsoleJSON() {
+        didSet { lensTitle = ConsoleLenses(lens).current }
+    }
+    private(set) var lensTitle = "—"
+    var tileVisible = false
+    var inspecting = false {
+        didSet {
+            if inspecting { refreshControls() }
+        }
+    }
+    // Don't let a status request that started before a command overwrite its readback.
+    private var controlRevision = 0
+    private(set) var awaitingControls = false
+    func refreshControls() {
+        controlRevision &+= 1
+        awaitingControls = true
+        nextStatus = 0
+    }
     @Published var format = ConsoleJSON()
     @Published var problem = consoleText("连接中", "Connecting")
     @Published var frame: UIImage?
-    @Published var quality = 1 {
-        didSet { if quality == 0 { frame = nil } }
+    @Published var quality: Int {
+        didSet {
+            guard oldValue != quality else { return }
+            UserDefaults.standard.set(quality, forKey: "console.quality." + id)
+            updatePreview()
+        }
     }
     @Published var clock: ConsoleClock?
-    var shown = true
+    var shown = false {
+        didSet { if shown != oldValue { updatePreview() } }
+    }
+
+    // Android can report a battery measurement. iOS only exposes a thermal state.
+    var batteryTemperature: Double? {
+        guard problem.isEmpty, let n = director["batteryTempC"] as? NSNumber,
+              CFGetTypeID(n) != CFBooleanGetTypeID(), (-50.0...100.0).contains(n.doubleValue) else { return nil }
+        return n.doubleValue
+    }
+    var thermalState: Int? {
+        guard problem.isEmpty, let n = director["heat"] as? NSNumber,
+              CFGetTypeID(n) != CFBooleanGetTypeID(), (0.0...3.0).contains(n.doubleValue),
+              n.doubleValue.rounded() == n.doubleValue else { return nil }
+        return n.intValue
+    }
+    var thermalLabel: String {
+        switch thermalState {
+        case 0: return consoleText("正常", "Normal")
+        case 1: return consoleText("偏热", "Warm")
+        case 2: return consoleText("高温", "Hot")
+        case 3: return consoleText("临界", "Critical")
+        default: return "—"
+        }
+    }
+    var temperatureLabel: String {
+        if let t = batteryTemperature {
+            return consoleText("电池 ", "Batt ") + String(format: "%.1f°C", t)
+        }
+        return consoleText("热状态 ", "Thermal ") + thermalLabel
+    }
     var battery: Int? {
         guard problem.isEmpty, let value = director["battery"] as? Int, (0...100).contains(value) else { return nil }
         return value
@@ -58,6 +155,9 @@ extension Dictionary where Key == String, Value == Any {
     private var needsFile = false
     var active: Bool { disk.flag("starting") || disk.flag("recording") }
     var ready: Bool { problem.isEmpty && disk.flag("ready") && format.string("output") == "file" }
+    var rtsp: Bool { format.string("output") == "rtsp" }
+    var streaming: Bool { rtsp && (format.flag("streaming") || format.flag("starting")) }
+    var streamReady: Bool { rtsp && problem.isEmpty && format.flag("ready") && !format.flag("stopping") && !active }
     var name: String { alias.isEmpty ? (identity.isEmpty ? id : identity) : alias }
 
     func rename(_ value: String) {
@@ -68,9 +168,12 @@ extension Dictionary where Key == String, Value == Any {
     var nextStatus = 0.0
     var changed: () -> Void = {}
     private var poll: Task<Void, Never>?
+    private var preview: Task<Void, Never>?
 
     init(_ client: ConsoleClient) {
         self.client = client
+        let level = UserDefaults.standard.object(forKey: "console.quality." + client.ip) as? Int
+        quality = level.flatMap { (0...2).contains($0) ? $0 : nil } ?? 1
         let saved = UserDefaults.standard.string(forKey: "console.id." + client.ip) ?? ""
         identity = saved
         alias = UserDefaults.standard.string(forKey: "console.alias." + saved) ?? ""
@@ -112,66 +215,87 @@ extension Dictionary where Key == String, Value == Any {
     func pause() {
         poll?.cancel()
         poll = nil
+        updatePreview()
+    }
+
+    // Separate tasks let control-only mode cancel an in-flight JPEG request and
+    // clear the frame immediately without interrupting status and save receipts.
+    private func updatePreview() {
+        preview?.cancel()
+        preview = nil
         frame = nil
+        guard poll != nil, shown, quality > 0, problem.isEmpty else { return }
+        let low = quality == 1
+        preview = Task {
+            var fresh = 0.0, stamp = -1.0
+            while !Task.isCancelled {
+                let result = try? await client.request("preview", low: low)
+                guard !Task.isCancelled else { return }
+                if let result, result.number("stamp") != stamp,
+                   let image = await Self.decode(result.string("jpeg")) {
+                    guard !Task.isCancelled else { return }
+                    stamp = result.number("stamp")
+                    fresh = ConsoleClock.now
+                    frame = image
+                } else if frame != nil && ConsoleClock.now - fresh > 2500 { frame = nil }
+                try? await Task.sleep(nanoseconds: result == nil ? 300_000_000 : low ? 220_000_000 : 80_000_000)
+            }
+        }
     }
 
     func resume() {
         guard poll == nil else { return }
         nextStatus = 0
         poll = Task {
-            var fresh = 0.0, stamp = -1.0
             while !Task.isCancelled {
                 let now = ConsoleClock.now
+                if now < nextStatus {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    continue
+                }
+                nextStatus = now + 1200
+                let controls = controlRevision
                 do {
-                    if now >= nextStatus {
-                        nextStatus = now + 1200
-                        let d = try await client.verify(identity)
-                        let revision = diskRevision
-                        let s = try await client.request("recording")
-                        guard s.string("cameraID") == d.string("cameraID") else { throw ConsoleError.identity }
-                        let f = try await client.request("stream")
-                        try Task.checkCancellation()
-                        if identity.isEmpty {
-                            identity = d.string("cameraID")
-                            alias = UserDefaults.standard.string(forKey: "console.alias." + identity) ?? ""
-                            UserDefaults.standard.set(identity, forKey: "console.id." + id)
-                        }
-                        director = d
-                        if revision == diskRevision {
-                            disk = s
-                            // A slow disk or a lost response may resolve on a later poll.
-                            if stopReceipt == .failed {
-                                let late = StopReceipt.check(s, identity: identity, needsFile: needsFile)
-                                if late == .saved || late == .stopped { stopReceipt = late }
-                            }
-                        }
-                        format = f
-                        problem = ""
-                        changed()
+                    let d = try await client.verify(identity)
+                    let revision = diskRevision
+                    let s = try await client.request("recording")
+                    let f = try await client.request("stream")
+                    try Task.checkCancellation()
+                    guard controls == controlRevision else { continue }
+                    guard s.string("cameraID") == d.string("cameraID"),
+                          f.string("cameraID") == d.string("cameraID") else { throw ConsoleError.identity }
+                    if identity.isEmpty {
+                        identity = d.string("cameraID")
+                        alias = UserDefaults.standard.string(forKey: "console.alias." + identity) ?? ""
+                        UserDefaults.standard.set(identity, forKey: "console.id." + id)
                     }
-                    if shown && quality > 0 {
-                        // A dropped JPEG must not replace an otherwise valid recording status.
-                        let preview = try? await client.request("preview", low: quality == 1)
-                        try Task.checkCancellation()
-                        guard let preview else {
-                            if ConsoleClock.now - fresh > 2500 { frame = nil }
-                            try await Task.sleep(nanoseconds: 300_000_000)
-                            continue
+                    director = d
+                    if revision == diskRevision {
+                        disk = s
+                        // A slow disk or a lost response may resolve on a later poll.
+                        if stopReceipt == .failed {
+                            let late = StopReceipt.check(s, identity: identity, needsFile: needsFile)
+                            if late == .saved || late == .stopped { stopReceipt = late }
                         }
-                        let token = preview.number("stamp")
-                        if token != stamp, let image = await Self.decode(preview.string("jpeg")) {
-                            try Task.checkCancellation()
-                            stamp = token
-                            fresh = now
-                            if quality > 0 { frame = image }
-                        } else if now - fresh > 2500 { frame = nil }
-                    } else { frame = nil; stamp = -1 }
-                    try await Task.sleep(nanoseconds: quality == 2 && shown ? 80_000_000 : 220_000_000)
+                    }
+                    format = f
+                    problem = ""
+                    if shown && quality > 0 && preview == nil { updatePreview() }
+                    changed()
+                    // Lens readback is optional. Don't mark a recording offline if it times out.
+                    if tileVisible || inspecting {
+                        let camera = try? await client.request("camera")
+                        try Task.checkCancellation()
+                        guard controls == controlRevision else { continue }
+                        lens = camera?.string("cameraID") == identity ? camera ?? [:] : [:]
+                    }
+                    awaitingControls = false
+                    if inspecting { changed() }
                 } catch {
                     if Task.isCancelled { return }
-                    frame = nil
+                    guard controls == controlRevision else { continue }
                     problem = consoleError(error)
-                    nextStatus = 0
+                    updatePreview()
                     changed()
                     try? await Task.sleep(nanoseconds: 1_200_000_000)
                 }
@@ -193,12 +317,18 @@ extension Dictionary where Key == String, Value == Any {
     @Published var peers = [ConsolePeer]()
     @Published var notice = ""
     var statusLine: String {
-        if let peer = peers.first(where: { $0.stopReceipt == .failed }) {
+        if let peer = peers.first(where: { !$0.rtsp && $0.stopReceipt == .failed }) {
             return consoleText("未确认停止和保存 ", "Stop unconfirmed ") + peer.id
         }
         return notice
     }
     @Published var busy = false
+    @Published var controlOnly = UserDefaults.standard.bool(forKey: "console.controlOnly") {
+        didSet {
+            UserDefaults.standard.set(controlOnly, forKey: "console.controlOnly")
+            updateTiles()
+        }
+    }
     @Published var expanded: String?
     @Published var page = 0
     var lowest: Int? { peers.compactMap(\.battery).min() }
@@ -229,13 +359,16 @@ extension Dictionary where Key == String, Value == Any {
                 }
             }
         } else { command?.cancel() }
-        for peer in peers { value ? peer.resume() : peer.pause() }
         updateTiles()
+        for peer in peers { value ? peer.resume() : peer.pause() }
     }
 
     func updateTiles() {
         let visibleIDs = Set(current.map(\.id))
-        for peer in peers { peer.shown = visibleIDs.contains(peer.id) }
+        for peer in peers {
+            peer.tileVisible = visible && visibleIDs.contains(peer.id)
+            peer.shown = peer.tileVisible && !controlOnly
+        }
     }
 
     func add(_ ip: String) -> Bool {
@@ -258,6 +391,7 @@ extension Dictionary where Key == String, Value == Any {
         peer.pause()
         peers.removeAll { $0.id == peer.id }
         UserDefaults.standard.removeObject(forKey: "console.id." + peer.id)
+        UserDefaults.standard.removeObject(forKey: "console.quality." + peer.id)
         expanded = nil
         page = min(page, max(0, (peers.count - 1) / 2))
         updateTiles()
@@ -343,6 +477,15 @@ extension Dictionary where Key == String, Value == Any {
                     group.addTask {
                         do {
                             if path != nil { _ = try await client.verify(id) }
+                            // Starting through either API can change the camera's output.
+                            // Don't silently do so if the user just switched modes there.
+                            if body["streaming"] != nil || body["recording"] != nil {
+                                let config = try await client.request("stream")
+                                guard config.string("cameraID") == id else { throw ConsoleError.identity }
+                                guard config.string("output") == (path == "stream" ? "rtsp" : "file") else {
+                                    throw ConsoleError.http(409)
+                                }
+                            }
                             try await client.request(path ?? "director", body)
                             return nil
                         } catch { return client.ip + " · " + consoleError(error) }
@@ -351,7 +494,7 @@ extension Dictionary where Key == String, Value == Any {
                 for await error in group { if let error { errors.append(error) } }
             }
             guard !Task.isCancelled else { return }
-            for peer in targets { peer.nextStatus = 0 }
+            for peer in targets { peer.refreshControls() }
             if let error = errors.first { note(consoleText("未确认 ", "Unconfirmed ") + error) }
             else { note(record ? consoleText("已预约，请确认各机位 REC", "Armed · check REC") : consoleText("已发送", "Sent")) }
         }

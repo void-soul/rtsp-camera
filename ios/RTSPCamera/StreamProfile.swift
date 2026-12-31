@@ -58,7 +58,22 @@ struct StreamProfile {
 
 /// Product limits, in Mbps. The encoder may impose a smaller limit.
 enum RecordingRate {
-    static let choices = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 35, 40, 50, 60, 80, 100, 120, 150, 200]
+    static let choices = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 80, 100, 120, 150, 200]
+
+    static func options(_ maximum: Int, current: Int = 0, presets: [[Int]] = []) -> [Int] {
+        var common = Set(presets.first ?? choices)
+        for values in presets.dropFirst() { common.formIntersection(values) }
+        // Older peers may only supply a ceiling. Non-preset integers are valid too.
+        common.insert(maximum)
+        common.insert(current)
+        return common.filter { $0 > 0 && $0 <= maximum }.sorted()
+    }
+
+    static func fields(_ maximum: Int) -> [String: Any] {
+        let rtsp = min(60, maximum)
+        return ["maxBitrate": rtsp, "bitrateOptions": options(rtsp),
+                "maxRecordingBitrate": maximum, "recordingBitrateOptions": options(maximum)]
+    }
 
     static func ceiling(width: Int, height: Int, fps: Int, codec: String, hardware: Int) -> Int {
         let format: Int

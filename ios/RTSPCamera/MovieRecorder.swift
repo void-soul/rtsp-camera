@@ -41,6 +41,12 @@ struct MovieSpace {
     var label: String { String(format: "%.1f / %.1f GB", Double(free) / 1e9, Double(total) / 1e9) }
 }
 
+struct MovieStorage {
+    let available: Bool
+    let space: MovieSpace?
+    static let unavailable = MovieStorage(available: false, space: nil)
+}
+
 /// A bookmark keeps access to the folder the user picked, not to the whole drive.
 struct MovieFolder {
     let bookmark: Data?
@@ -69,13 +75,19 @@ struct MovieFolder {
         defaults.set(displayName, forKey: "movieFolderName")
     }
 
-    func space() -> MovieSpace? {
-        guard let url = try? open() else { return nil }
+    // A reachable folder need not expose its volume size (e.g. a Files provider).
+    // Check the directory itself separately, without creating a probe file.
+    func inspect() -> MovieStorage {
+        guard let url = try? open() else { return .unavailable }
         defer { if bookmark != nil { url.stopAccessingSecurityScopedResource() } }
+        guard (try? url.checkResourceIsReachable()) == true else { return .unavailable }
+        let directory = try? url.resourceValues(forKeys: [.isDirectoryKey, .isWritableKey, .volumeIsReadOnlyKey])
+        guard directory?.isDirectory != false, directory?.isWritable != false,
+              directory?.volumeIsReadOnly != true else { return .unavailable }
         guard let info = try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeTotalCapacityKey]),
               let free = info.volumeAvailableCapacity, let total = info.volumeTotalCapacity,
-              free >= 0, total > 0, free <= total else { return nil }
-        return MovieSpace(free: free, total: total)
+              free >= 0, total > 0, free <= total else { return MovieStorage(available: true, space: nil) }
+        return MovieStorage(available: free > 0, space: MovieSpace(free: free, total: total))
     }
 
     func open() throws -> URL {

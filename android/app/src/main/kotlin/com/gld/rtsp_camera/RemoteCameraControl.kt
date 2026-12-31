@@ -97,6 +97,8 @@ internal class RemoteCameraControl(
             camera.lensOptions.forEach {
                 val selectable = ready && camera.canSelect(it)
                 val info = JSONObject().put("id", it.key).put("kind", it.kind.name.lowercase())
+                    .put("name", it.kind.nameZh).put("nameEn", it.kind.nameEn)
+                    .put("equivalentFocalLengthMm", if (it.kind == LensKind.AUTO) null else it.mm)
                     .put("selectable", selectable)
                 if (selectable && lens?.kind == LensKind.AUTO && lens.logicalId == it.logicalId) {
                     info.put("switchZoom", it.logicalZoom)

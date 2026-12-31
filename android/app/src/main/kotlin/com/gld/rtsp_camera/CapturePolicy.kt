@@ -28,3 +28,21 @@ internal object StreamPaths {
         main != preview && main != "$preview/track0" &&
             preview != "$main/track0" && preview != "$main/track1"
 }
+
+/**
+ * K80 Pro reports 33.33 ms for UHD even though the rear logical camera at
+ * [60,60] delivers 16.66 ms sensor timestamps. Keep the override limited to
+ * the tested model, lenses, codec and exact metadata, never missing entries.
+ */
+internal object K80Pro {
+    fun matches(device: String, model: String) = device == "miro" && model == "24122RKC7C"
+
+    fun uhd60(device: String, model: String, lens: String, minNs: Long?, rates: List<Int>) =
+        matches(device, model) && lens in listOf("0", "0/2") && minNs == 33_333_333L && 60 in rates
+
+    fun hevcLimit(device: String, model: String, encoder: String?, width: Int, height: Int,
+                  fps: Int, hdr: Boolean, reported: Int): Int =
+        if (matches(device, model) && encoder == "c2.qti.hevc.encoder" && !hdr &&
+            width == 3840 && height == 2160 && fps == 60 && reported == 160_000_000) 200_000_000
+        else reported
+}

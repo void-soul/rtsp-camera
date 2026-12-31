@@ -11,6 +11,14 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
+    <androidx.camera.view.PreviewView
+        android:id="@+id/recordMonitor"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:importantForAccessibility="no"
+        android:background="#000000"
+        android:visibility="gone" />
+
     <com.gld.rtsp_camera.HorizonView
         android:id="@+id/horizon"
         android:layout_width="match_parent"

@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.hardware.camera2.CaptureRequest
 import android.os.Handler
 import android.os.Looper
+import android.util.AtomicFile
 import android.util.Log
 import android.text.InputType
 import android.view.Gravity
@@ -17,6 +18,9 @@ import android.view.WindowManager
 import android.widget.*
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.widget.doAfterTextChanged
+import org.json.JSONObject
+import java.io.File
 import kotlin.math.absoluteValue
 
 class UiController(
@@ -235,8 +239,15 @@ class UiController(
             isCheckable = true
             isChecked = settingsManager.adaptiveBitrate
         }
-        val maxRate = if (local) settingsManager.maxRecordingBitrate else 60
-        RecordingRate.options(maxRate, settingsManager.outputBitrate).forEach { popup.menu.add("$it Mbps") }
+        val maxRate = if (local) settingsManager.maxRecordingBitrate else settingsManager.maxBitrate
+        val current = settingsManager.outputBitrate
+        popup.menu.add("${if (local) "MP4" else "RTSP"} · ≤ $maxRate Mbps").isEnabled = false
+        RecordingRate.options(maxRate, current).forEach { rate ->
+            popup.menu.add(0, rate, 0, "$rate Mbps").apply {
+                isCheckable = true
+                isChecked = rate == current
+            }
+        }
         popup.setOnMenuItemClickListener { item ->
             when (item) {
                 abr -> {
@@ -245,12 +256,13 @@ class UiController(
                     callback?.updateEncoderBitrate()
                 }
                 else -> {
-                    val v = item.title.toString().replace(" Mbps", "").toIntOrNull()
-                    if (v == null || local != settingsManager.recordToDisk || v !in 1..maxRate)
+                    val v = item.itemId
+                    val limit = if (local) settingsManager.maxRecordingBitrate else settingsManager.maxBitrate
+                    if (local != settingsManager.recordToDisk || v !in 1..limit)
                         return@setOnMenuItemClickListener false
                     if (local) {
-                        if (callback?.isStreaming() == true || cameraManager.streamManager?.finishingMovie == true ||
-                            v > settingsManager.maxRecordingBitrate) return@setOnMenuItemClickListener false
+                        if (callback?.isStreaming() == true || cameraManager.streamManager?.finishingMovie == true)
+                            return@setOnMenuItemClickListener false
                         settingsManager.recordingBitrate = v
                     } else {
                         leaveAutoProfile()
@@ -293,7 +305,8 @@ class UiController(
         for (mode in StreamMode.entries) {
             val label = if (mode == StreamMode.MANUAL) modeName(mode) else {
                 val p = profile(mode)
-                "${modeName(mode)}  ·  ${if (settingsManager.recordToDisk) settingsManager.recordingBitrate else p.bitrate} Mbps  K:${p.gop}"
+                val rate = settingsManager.profileBitrate(p, local = settingsManager.recordToDisk)
+                "${modeName(mode)}  ·  $rate Mbps  K:${p.gop}"
             }
             modes.add(label).apply {
                 isCheckable = true
@@ -314,10 +327,13 @@ class UiController(
 
     internal fun applyAutoProfile() {
         val s = settingsManager
-        if (!s.autoProfile) return
+        if (!s.autoProfile) {
+            refreshBitrateLabel()
+            return
+        }
         val p = profile(s.streamMode)
-        val reset = s.bitrate != p.bitrate || !s.adaptiveBitrate
-        if (s.bitrate != p.bitrate) s.bitrate = p.bitrate
+        val reset = s.bitrate != s.profileBitrate(p, local = false) || !s.adaptiveBitrate
+        if (s.savedBitrate() != p.bitrate) s.bitrate = p.bitrate
         if (s.gop != p.gop) s.gop = p.gop
         if (!s.adaptiveBitrate) s.adaptiveBitrate = true
         if (s.queueCapacity != p.queue) {
@@ -418,6 +434,7 @@ class UiController(
             leaveAutoProfile()
             settingsManager.videoCodec = codecStr
             tvCodec.text = codecStr.uppercase()
+            refreshBitrateLabel()
             callback?.onCodecChanged(codecStr)
             true
         }
@@ -445,7 +462,75 @@ class UiController(
         return android.net.Uri.parse(tree).lastPathSegment ?: tree
     }
 
+    // allowBackup is enabled for ordinary preferences. Pairing belongs only
+    // to this installation. A null tree means no capacity grant; "" means
+    // the phone's own MP4 folder. The address is a label, never a credential.
+    private data class ConsoleGrant(val address: String, val key: String, val tree: String?)
+    private val grantFile by lazy { AtomicFile(File(activity.noBackupFilesDir, "console-grant.json")) }
+    private var remembered: ConsoleGrant? = null
     internal var spaceViewer = ""
+        private set
+
+    private fun loadGrant(): ConsoleGrant? = runCatching {
+        val data = JSONObject(grantFile.readFully().toString(Charsets.UTF_8))
+        val grant = ConsoleGrant(data.getString("ip"), data.getString("key"),
+            if (data.isNull("tree")) null else data.getString("tree"))
+        grant.takeIf { SyncService.isLocal(it.address) && ConsoleIdentity.fingerprint(it.key).isNotEmpty() }
+    }.getOrNull()
+
+    private fun saveGrant(grant: ConsoleGrant?): Boolean = runCatching {
+        if (grant == null) {
+            grantFile.delete()
+            check(!grantFile.baseFile.exists())
+        } else {
+            val bytes = JSONObject().put("ip",grant.address).put("key",grant.key)
+                .put("tree",grant.tree).toString().toByteArray()
+            val out = grantFile.startWrite()
+            try {
+                out.write(bytes)
+                grantFile.finishWrite(out)
+            } catch (error: Exception) {
+                grantFile.failWrite(out)
+                throw error
+            }
+            check(loadGrant() == grant)
+        }
+        remembered = grant
+    }.onFailure {
+        Toast.makeText(activity,activity.tr("无法保存授权变更，请检查存储空间", "Could not save access changes. Check storage."),Toast.LENGTH_LONG).show()
+    }.isSuccess
+
+    internal fun restoreConsoleGrant() {
+        val grant = loadGrant()
+        remembered = grant
+        DirectorAccess.configure(grant?.address.orEmpty(), grant?.key.orEmpty())
+        spaceViewer = if (settingsManager.recordToDisk && grant?.tree == settingsManager.movieTree)
+            grant.address else ""
+        if (grant?.tree != null && spaceViewer.isEmpty()) clearSpaceGrant()
+    }
+
+    internal fun suspendConsoleGrant() {
+        pairingDialog?.dismiss()
+        spaceViewer = ""
+        // An active RTSP service may outlive the activity. Keep its write
+        // restriction but remove the foreground session and thumbnail grant.
+        DirectorAccess.configure("", remembered?.key.orEmpty())
+        remembered = null
+    }
+
+    internal fun clearSpaceGrant() {
+        spaceViewer = ""
+        val grant = remembered ?: loadGrant() ?: return
+        if (grant.tree != null && !saveGrant(grant.copy(tree = null))) {
+            // Fail closed if the reduced grant could not be written.
+            saveGrant(null)
+            DirectorAccess.configure("", "")
+        }
+    }
+
+    private var pairingDialog: AlertDialog? = null
+    private val pairTitle get() = activity.tr("配对多机控制台", "Pair console")
+    private val spaceOnlyTitle get() = activity.tr("仅共享容量", "Space only")
     internal var movieSpace: MovieSpace? = null
         private set
     private var readingSpace = false
@@ -473,50 +558,134 @@ class UiController(
     }
 
     fun monitorSpace(active: Boolean) {
+        if (!active) pairingDialog?.dismiss()
         watchingSpace = active
         uiHandler.removeCallbacks(refreshSpace)
         movieSpace = null
         if (active && settingsManager.recordToDisk) uiHandler.post(refreshSpace)
     }
 
-    private fun shareSpace(console: Boolean) {
+    private fun showPairing() {
+        val local = settingsManager.recordToDisk
+        val paired = DirectorAccess.peer
+        val current = paired.ifEmpty { spaceViewer }
+        val saved = remembered
+        fun busy() = callback?.isStreaming() == true || cameraManager.streamManager?.finishingMovie == true
+        fun grant(peer: String, viewer: String, key: String = ""): Boolean {
+            val next = if (key.isEmpty()) null else ConsoleGrant(peer,key,if (local) settingsManager.movieTree else null)
+            if (next != remembered && !saveGrant(next)) return false
+            val changeOutputs = DirectorAccess.peer.isEmpty() != peer.isEmpty()
+            DirectorAccess.configure(peer,key)
+            spaceViewer = viewer
+            if (changeOutputs && !busy()) cameraManager.bindCameraUseCases()
+            return true
+        }
         val ip = EditText(activity).apply {
             hint = "IPv4"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setText(spaceViewer)
+            setSingleLine()
+            val recent = DirectorAccess.recent
+            val moved = saved != null && DirectorAccess.candidate(recent) == saved.key
+            setText(if (moved) recent else current.ifEmpty { recent })
+            setSelection(text.length)
+        }
+        val full = RadioButton(activity).apply {
+            id = View.generateViewId()
+            text = activity.tr("取景、控制和容量", "View, control & storage")
+        }
+        val spaceOnly = RadioButton(activity).apply {
+            id = View.generateViewId()
+            text = spaceOnlyTitle
+        }
+        val scope = RadioGroup(activity).apply {
+            orientation = RadioGroup.HORIZONTAL
+            addView(full)
+            addView(spaceOnly)
+            check(if (local && paired.isEmpty() && current.isNotEmpty()) spaceOnly.id else full.id)
+        }
+        // Keep the key the user actually checked. A new request from that IP
+        // must never silently substitute a different console.
+        var checkedKey = saved?.key.orEmpty()
+        val remember = CheckBox(activity).apply { isChecked = checkedKey.isNotEmpty() }
+        val explanation = TextView(activity).apply { textSize = 13f }
+        val content = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = (activity.resources.displayMetrics.density * 24).toInt()
+            setPadding(pad, 0, pad, pad / 3)
+            addView(ip)
+            if (local) addView(scope) else addView(TextView(activity).apply {
+                text = activity.tr("取景和控制", "Live view and control")
+            })
+            addView(remember)
+            addView(explanation)
         }
         val dialog = AlertDialog.Builder(activity)
-            .setTitle(if (console) activity.tr("配对多机控制台","Pair console") else activity.getString(R.string.disk_share))
-            .setMessage(if (console) activity.tr("允许你操作的局域网设备查看取景、容量和控制录制。进入后台即撤销。",
-                "Pair your LAN device for live view, recording control and storage display. Backgrounding revokes access.")
-                else activity.getString(R.string.disk_consent)).setView(ip)
-            .setPositiveButton(if (console) activity.tr("允许配对","Pair") else activity.getString(R.string.disk_allow), null)
+            .setTitle(pairTitle)
+            .setView(ScrollView(activity).apply { addView(content) })
+            .setPositiveButton(activity.tr("允许配对", "Pair"), null)
             .setNegativeButton(android.R.string.cancel, null)
-        if (spaceViewer.isNotEmpty() || DirectorAccess.peer.isNotEmpty()) dialog.setNeutralButton(R.string.disk_revoke) { _, _ ->
-            spaceViewer = ""
-            DirectorAccess.peer = ""
-            if (console && callback?.isStreaming() != true) cameraManager.bindCameraUseCases()
-        }
+            .setOnDismissListener { pairingDialog = null }
+        if (current.isNotEmpty()) dialog.setNeutralButton(activity.tr("撤销授权", "Revoke access"), null)
         val shown = dialog.show()
-        shown.getButton(AlertDialog.BUTTON_POSITIVE).apply {
-            isEnabled = !console || callback?.isStreaming() != true
-            setOnClickListener {
-                val address = ip.text.toString().trim()
-                if (SyncService.isLocal(address) && (!console || callback?.isStreaming() != true)) {
-                    spaceViewer = address
-                    if (console) {
-                        DirectorAccess.peer = address
-                        cameraManager.bindCameraUseCases()
-                    }
-                    shown.dismiss()
-                } else ip.error = activity.getString(R.string.disk_invalid)
+        pairingDialog = shown
+        shown.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener { if (grant("", "")) shown.dismiss() }
+        val confirm = shown.getButton(AlertDialog.BUTTON_POSITIVE)
+        fun candidate() = DirectorAccess.candidate(ip.text.toString().trim())
+        fun refresh() {
+            val key = candidate()
+            val only = spaceOnly.isChecked
+            val pending = !only && remember.isChecked && (checkedKey.isEmpty() || checkedKey != key)
+            val code = ConsoleIdentity.fingerprint(if (remember.isChecked) checkedKey else key)
+            remember.visibility = if (only) View.GONE else View.VISIBLE
+            remember.isEnabled = remember.isChecked || code.isNotEmpty()
+            remember.text = activity.tr("记住此控制台","Remember this console") + if (code.isEmpty()) "" else " · $code"
+            confirm.text = if (spaceOnly.isChecked) activity.tr("仅共享容量", "Share space only")
+                else activity.tr("允许配对", "Pair")
+            confirm.isEnabled = only || (!busy() && !pending)
+            explanation.text = when {
+                only && paired.isNotEmpty() -> activity.tr("仅共享容量会解除配对并忘记控制台。","Sharing space only will unpair and forget the console.")
+                only -> activity.tr("仅本次前台会话共享容量。","Share space until the app enters the background.")
+                busy() -> activity.tr("请先停止推流或录制，再配对。", "Stop streaming or recording before pairing.")
+                pending -> activity.tr("请连接原控制台，或取消勾选并重新核对配对码。","Reconnect the original console or uncheck and verify the new code.")
+                remember.isChecked -> activity.tr("请核对控制台配对码。重启或回到前台后自动恢复，随时可撤销。","Check the console code. Access resumes on restart or return. Revoke here at any time.")
+                saved != null -> activity.tr("确认后将忘记原控制台，改为临时授权。","Confirming forgets the saved console and grants temporary access.")
+                code.isEmpty() -> activity.tr("当前为临时授权。如需记住，请先在新版控制台添加本机。","Temporary access. To remember this console, add this camera on the updated console first.")
+                else -> activity.tr("核对配对码后可勾选记住。不勾选则退到后台后失效。","Check the console code before remembering it. Otherwise access ends in the background.")
+            }
+        }
+        remember.setOnCheckedChangeListener { _, checked ->
+            checkedKey = if (checked) candidate() else ""
+            refresh()
+        }
+        ip.doAfterTextChanged { refresh() }
+        scope.setOnCheckedChangeListener { _, _ -> refresh() }
+        // The user can open the sheet before adding the camera on the console.
+        val watch = object : Runnable {
+            override fun run() {
+                if (!shown.isShowing) return
+                refresh()
+                uiHandler.postDelayed(this,1000)
+            }
+        }
+        watch.run()
+        confirm.setOnClickListener {
+            val address = ip.text.toString().trim()
+            val persist = !spaceOnly.isChecked && remember.isChecked
+            when {
+                local != settingsManager.recordToDisk -> shown.dismiss()
+                !spaceOnly.isChecked && busy() -> refresh()
+                !SyncService.isLocal(address) -> ip.error = activity.getString(R.string.disk_invalid)
+                persist && (checkedKey.isEmpty() || checkedKey != candidate()) -> refresh()
+                grant(if (spaceOnly.isChecked) "" else address, if (local) address else "",
+                    if (persist) checkedKey else "") -> shown.dismiss()
             }
         }
     }
 
     fun chooseOutput(local: Boolean) {
         if (callback?.isStreaming() == true) return
-        if (!local) spaceViewer = ""
+        pairingDialog?.dismiss()
+        if (!local) clearSpaceGrant()
         settingsManager.recordToDisk = local
         refreshBitrateLabel()
         monitorSpace(watchingSpace)
@@ -543,7 +712,7 @@ class UiController(
                 activity.contentResolver.releasePersistableUriPermission(android.net.Uri.parse(s.movieTree),
                     android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
             }
-            spaceViewer = ""
+            clearSpaceGrant()
             s.movieTree = ""
             chooseOutput(true)
         }
@@ -593,10 +762,13 @@ class UiController(
             }
             option(activity.getString(R.string.disk_output) + " · " +
                 (if (s.recordToDisk) "MP4" else "RTSP"), enabled = !streaming) { showOutput(anchor) }
-            if (s.recordToDisk) {
-                option(activity.tr("配对多机控制台","Pair console") + " " + DirectorAccess.peer) { shareSpace(true) }
-                if (DirectorAccess.peer.isEmpty()) option(activity.getString(R.string.disk_share) + " " + spaceViewer) { shareSpace(false) }
+            val grant = when {
+                remembered != null -> " ✓ " + ConsoleIdentity.fingerprint(remembered!!.key)
+                DirectorAccess.peer.isNotEmpty() -> " ✓ " + DirectorAccess.peer
+                spaceViewer.isNotEmpty() -> " · $spaceOnlyTitle $spaceViewer"
+                else -> ""
             }
+            option(pairTitle + grant) { showPairing() }
             addModes(this)
             val shutter = when {
                 s.shutter > 0 -> "1/${s.shutter}"

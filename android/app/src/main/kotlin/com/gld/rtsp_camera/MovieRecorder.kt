@@ -68,6 +68,7 @@ internal enum class MovieSegment(val code: String, private val seconds: Long = 0
 internal class MovieRecorder(
     private val context: Context, private val tree: String, private val audio: Boolean,
     private val segment: MovieSegment, private val stats: TakeStats,
+    private val thumbnails: KeyframeFinder?,
     private val started: (String) -> Unit, private val failed: (Int) -> Unit
 ) {
     private val io = Executors.newSingleThreadExecutor()
@@ -98,9 +99,13 @@ internal class MovieRecorder(
         failed(reason)
     }
 
+    fun requestStartKeyframe(pts: Long, key: Boolean) = stats.startKeys?.request(pts, key) == true
+
     // A codec buffer is only valid until releaseOutputBuffer. Reserve space before copying.
     @Synchronized fun offer(video: Boolean, format: MediaFormat, data: ByteBuffer, pts: Long, key: Boolean) {
         if (!accepting || error != 0) return
+        // Keep warming the codec, but don't allocate/copy discarded pre-roll.
+        if (video && stats.plan != null && pts / 1000.0 < stats.plan.deadline) return
         val size = data.remaining()
         if (!budget.take(size)) return fail(R.string.disk_slow)
         val payload = ByteArray(size)
@@ -148,6 +153,7 @@ internal class MovieRecorder(
             bytes += data.size
             frames++
             videoBytes += data.size
+            if (key) thumbnails?.offer(format, data, pts)
         }
     }
 
@@ -170,6 +176,7 @@ internal class MovieRecorder(
                 Log.e("MovieRecorder", "Could not finalize MP4", e)
                 fail(R.string.disk_error)
             }
+            thumbnails?.close()
             if (lastName.isEmpty()) fail(R.string.disk_empty)
             done(error, lastName, savedBytes, durationMs)
         }

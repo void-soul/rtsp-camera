@@ -203,9 +203,6 @@ class StreamManager(
 
     private fun prepareMovie(plan: TakePlan?) {
         takeStats = TakeStats(plan,settingsManager.fps)
-        if (plan != null) handler.postDelayed({
-            if (movie != null && takeStats.plan === plan) requestEncoderSyncFrame()
-        },(plan.deadline - ConsoleClock.now()).toLong().coerceAtLeast(0))
         previousFrames = 0
         previousBytes = 0
         movieFps = 0.0
@@ -216,6 +213,8 @@ class StreamManager(
         movieDurationMs = 0L
         lateinit var writer: MovieRecorder
         writer = MovieRecorder(activity.applicationContext, settingsManager.movieTree, audioActive, settingsManager.movieSegment, takeStats,
+            thumbnails = if (cameraManager.usesUhd60Mode() && DirectorAccess.peer.isNotEmpty())
+                KeyframeFinder(cameraManager.finder) else null,
             started = { name -> handler.post {
                 if (movie !== writer && !finishingMovie) return@post
                 movieName = name
@@ -425,6 +424,8 @@ class StreamManager(
         }
         videoProvider.resetEncoder()
         enc.movie = movie
+        if (!recording && !sm.hdr && DirectorAccess.peer.isNotEmpty() && Build.VERSION.SDK_INT >= 29)
+            enc.thumbnails = KeyframeFinder(cameraManager.finder) { mainPlaying }
         enc.onFatalError = {
             handler.post {
                 if (isStreaming() && videoEncoder === enc) handleVideoAction(watchdog.failure())
@@ -627,6 +628,7 @@ class StreamManager(
         if (!cameraManager.isStreaming) return
         Log.w(tag, "Memory pressure: dropping queued frames")
         preview?.suspendPreview()
+        cameraManager.finder.suspendPreview()
         memoryPressureUntil = now() + 15
         updateRecoveryWindow()
         videoProvider.discardPending()
@@ -739,6 +741,8 @@ class StreamManager(
         val slow = slowSince?.let { now - it >= 4 } ?: false
 
         val heat = currentHeat()
+        if (slow) cameraManager.finder.suspendPreview()
+        videoEncoder?.thumbnails?.idleCheck()
         preview?.tick(heat != Heat.NORMAL || slow || memoryPressureUntil > now)
         thermal.update(heat, slow, now)
         if (heat == Heat.CRITICAL) {

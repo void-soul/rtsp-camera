@@ -54,7 +54,8 @@ abstract class SurfaceVideoEncoder internal constructor(
     /** Called on the drain thread. The owner posts any lifecycle changes to the main thread. */
     @Volatile var onFatalError: (() -> Unit)? = null
     internal var movie: MovieRecorder? = null
-    private var movieFormat: MediaFormat? = null
+    internal var thumbnails: KeyframeFinder? = null
+    private var outputFormat: MediaFormat? = null
     @Volatile var onConfigured: (() -> Unit)? = null
 
     private class Session(val codec: MediaCodec, val surface: Surface, val policy: GopPolicy) {
@@ -170,7 +171,7 @@ abstract class SurfaceVideoEncoder internal constructor(
                         active.inputGate.awaitInput()
                     } else if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         val format = codec.outputFormat
-                        if (movie != null) movieFormat = format
+                        outputFormat = format
                         for (i in 0..2) {
                             val csd = format.getByteBuffer("csd-$i") ?: continue
                             readConfig(active, csd.duplicate())
@@ -214,10 +215,11 @@ abstract class SurfaceVideoEncoder internal constructor(
             buffer.position(info.offset)
             buffer.limit(info.offset + info.size)
             val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
-            writer.offer(true, movieFormat ?: active.codec.outputFormat, buffer,
-                frameProvider.normalizeVideoPts(info.presentationTimeUs), key)
+            val pts = frameProvider.normalizeVideoPts(info.presentationTimeUs)
+            writer.offer(true, outputFormat ?: active.codec.outputFormat, buffer, pts, key)
             frameProvider.recordIdleFrame()
-            if (active.policy.shouldRequestSync(key)) requestSyncFrame()
+            val startKey = writer.requestStartKeyframe(pts, key)
+            if (active.policy.shouldRequestSync(key) || startKey) requestSyncFrame()
             return
         }
         if (!config && !frameProvider.wantsVideo()) {
@@ -251,9 +253,18 @@ abstract class SurfaceVideoEncoder internal constructor(
                 frameProvider.recycleFrame(frame)
                 throw e
             }
+            val pts = frame.presentationTimeUs
             frameProvider.addFrame(frame)
 
             if (active.policy.shouldRequestSync(key)) requestSyncFrame()
+            // Read the original codec buffer only while we own it. Taking a
+            // thumbnail never changes the stream GOP or the queued RTP frame.
+            if (key) thumbnails?.let { finder ->
+                outputFormat?.let { format ->
+                    data.position(info.offset)
+                    finder.offer(format, data, pts)
+                }
+            }
         }
     }
 
@@ -288,6 +299,9 @@ abstract class SurfaceVideoEncoder internal constructor(
         }
         val worker = drainThread
         drainThread = null
+        thumbnails?.close()
+        thumbnails = null
+        outputFormat = null
         if (worker != null && worker !== Thread.currentThread()) {
             worker.interrupt()
             try { worker.join(500) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }

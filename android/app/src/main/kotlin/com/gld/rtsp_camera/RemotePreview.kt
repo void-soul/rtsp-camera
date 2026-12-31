@@ -47,6 +47,9 @@ internal class RemotePreview(
                 camera.addRemotePreview({ width, height ->
                     if (sender !== player || encoder != null) null else {
                         val enc = H264Encoder(width, height, 1, 15, 15, frames, preview = true)
+                        // VideoRelay stops feeding the main encoder during preview-only PLAY.
+                        if (DirectorAccess.peer.isNotEmpty() && android.os.Build.VERSION.SDK_INT >= 29)
+                            enc.thumbnails = KeyframeFinder(camera.finder) { camera.streamManager?.mainPlaying == false }
                         enc.onFatalError = { main.post { if (sender === player) suspendPreview() } }
                         if (enc.start()) {
                             encoder = enc
@@ -69,6 +72,7 @@ internal class RemotePreview(
         }
         if (!closed && now >= pausedUntil) mount.available = true
         if (!playing) return
+        encoder?.thumbnails?.idleCheck()
         if (frames.totalEncodedFrames != lastFrame) {
             lastFrame = frames.totalEncodedFrames
             lastActive = now

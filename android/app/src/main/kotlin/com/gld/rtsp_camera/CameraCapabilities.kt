@@ -47,17 +47,26 @@ data class CameraCapabilities(
     val minNs: Long = 0,
     val maxNs: Long = 0,
     val hlg: Boolean = false,
+    val verifiedUhd60: Boolean = false,
     val boost: Boolean = false
 ) {
     fun shutterAllowed(speed: Int, fps: Int) = (priority || iso != null) &&
         CapturePolicy.validShutter(speed, fps, minNs, maxNs)
 
-    fun rates(size: String): List<Int> = CapturePolicy.rates(supportedFps,
-        durations[size] ?: if (durations.isEmpty()) 0L else -1L)
+    internal fun shutterOptions(fps: Int) = shutterPresets.filter { it == 0 || shutterAllowed(it, fps) }
+
+    // A priority-capable sensor still uses auto exposure until ISO is locked.
+    internal fun autoExposure(shutter: Int, manualIso: Boolean) =
+        shutter == 0 || (priority && !(manualIso && iso != null))
+
+    fun rates(size: String): List<Int> {
+        val rates = CapturePolicy.rates(supportedFps, durations[size] ?: if (durations.isEmpty()) 0L else -1L)
+        return if (verifiedUhd60 && size == "3840x2160") rates + 60 else rates
+    }
 
     fun encoderSupports(size: String, fps: Int, hevc: Boolean, hdr: Boolean = false,
                         hardwareOnly: Boolean = false): Boolean {
-        if (hdr && (!hlg || !hevc)) return false
+        if (hdr && (!hlg || !hevc || (verifiedUhd60 && size == "3840x2160" && fps == 60))) return false
         val w = size.substringBefore('x').toIntOrNull() ?: return false
         val h = size.substringAfter('x').toIntOrNull() ?: return false
         return EncoderTuning.selectEncoder(
@@ -81,6 +90,8 @@ data class CameraCapabilities(
 
     companion object {
         private const val TAG = "CameraCapabilities"
+        private val shutterPresets = listOf(0, 24, 25, 30, 50, 60, 100, 120, 125, 200, 250, 320, 400,
+            500, 640, 800, 1000, 1250, 1600, 2000, 3200, 4000, 8000)
 
         @OptIn(ExperimentalCamera2Interop::class)
         fun fromCameraInfo(

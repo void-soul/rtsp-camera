@@ -4,6 +4,28 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CapturePolicyTest {
+    @Test fun verifiedUhdLimitsAreNotGeneralized() {
+        fun supported(model: String = "24122RKC7C", lens: String = "0", ns: Long? = 33_333_333L,
+                      fps: List<Int> = listOf(30,60)) = K80Pro.uhd60("miro", model, lens, ns, fps)
+        assertTrue(supported())
+        assertTrue(supported(lens="0/2"))
+        assertFalse(supported(lens="0/4"))
+        assertFalse(supported(model="other"))
+        assertFalse(supported(ns=null))
+        assertFalse(supported(fps=listOf(30)))
+        val caps = CameraCapabilities(durations=mapOf("3840x2160" to 33_333_333L))
+        assertFalse(60 in caps.rates("3840x2160"))
+        assertTrue(60 in caps.copy(verifiedUhd60=true).rates("3840x2160"))
+        assertFalse(caps.copy(verifiedUhd60=true).encoderSupports("3840x2160",60,true,true))
+        fun limit(fps: Int=60, hdr: Boolean=false, name: String="c2.qti.hevc.encoder", upper: Int=160_000_000) =
+            K80Pro.hevcLimit("miro","24122RKC7C",name,3840,2160,fps,hdr,upper)
+        assertEquals(200_000_000,limit())
+        assertEquals(160_000_000,limit(hdr=true))
+        assertEquals(160_000_000,limit(name="other"))
+        assertEquals(160_000_000,limit(fps=30))
+        assertEquals(90_000_000,limit(upper=90_000_000))
+    }
+
     @Test fun presetsMatchIos() {
         fun profile(mode: StreamMode, hdr: Boolean = false) = StreamProfile(3840, 2160, 60, true, mode, hdr)
         for ((mode, rate, key) in listOf(

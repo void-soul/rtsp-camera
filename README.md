@@ -40,11 +40,12 @@ A cross-platform native RTSP camera streaming app that turns your phone into a h
 - **GOP control** — Adjustable keyframe interval (1–120 frames)
 - **Dynamic bitrate** — 1–60 Mbps, adjustable mid-stream without restart
 - **Recommended profiles** — Endurance, Balanced and Sports select codec, bitrate, GOP and queue for the chosen size and frame rate
-- **Multi-camera console** — Use an Android phone or iPhone as a dedicated monitor on a trusted LAN or hotspot. Pair up to eight Android or iOS cameras locally, monitor two previews per page, check all camera batteries, adjust settings and schedule a shared recording start. Each phone writes its own MP4. See [setup and control protocol](API.md#多机控制台).
+- **Multi-camera console** — Pair up to eight Android or iOS cameras on a LAN or hotspot. View two previews per page or turn off previews and keep controls active. Monitor battery and thermal status, adjust camera settings, control individual RTSP streams and schedule a shared MP4 recording start. Each camera writes its own file. See [setup and controls](API.md#多机控制台).
+- **Remember this console** — Add the camera on the console, compare the eight-character codes on both screens and approve pairing on the camera. A remembered console can reconnect when the camera app returns to the foreground, even if the console's IP changes. See [pairing and signed requests](API.md#配对授权).
 - **Offline MP4 recording** — Select Output in the camera menu to record H.264 or HEVC to the phone or an authorized folder on a connected drive. RTSP and MP4 remember independent video targets. Select the MP4 bitrate before recording, up to 200 Mbps on supported configurations. Choose a single file or split at keyframes by time or size (default 2 GB). The app shows available and total space when the volume supports it. [HTTP recording controls](API.md#本地与外接存储录制) include split settings and optional read-only space display on one locally authorized LAN computer.
 - **Camera discovery** — [GET /v1/capabilities](API.md#一次查询所有镜头能力) lists all lenses, bilingual names, exposure controls and frame rates by resolution, codec and HDR mode without switching inputs.
 - **Remote streaming** — [GET and PUT /v1/stream](API.md#推流启停和参数) list supported formats, start or stop the RTSP server, and adjust FPS, bitrate, GOP and adaptive bitrate. Stop streaming before changing resolution. Keep the app in the foreground on a trusted LAN.
-- **Remote camera controls** — Query lens IDs and capabilities, switch lenses and adjust zoom, focus or white balance via [GET and PUT /v1/camera](ios/SYNC.md#远程相机控制). Use the unauthenticated HTTP service on port 9124 only on a trusted LAN.
+- **Remote camera controls** — Query lens IDs and capabilities, switch lenses and adjust zoom, focus or white balance via [GET and PUT /v1/camera](ios/SYNC.md#远程相机控制). Use cleartext HTTP on port 9124 only on a trusted LAN. Legacy control endpoints accept unsigned writes when unpaired. Remembering a console requires signed writes.
 - **Clock interface for multi-camera setups** — A PC sets the time or NTP server of each phone over HTTP; frames then carry their capture time
 - **Codec selection** — H.264 or H.265, configurable before starting
 - **Audio** — AAC-LC 44.1 kHz (optional, disable before starting)
@@ -210,10 +211,14 @@ Test files:
 - `StreamPolicyTest.kt` — Auto profile, adaptive bitrate, thermal policy, idle pause and encoder recovery
 - `SimpleRTSPServerTest.kt` — Session replacement, repeated SETUP, interleaved RTP and RTCP over loopback
 - `StreamRegressionTest.kt` — Reconnects, failed writes, capture timestamps, codec changes and queue limits
+- `DirectorTest.kt` — Multi-camera scheduling and access control
+- `ConsoleTrustTest.kt` — Remembered console identity and request verification
 
 ### iOS
 
 On macOS, run `ios/Tests/run.sh` from the repository root. It exercises RTSP request framing, RTP fragmentation, send failures, the encoder watchdog, slow readers, keyframe recovery, repeated H.264 and HEVC teardown, and AAC conversion from 8, 16, 44.1 and 48 kHz. Physical camera capabilities, thermal limits and network handover require device testing.
+
+See [build 120 device checks](ios/Tests/BUILD-120.md) for Android and iOS pairing, restart and access control results.
 
 ## CI/CD
 
