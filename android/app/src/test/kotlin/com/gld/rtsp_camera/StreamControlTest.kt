@@ -15,6 +15,34 @@ class StreamControlTest {
         assertTrue(parse("""{"adaptiveBitrate":true}""")!!.manual)
     }
 
+    @Test fun independentRecordingRate() {
+        val file = parse("""{"resolution":"3840x2160","fps":60,"recordingBitrate":100}""")!!
+        assertEquals(100, file.recordingBitrate)
+        assertNull(file.bitrate)
+        assertFalse(file.manual)
+        for (rate in listOf(1, 80, 100, 120, 150, 200))
+            assertTrue(parse("""{"recordingBitrate":$rate}""")!!.valid())
+        for (rate in listOf(-1, 0, 201))
+            assertFalse(parse("""{"recordingBitrate":$rate}""")!!.valid())
+        for (bad in listOf("""{"recordingBitrate":true}""", """{"recordingBitrate":"100"}""",
+                """{"recordingBitrate":100,"recordingBitrate":50}""", """{"recordingBitrate":100,"streaming":true}"""))
+            assertNull(parse(bad))
+    }
+
+    @Test fun recordingLimitsAndThermalProtection() {
+        assertEquals(200, RecordingRate.ceiling(3840, 2160, 60, true, 250))
+        assertEquals(150, RecordingRate.ceiling(3840, 2160, 60, false, 200))
+        assertEquals(92, RecordingRate.ceiling(1920, 1080, 60, true, 92))
+        assertEquals(100, RecordingRate.ceiling(1920, 1080, 30, true, 200))
+        assertEquals(60, RecordingRate.ceiling(1280, 720, 60, true, 200))
+        assertEquals(listOf(80, 92), RecordingRate.options(92, 150).filter { it > 60 })
+        val controller = BitrateController()
+        controller.reset(200_000_000, false, 0L, tcp = true, slowBand = true)
+        assertEquals(200_000_000, controller.target)
+        controller.setThermal(0.75)
+        assertEquals(150_000_000, controller.target)
+    }
+
     @Test fun malformedOrAmbiguous() {
         for (s in listOf("{}", "[]", """{"fps":30,}""", """{"fps":"30"}""", """{"fps":1e2}""",
                 """{"fps":30,"fps":60}""", """{"streaming":true,"gop":1}""", """{"unknown":1}""",

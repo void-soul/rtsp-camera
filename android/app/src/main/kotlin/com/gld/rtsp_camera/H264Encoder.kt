@@ -53,6 +53,8 @@ abstract class SurfaceVideoEncoder internal constructor(
 
     /** Called on the drain thread. The owner posts any lifecycle changes to the main thread. */
     @Volatile var onFatalError: (() -> Unit)? = null
+    internal var movie: MovieRecorder? = null
+    private var movieFormat: MediaFormat? = null
     @Volatile var onConfigured: (() -> Unit)? = null
 
     private class Session(val codec: MediaCodec, val surface: Surface, val policy: GopPolicy) {
@@ -137,7 +139,11 @@ abstract class SurfaceVideoEncoder internal constructor(
         val profile = if (hdr) CodecProfileLevel.HEVCProfileMain10 else if (hevc) CodecProfileLevel.HEVCProfileMain else CodecProfileLevel.AVCProfileHigh
         val level = if (hevc) EncoderTuning.hevcLevelFor(width, height, framerate)
                     else EncoderTuning.avcLevelFor(width, height, framerate, bitrate * 1_000_000L)
-        if (EncoderTuning.supportsProfileLevel(caps, profile, level)) {
+        // The frame-rate-only HEVC level can be too low for high-bitrate files.
+        // Let MediaCodec choose the level in that case, keeping Main10 for HDR.
+        if (hevc && bitrate > 60) {
+            format.setInteger(MediaFormat.KEY_PROFILE, profile)
+        } else if (EncoderTuning.supportsProfileLevel(caps, profile, level)) {
             format.setInteger(MediaFormat.KEY_PROFILE, profile)
             format.setInteger(MediaFormat.KEY_LEVEL, level)
         }
@@ -164,6 +170,7 @@ abstract class SurfaceVideoEncoder internal constructor(
                         active.inputGate.awaitInput()
                     } else if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         val format = codec.outputFormat
+                        if (movie != null) movieFormat = format
                         for (i in 0..2) {
                             val csd = format.getByteBuffer("csd-$i") ?: continue
                             readConfig(active, csd.duplicate())
@@ -201,6 +208,18 @@ abstract class SurfaceVideoEncoder internal constructor(
 
     private fun readOutput(active: Session, index: Int, info: MediaCodec.BufferInfo) {
         val config = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+        val writer = movie
+        if (!config && writer != null) {
+            val buffer = checkNotNull(active.codec.getOutputBuffer(index))
+            buffer.position(info.offset)
+            buffer.limit(info.offset + info.size)
+            val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+            writer.offer(true, movieFormat ?: active.codec.outputFormat, buffer,
+                frameProvider.normalizeVideoPts(info.presentationTimeUs), key)
+            frameProvider.recordIdleFrame()
+            if (active.policy.shouldRequestSync(key)) requestSyncFrame()
+            return
+        }
         if (!config && !frameProvider.wantsVideo()) {
             synchronized(codecLock) {
                 if (!active.stopped) frameProvider.recordIdleFrame()

@@ -243,3 +243,21 @@ class BitrateController {
         }
     }
 }
+
+/** Same MP4 format limits as iOS. The selected Android encoder may have a lower ceiling. */
+internal object RecordingRate {
+    val choices = listOf(1,2,3,4,5,6,8,10,12,15,20,25,30,35,40,45,50,55,60,80,100,120,150,200)
+    fun ceiling(width: Int, height: Int, fps: Int, hevc: Boolean, hardware: Int): Int {
+        val format = when {
+            width * height <= 1_300_000 -> 60
+            width * height <= 2_100_000 -> if (fps <= 30) 100 else 120
+            width * height <= 5_000_000 -> 150
+            hevc -> 200
+            else -> 150
+        }
+        return min(format, hardware)
+    }
+
+    fun options(maximum: Int, current: Int) = (choices + maximum + current)
+        .filter { it in 1..maximum }.distinct().sorted()
+}

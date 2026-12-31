@@ -155,6 +155,20 @@ object EncoderTuning {
             .codecInfos.filter { it.isEncoder } }.getOrDefault(emptyList())
     }
 
+    private data class Format(val w: Int, val h: Int, val fps: Int, val hevc: Boolean, val hdr: Boolean)
+    private val limits = mutableMapOf<Format, Int>()
+
+    @Synchronized
+    fun maxRecordingBitrate(width: Int, height: Int, fps: Int, hevc: Boolean, hdr: Boolean): Int =
+        limits.getOrPut(Format(width, height, fps, hevc, hdr)) {
+            val mime = if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+            val caps = selectEncoder(mime, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+                width, height, fps, hdr, hardwareOnly = true)?.second
+            val maxBps = caps?.videoCapabilities?.bitrateRange?.upper
+            val hardware = maxBps?.let { (it / 1_000_000).coerceAtLeast(1) } ?: 60
+            RecordingRate.ceiling(width, height, fps, hevc, hardware)
+        }
+
     fun selectEncoder(mime: String, colorFormat: Int, width: Int = 0, height: Int = 0,
                       fps: Int = 0, hdr: Boolean = false, hardwareOnly: Boolean = false):
         Pair<String, MediaCodecInfo.CodecCapabilities>? {

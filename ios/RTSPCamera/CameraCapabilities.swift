@@ -173,7 +173,7 @@ import UIKit
 final class CapabilityCatalog {
     struct State: Equatable {
         let lens: String
-        let ready, streaming: Bool
+        let ready, streaming, recording: Bool
         let resolution: String
         let fps: Int
         let codec: String
@@ -306,7 +306,7 @@ final class CapabilityCatalog {
             "cameraID": SyncService.shared.cameraID, "platform": "ios", "model": model,
             "deviceName": UIDevice.current.model, "osVersion": UIDevice.current.systemVersion,
             "appVersion": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
-            "lens": state.lens, "ready": state.ready, "streaming": state.streaming,
+            "lens": state.lens, "ready": state.ready, "streaming": state.streaming && !state.recording, "recording": state.recording,
             "resolution": state.resolution, "fps": state.fps, "codec": state.codec,
             "hdr": state.hdr, "lenses": list
         ]
@@ -317,3 +317,28 @@ final class CapabilityCatalog {
     }
 }
 #endif
+
+extension RecordingRate {
+    // Read encoder metadata once per format. Never open a second compression session.
+    private static let limits = NSCache<NSString, NSNumber>()
+    static func maximum(width: Int, height: Int, fps: Int, codec: String) -> Int {
+        let key = "\(width)x\(height)-\(codec)" as NSString
+        let hardware: Int
+        if let cached = limits.object(forKey: key) {
+            hardware = cached.intValue
+        } else {
+            var spec: CFDictionary?
+            if #available(iOS 17.4, *) {
+                spec = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true] as CFDictionary
+            }
+            var properties: CFDictionary?
+            let status = VTCopySupportedPropertyDictionaryForEncoder(width: Int32(width), height: Int32(height),
+                codecType: codec == "h265" ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264, encoderSpecification: spec, encoderIDOut: nil, supportedPropertiesOut: &properties)
+            let rate = (properties as? [String: Any])?[kVTCompressionPropertyKey_AverageBitRate as String] as? [String: Any]
+            let bps = (rate?[kVTPropertySupportedValueMaximumKey as String] as? NSNumber)?.int64Value ?? 0
+            hardware = status != noErr ? 60 : bps > 0 ? max(1, Int(bps / 1_000_000)) : 200
+            limits.setObject(NSNumber(value: hardware), forKey: key)
+        }
+        return ceiling(width: width, height: height, fps: fps, codec: codec, hardware: hardware)
+    }
+}

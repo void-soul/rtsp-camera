@@ -7,6 +7,29 @@ import androidx.preference.PreferenceManager
 class SettingsManager(context: Context) {
     private val prefs: SharedPreferences = PreferenceManager.getDefaultSharedPreferences(context)
 
+    init {
+        if (!prefs.contains("recording_bitrate")) {
+            prefs.edit().putInt("recording_bitrate", bitrate.coerceIn(1, 60)).apply()
+        }
+    }
+
+    val maxRecordingBitrate: Int get() = EncoderTuning.maxRecordingBitrate(
+        getWidth(), getHeight(), fps, videoCodec == "h265", hdr)
+    var recordingBitrate: Int
+        get() = prefs.getInt("recording_bitrate", 10).coerceIn(1, maxRecordingBitrate)
+        set(value) = prefs.edit().putInt("recording_bitrate", value).apply()
+    val outputBitrate: Int get() = if (recordToDisk) recordingBitrate else bitrate
+
+    var recordToDisk: Boolean
+        get() = prefs.getBoolean("record_to_disk", false)
+        set(value) = prefs.edit().putBoolean("record_to_disk", value).apply()
+    internal var movieSegment: MovieSegment
+        get() = MovieSegment.parse(prefs.getString("movie_segment", null)) ?: MovieSegment.GB2
+        set(value) = prefs.edit().putString("movie_segment", value.code).apply()
+    var movieTree: String
+        get() = prefs.getString("movie_tree", "") ?: ""
+        set(value) = prefs.edit().putString("movie_tree", value).apply()
+
     var selectedLens: String
         get() = prefs.getString("selected_lens", "") ?: ""
         set(value) = prefs.edit().putString("selected_lens", value).apply()
@@ -140,6 +163,10 @@ class SettingsManager(context: Context) {
             return if (caps.shutterAllowed(speed, fps)) speed else 0
         }
         set(value) = prefs.edit().putInt(imageKey("shutter"), value).apply()
+
+    var manualIso: Boolean
+        get() = prefs.getBoolean(imageKey("manual_iso"), false)
+        set(value) = prefs.edit().putBoolean(imageKey("manual_iso"),value).apply()
 
     var sensorIso: Int
         get() = prefs.getInt(imageKey("sensor_iso"), prefs.getInt("sensor_iso", 800))

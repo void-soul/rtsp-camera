@@ -6,9 +6,15 @@ struct RTSPCameraApp: App {
         L.language = SettingsManager.shared.resolvedLanguage
     }
 
+    @AppStorage("cameraRole") private var role = ""
+
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            switch role {
+            case "console": ConsoleView()
+            case "camera": ContentView()
+            default: CameraRolePicker()
+            }
         }
     }
 }

@@ -35,7 +35,7 @@ class StreamManager(
     private var audioEncoder: AudioEncoder? = null
     private var audioActive = false
     private var preview: RemotePreview? = null
-    val mainPlaying get() = videoSender != null
+    val mainPlaying get() = videoSender != null || recording
     val previewPlaying get() = preview?.playing == true
 
     // Encoder target: user bitrate, lowered by packet loss and heat (used from several threads)
@@ -81,7 +81,7 @@ class StreamManager(
     @Volatile private var rtspserver: SimpleRTSPServer? = null
     private var listening = false
     private val startTimeout = Runnable {
-        if (isStarting()) onCameraFailure(activity.getString(R.string.stream_start_timeout))
+        if (isStarting()) onCameraFailure(activity.getString(if (recording) R.string.disk_error else R.string.stream_start_timeout))
     }
 
     // Senders are replaced from the RTSP session thread and stopped from the UI thread
@@ -114,19 +114,23 @@ class StreamManager(
     fun isStreaming(): Boolean = cameraManager.isStreaming
     fun isStarting(): Boolean = isStreaming() && !listening
 
-    fun getSentFrames(): Long = videoSender?.totalSentFrames ?: 0L
+    private var movieFps = 0.0
+    private var movieMbps = 0.0
+    private var previousFrames = 0L
+    private var previousBytes = 0L
+    fun getSentFrames(): Long = movie?.frames ?: videoSender?.totalSentFrames ?: 0L
     internal val encodedFrames get() = videoProvider.totalEncodedFrames
     fun getMissingFrames() = videoProvider.missingFrames
     fun getWriteFailures() = videoSender?.failedFrames ?: 0L
     fun getDroppedFrames(): Long = videoProvider.totalDroppedFrames + (videoSender?.failedFrames ?: 0L)
     fun getQueueSize(): Int = videoProvider.getFilledQueueSize()
     fun getQueueCapacity(): Int = videoProvider.effectiveCapacity()
-    fun getPushFps(): Double = videoSender?.currentFps ?: 0.0
+    fun getPushFps(): Double = if (recording) movieFps else videoSender?.currentFps ?: 0.0
     fun getLossPercent(): Double = lastLossPercent
     /** Encoder target and user bitrate in Mbps. */
-    fun getAbrBitrate(): Pair<Double, Int> = Pair(bitrate.target / 1e6, settingsManager.bitrate)
-    /** Video RTP rate actually sent, in Mbps. */
-    fun getSentMbps(): Double = (videoSender?.currentBitrateBps ?: 0L) / 1e6
+    fun getAbrBitrate(): Pair<Double, Int> = Pair(bitrate.target / 1e6, settingsManager.outputBitrate)
+    /** Video payload written to MP4 or sent over RTP, in Mbps. */
+    fun getSentMbps(): Double = if (recording) movieMbps else (videoSender?.currentBitrateBps ?: 0L) / 1e6
     /** Capture to socket write in ms; negative when unknown. */
     fun getLatencyMs(): Double = videoSender?.latencyMs ?: -1.0
 
@@ -161,8 +165,8 @@ class StreamManager(
     }.getOrDefault(false)
 
     private fun resetBitrate(newSession: Boolean = false) {
-        val user = settingsManager.bitrate * 1_000_000
-        bitrate.reset(user, settingsManager.adaptiveBitrate, SystemClock.elapsedRealtime(),
+        val user = settingsManager.outputBitrate * 1_000_000
+        bitrate.reset(user, !recording && settingsManager.adaptiveBitrate, SystemClock.elapsedRealtime(),
             tcp = tcpPlayback, slowBand = newSession && slowWifi,
             dropped = videoProvider.totalDroppedFrames)
         applyBitrate()
@@ -173,8 +177,95 @@ class StreamManager(
         activity.runOnUiThread { callback?.onStreamError(message) }
     }
 
-    fun startAll() {
-        if (cameraManager.isStreaming) return
+    @Volatile private var movie: MovieRecorder? = null
+    private var movieAudio: AudioEncoder? = null
+    val recording get() = movie != null
+    var finishingMovie = false
+        private set
+    var moviePart = 0
+        private set
+    var movieName = ""
+        private set
+
+    private var movieStart = 0L
+    private var elapsedSeconds = 0L
+    var savedMovieBytes = 0L
+        private set
+    var movieDurationMs = 0L
+        private set
+    var movieError = ""
+        private set
+    fun movieSeconds() = if (movieStart == 0L) elapsedSeconds else (System.nanoTime() - movieStart) / 1_000_000_000
+
+    internal var takeStats = TakeStats()
+        private set
+    internal fun startScheduled(plan: TakePlan) = startOutput(true,plan)
+
+    private fun prepareMovie(plan: TakePlan?) {
+        takeStats = TakeStats(plan,settingsManager.fps)
+        if (plan != null) handler.postDelayed({
+            if (movie != null && takeStats.plan === plan) requestEncoderSyncFrame()
+        },(plan.deadline - ConsoleClock.now()).toLong().coerceAtLeast(0))
+        previousFrames = 0
+        previousBytes = 0
+        movieFps = 0.0
+        movieMbps = 0.0
+        movieError = ""
+        elapsedSeconds = 0
+        savedMovieBytes = 0L
+        movieDurationMs = 0L
+        lateinit var writer: MovieRecorder
+        writer = MovieRecorder(activity.applicationContext, settingsManager.movieTree, audioActive, settingsManager.movieSegment, takeStats,
+            started = { name -> handler.post {
+                if (movie !== writer && !finishingMovie) return@post
+                movieName = name
+                moviePart++
+                if (movie === writer && movieStart == 0L) {
+                    movieStart = System.nanoTime()
+                    handler.removeCallbacks(startTimeout)
+                    listening = true
+                    callback?.onStreamingChanged(true)
+                }
+            } },
+            failed = { handler.post { if (movie === writer) stopAll() } })
+        moviePart = 0
+        movie = writer
+        movieName = ""
+        if (audioActive) {
+            val mic = AudioEncoder(audioProvider)
+            movieAudio = mic
+            mic.movie = writer
+            mic.onError = { handler.post {
+                if (movie === writer) onCameraFailure(activity.getString(R.string.audio_failed))
+            } }
+            cameraManager.getCameraExecutor().execute { mic.start(activity.applicationContext) }
+        }
+    }
+
+    private fun finishMovie() {
+        val writer = movie ?: return
+        elapsedSeconds = movieSeconds()
+        movieStart = 0L
+        movie = null
+        movieAudio?.let { mic -> cameraManager.getCameraExecutor().execute { mic.stop() } }
+        movieAudio = null
+        finishingMovie = true
+        writer.finish { error, name, size, duration -> handler.post {
+            savedMovieBytes = size
+            movieDurationMs = duration
+            elapsedSeconds = duration / 1000
+            movieError = if (error == 0) "" else activity.resources.getResourceEntryName(error)
+            finishingMovie = false
+            val msg = if (error != 0) activity.getString(error) else activity.getString(R.string.disk_saved, name)
+            android.widget.Toast.makeText(activity.applicationContext, msg, android.widget.Toast.LENGTH_LONG).show()
+            if (!activity.isDestroyed) callback?.onStreamingChanged(false)
+        } }
+    }
+
+    fun startAll(local: Boolean = false) = startOutput(local,null)
+
+    private fun startOutput(local: Boolean, plan: TakePlan?) {
+        if (cameraManager.isStreaming || finishingMovie || local != settingsManager.recordToDisk) return
         if (currentHeat() == Heat.CRITICAL) {
             reportError(activity.getString(R.string.overheated))
             return
@@ -183,7 +274,7 @@ class StreamManager(
             reportError(activity.getString(R.string.format_invalid))
             return
         }
-        val bindAddress = settingsManager.bindAddress.ifEmpty { null }
+        val bindAddress = if (local) null else settingsManager.bindAddress.ifEmpty { null }
         if (bindAddress != null && Utils.addresses().none { it.second == bindAddress }) {
             reportError(activity.getString(R.string.bind_missing, bindAddress))
             return
@@ -203,6 +294,15 @@ class StreamManager(
         ) == android.content.pm.PackageManager.PERMISSION_GRANTED
         audioActive = settingsManager.audioEnabled && audioPermission
 
+        if (local) {
+            if (settingsManager.audioEnabled && !audioPermission) {
+                cameraManager.isStreaming = false
+                videoProvider.trimPool()
+                reportError(activity.getString(R.string.audio_failed))
+                return
+            }
+            prepareMovie(plan)
+        }
         cameraManager.encoderInputEnabled = true
         callback?.onStarting()
         // Bound startup even if a driver never requests a surface or binding never completes.
@@ -213,7 +313,7 @@ class StreamManager(
     }
 
     private fun startListener() {
-        if (rtspserver != null || !isStreaming()) return
+        if (recording || rtspserver != null || !isStreaming()) return
         val server = SimpleRTSPServer(settingsManager.rtspPort, settingsManager.rtspPath, videoProvider, audioProvider, audioActive, activeCodec,
             startingAddress, SyncService.cameraID)
         if (settingsManager.previewStreamEnabled) {
@@ -296,6 +396,7 @@ class StreamManager(
             return current.getInputSurface()
         }
         if (current != null) {
+            if (recording) return null
             releaseVideo()
             videoProvider.discardPending()
         }
@@ -305,7 +406,7 @@ class StreamManager(
         encoderWidth = width
         encoderHeight = height
         videoSender?.resetSPSPPS()
-        synchronized(this) { appliedBitrate = settingsManager.bitrate * 1_000_000 }
+        synchronized(this) { appliedBitrate = settingsManager.outputBitrate * 1_000_000 }
         applyBitrate()
         return videoEncoder?.getInputSurface()
     }
@@ -313,12 +414,17 @@ class StreamManager(
     private fun startEncoder(codec: String, width: Int, height: Int): Boolean {
         val sm = settingsManager
         configuredGop = sm.gop
+        val rate = sm.outputBitrate
+        // CameraX can negotiate another size and HEVC startup can fall back to AVC.
+        if (recording && rate > EncoderTuning.maxRecordingBitrate(width, height, sm.fps, codec == "h265", sm.hdr))
+            return false
         val enc = if (codec == "h265") {
-            H265Encoder(width, height, sm.bitrate, sm.fps, configuredGop, videoProvider, sm.hdr)
+            H265Encoder(width, height, rate, sm.fps, configuredGop, videoProvider, sm.hdr)
         } else {
-            H264Encoder(width, height, sm.bitrate, sm.fps, configuredGop, videoProvider)
+            H264Encoder(width, height, rate, sm.fps, configuredGop, videoProvider)
         }
         videoProvider.resetEncoder()
+        enc.movie = movie
         enc.onFatalError = {
             handler.post {
                 if (isStreaming() && videoEncoder === enc) handleVideoAction(watchdog.failure())
@@ -487,7 +593,8 @@ class StreamManager(
         lastLossPercent = -1.0
         if (rebind) cameraManager.bindCameraUseCases() else cameraManager.unbind()
         releaseLocks()
-        if (listening) stopForegroundService()
+        if (listening && !recording) stopForegroundService()
+        finishMovie()
         listening = false
         val server = rtspserver
         rtspserver = null
@@ -611,7 +718,16 @@ class StreamManager(
         if (!cameraManager.isStreaming) return
         val now = now()
         val encoded = videoProvider.totalEncodedFrames
-        val fps = (encoded - lastEncoded) / maxOf(0.001, now - lastTick)
+        val elapsed = maxOf(0.001, now - lastTick)
+        val fps = (encoded - lastEncoded) / elapsed
+        movie?.let {
+            val frames = it.frames
+            val bytes = it.videoBytes
+            movieFps = (frames - previousFrames) / elapsed
+            movieMbps = (bytes - previousBytes) * 8 / elapsed / 1e6
+            previousFrames = frames
+            previousBytes = bytes
+        }
         val delivered = encoded != lastEncoded
         lastTick = now
         lastEncoded = encoded
@@ -619,7 +735,7 @@ class StreamManager(
         // CameraX stops the camera while the app is in the background; that is not a fault
         val foreground = (activity as? LifecycleOwner)?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) != false
         val expectingVideo = foreground && cameraManager.encoderInputEnabled && (mainPlaying || !previewPlaying)
-        slowSince = if (expectingVideo && videoSender != null && fps < settingsManager.fps * 0.9) slowSince ?: now else null
+        slowSince = if (expectingVideo && mainPlaying && fps < settingsManager.fps * 0.9) slowSince ?: now else null
         val slow = slowSince?.let { now - it >= 4 } ?: false
 
         val heat = currentHeat()
@@ -644,7 +760,7 @@ class StreamManager(
         // Some encoders only emit parameter sets in-band.
         if (delivered && videoEncoder != null) startListener()
         handleVideoAction(watchdog.tick(expectingVideo, delivered, starting = encoded == 0L,
-            canDetach = primed && videoSender == null && !previewPlaying))
+            canDetach = !recording && primed && videoSender == null && !previewPlaying))
         if (isStreaming()) callback?.onWarning(warnings(heat, slow))
     }
 
@@ -664,6 +780,10 @@ class StreamManager(
 
     /** Keep the negotiated codec and RTSP connection, resume at a new keyframe. */
     private fun restartEncoder() {
+        if (recording) {
+            onCameraFailure(activity.getString(R.string.video_stalled))
+            return
+        }
         cameraManager.unbind()
         releaseVideo()
         videoProvider.discardPending()
@@ -676,7 +796,7 @@ class StreamManager(
     private fun warnings(heat: Heat, slow: Boolean): String? {
         val list = ArrayList<String>()
         if (thermal.factor < 1.0) {
-            list.add(activity.getString(R.string.thermal_throttle, (settingsManager.bitrate * thermal.factor).toInt().coerceAtLeast(1)))
+            list.add(activity.getString(R.string.thermal_throttle, (settingsManager.outputBitrate * thermal.factor).toInt().coerceAtLeast(1)))
         } else if (heat == Heat.SERIOUS) {
             list.add(activity.getString(R.string.warn_hot))
         }

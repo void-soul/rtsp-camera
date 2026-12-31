@@ -120,4 +120,27 @@
     <string name="lens_tele">Tele</string>
     <string name="lens_restore">Camera change failed. Restoring the previous camera.</string>
     <string name="lens_incompatible">Unavailable at %1$s · %2$d FPS</string>
+    <string name="disk_segment">Split recording</string>
+    <string name="disk_single">Single file</string>
+    <string name="disk_minutes">%1$d min</string>
+    <string name="disk_seconds">%1$d sec</string>
+    <string name="disk_free">Free %1$.1f / %2$.1f GB</string>
+    <string name="disk_unknown">Space unknown</string>
+    <string name="disk_share">Share disk space</string>
+    <string name="disk_consent">Allow only your computer at this LAN IPv4 address to view free and total space via HTTP. Use a trusted network. Access ends when the app enters the background.</string>
+    <string name="disk_allow">Allow viewing</string>
+    <string name="disk_revoke">Stop sharing</string>
+    <string name="disk_invalid">Enter a LAN IPv4 address</string>
+    <string name="disk_output">Output</string>
+    <string name="disk_rtsp">RTSP streaming</string>
+    <string name="disk_phone">Record to phone</string>
+    <string name="disk_pick">Choose folder or USB drive…</string>
+    <string name="disk_error">Recording failed. Check free space, write access and drive connection.</string>
+    <string name="disk_slow">Recording stopped. Drive too slow.</string>
+    <string name="disk_empty">No complete video frame saved</string>
+    <string name="disk_starting">Preparing MP4…</string>
+    <string name="disk_finishing">Saving… Keep drive connected</string>
+    <string name="disk_saved">Saved %1$s</string>
+    <string name="disk_start">Start recording</string>
+    <string name="disk_stop">Stop recording</string>
 </resources>

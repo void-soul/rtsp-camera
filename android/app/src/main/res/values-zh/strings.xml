@@ -120,4 +120,27 @@
     <string name="lens_tele">长焦</string>
     <string name="lens_restore">切换失败，正在恢复原镜头</string>
     <string name="lens_incompatible">不支持当前 %1$s · %2$d FPS</string>
+    <string name="disk_segment">录制分段</string>
+    <string name="disk_single">不分段</string>
+    <string name="disk_minutes">%1$d 分钟</string>
+    <string name="disk_seconds">%1$d 秒</string>
+    <string name="disk_free">可用 %1$.1f / %2$.1f GB</string>
+    <string name="disk_unknown">容量未知</string>
+    <string name="disk_share">共享存储容量</string>
+    <string name="disk_consent">仅允许你操作的这台局域网电脑通过 HTTP 查看可用和总容量。请使用可信网络，App 进入后台即关闭共享。</string>
+    <string name="disk_allow">允许查看</string>
+    <string name="disk_revoke">关闭共享</string>
+    <string name="disk_invalid">请输入局域网 IPv4 地址</string>
+    <string name="disk_output">输出方式</string>
+    <string name="disk_rtsp">RTSP 推流</string>
+    <string name="disk_phone">录制到手机</string>
+    <string name="disk_pick">选择文件夹、U 盘或移动硬盘…</string>
+    <string name="disk_error">录制失败，请检查剩余空间、目录写入权限和硬盘连接</string>
+    <string name="disk_slow">存储写入过慢，录制已停止</string>
+    <string name="disk_empty">未保存完整视频帧</string>
+    <string name="disk_starting">准备录制 MP4…</string>
+    <string name="disk_finishing">正在保存，请勿拔盘</string>
+    <string name="disk_saved">已保存 %1$s</string>
+    <string name="disk_start">开始录制</string>
+    <string name="disk_stop">停止录制</string>
 </resources>

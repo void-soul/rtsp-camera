@@ -12,7 +12,34 @@ class StreamManager: NSObject, ObservableObject {
     @Published private(set) var isStopping = false
     @Published var remoteSettingsRevision = 0
     private(set) var listening = false
+    // The existing capture controls use isServerRunning for both active pipelines.
     @Published var isServerRunning = false
+    @Published private(set) var recording = false
+    @Published private(set) var movieName = ""
+    let finder = DirectorViewfinder()
+    private(set) var takeStats = TakeStats()
+    @Published var spaceViewer = ""
+    @Published private(set) var consoleIP = ""
+    func pairConsole(_ ip: String) {
+        DirectorAccess.shared.peer = ip
+        consoleIP = ip
+        finder.clear()
+        cameraManager.enableConsole(!ip.isEmpty)
+    }
+    @Published var movieSpace: MovieSpace?
+    @Published private(set) var moviePart = 0
+    @Published private(set) var movieSeconds = 0
+    @Published var movieResult: LocalizedMessage?
+    @Published private(set) var savedMovie: String?
+    private(set) var movieError = ""
+    private(set) var movieBytes: Int64 = 0
+    private(set) var movieDuration = 0.0
+    private(set) var finishingMovie = false
+    private var movieStarted: TimeInterval = 0
+    private var movieFrames: Int64 = 0
+    private var movieStall = 0
+    private var movieTask: UIBackgroundTaskIdentifier = .invalid
+    var recordToDisk: Bool { UserDefaults.standard.bool(forKey: "recordToDisk") }
     @Published var isClientConnected = false
     @Published var clientIp: String?
     /// "UDP" or "TCP" as chosen by the connected player; nil until one plays.
@@ -104,15 +131,23 @@ class StreamManager: NSObject, ObservableObject {
 
             let timestampUs = Int64(CMTimeGetSeconds(pts) * 1_000_000)
 
-            if self.videoFrameProvider.hasConsumer || self.videoEncoder.needsParameterSets {
+            self.finder.offer(pixelBuffer)
+            let movie = self.videoEncoder.movie
+            if let movie, !movie.admit(pts, sync: self.videoEncoder.requestKeyframe) { return }
+            if self.videoFrameProvider.hasConsumer || self.videoEncoder.needsParameterSets || movie != nil {
                 self.videoEncoder.encode(pixelBuffer: pixelBuffer, timestampUs: timestampUs)
             }
             self.remotePreview.offer(pixelBuffer, pts: timestampUs)
         }
 
-        // Audio is only needed once the client has negotiated its track.
+        // Local MP4 uses timestamped PCM. The network path receives encoded AAC.
         cameraManager.onAudioSampleBuffer = { [weak self] sampleBuffer in
-            guard let self, self.audioFrameProvider.hasConsumer else { return }
+            guard let self else { return }
+            if let writer = self.videoEncoder.movie {
+                writer.offer(sampleBuffer, video: false)
+                return
+            }
+            guard self.audioFrameProvider.hasConsumer else { return }
             self.audioEncoder.encode(sampleBuffer: sampleBuffer)
         }
 
@@ -141,18 +176,23 @@ class StreamManager: NSObject, ObservableObject {
         applyEncoderSettings(resetNetwork: reset || resetNetwork)
     }
 
+    private var outputBitrate: Int {
+        let s = SettingsManager.shared
+        return recording ? s.recordingBitrate : s.bitrate
+    }
+
     func applyEncoderSettings(resetNetwork: Bool, wifiStart: Bool = false) {
         guard isServerRunning else { return }
         let s = SettingsManager.shared
         if resetNetwork {
             tcpPressure = TCPBackpressure(wifiStart: wifiStart && s.adaptiveBitrate)
-            networkTarget = s.bitrate * 1_000_000
+            networkTarget = outputBitrate * 1_000_000
             abrZeroLossDuration = 0
             abrLastLossCheckTime = CACurrentMediaTime()
         }
         updateRecoveryWindow()
         guard videoEncoder.configure(width: Int32(s.getWidth()), height: Int32(s.getHeight()),
-                               codec: s.videoCodec, fps: s.fps, bitrateMbps: s.bitrate, gop: s.gop, hdr: cameraManager.hdr) else {
+                               codec: s.videoCodec, fps: s.fps, bitrateMbps: outputBitrate, gop: s.gop, hdr: cameraManager.hdr) else {
             networkError = LocalizedMessage("encode_config_error")
             stopServer()
             return
@@ -161,7 +201,8 @@ class StreamManager: NSObject, ObservableObject {
         videoEncoder.requestKeyframe()
     }
 
-    func startServer() {
+    func startServer(local: Bool = false, plan: TakePlan? = nil) {
+        guard local == recordToDisk else { return }
         guard !isServerRunning, !isStopping else { return }
         guard ProcessInfo.processInfo.thermalState != .critical else {
             networkError = nil
@@ -185,6 +226,44 @@ class StreamManager: NSObject, ObservableObject {
         settings.fps = caps.validatedFPS(settings.fps, for: settings.resolution)
         settings.applyRecommendation(hdr: cameraManager.hdr)
         networkError = nil
+        if local {
+            recording = true
+            movieName = ""
+            moviePart = 0
+            movieError = ""
+            movieBytes = 0
+            movieDuration = 0
+            movieResult = nil
+            savedMovie = nil
+            movieSeconds = 0
+            movieStall = 0
+            movieFrames = 0
+            previousSample = 0
+            previousBytes = 0
+            takeStats = TakeStats(plan, fps: settings.fps)
+            let session = cameraManager.captureSession
+            let host = CMClockGetHostTimeClock()
+            videoEncoder.movie = MovieRecorder(folder: .current, audio: settings.audioEnabled, segment: .current,
+                stats: takeStats, hostTime: { pts in
+                    guard plan != nil else { return pts.seconds * 1000 }
+                    let source: CMClock?
+                    if #available(iOS 15.4, *) { source = session.synchronizationClock }
+                    else { source = session.masterClock }
+                    let time = CMSyncConvertTime(pts, from: source ?? host, to: host).seconds
+                    return (time.isFinite ? time : pts.seconds) * 1000
+                },
+                onStart: { [weak self] name in DispatchQueue.main.async {
+                    guard let self, self.recording || self.finishingMovie else { return }
+                    self.moviePart += 1
+                    if self.movieName.isEmpty { self.movieStarted = CACurrentMediaTime() }
+                    self.movieName = name
+                } },
+                onFailure: { [weak self] _ in DispatchQueue.main.async {
+                    if self?.recording == true { self?.stopServer() }
+                } })
+            startCapture()
+            return
+        }
         let ip = settings.bindIP.isEmpty ? Utils.getIPAddress() : settings.bindIP
         guard settings.bindIP.isEmpty || Utils.addresses().contains(where: { $0.ip == ip }) else {
             networkError = LocalizedMessage("no_interface", detail: ip)
@@ -293,8 +372,14 @@ class StreamManager: NSObject, ObservableObject {
             }
         }
 
+        startCapture()
+        if isServerRunning { rtspServer?.start() }
+    }
+
+    private func startCapture() {
+        let settings = SettingsManager.shared
         isServerRunning = true
-        networkTarget = settings.bitrate * 1_000_000
+        networkTarget = outputBitrate * 1_000_000
         applyThermalState(ProcessInfo.processInfo.thermalState)
         guard isServerRunning else { return }
         UIDevice.current.isBatteryMonitoringEnabled = true
@@ -314,10 +399,6 @@ class StreamManager: NSObject, ObservableObject {
         cameraManager.start()
 
         applyEncoderSettings(resetNetwork: true)
-
-
-        // Start RTSP server after encoder is configured
-        rtspServer?.start()
     }
     
     private func configureAudioSession() {
@@ -360,6 +441,13 @@ class StreamManager: NSObject, ObservableObject {
         listening = false
         isStopping = true
         isServerRunning = false
+        if recording {
+            recording = false
+            finishingMovie = true
+            movieTask = UIApplication.shared.beginBackgroundTask(withName: "Finish MP4") { [weak self] in
+                self?.endMovieTask()
+            }
+        }
         thermalPolicy = ThermalPolicy()
         stopFpsMonitor()
         UIDevice.current.isBatteryMonitoringEnabled = false
@@ -376,18 +464,45 @@ class StreamManager: NSObject, ObservableObject {
             guard let self = self else { return }
 
             self.videoEncoder.stop()
-
-            let settings = SettingsManager.shared
-            self.cameraManager.configureSession(
-                width: settings.getWidth(),
-                height: settings.getHeight(),
-                fps: settings.fps,
-                audioEnabled: false
-            )
-            self.cameraManager.start {
-                self.isStopping = false
+            if let movie = self.videoEncoder.movie {
+                self.videoEncoder.movie = nil
+                movie.finish { error, name, size, duration in
+                    DispatchQueue.main.async {
+                        self.movieError = error ?? ""
+                        self.movieBytes = size
+                        self.movieDuration = duration
+                        self.movieSeconds = Int(duration)
+                        self.finishingMovie = false
+                        if let error {
+                            self.movieResult = LocalizedMessage(error)
+                        } else {
+                            self.savedMovie = name
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                                if self?.savedMovie == name { self?.savedMovie = nil }
+                            }
+                        }
+                        self.endMovieTask()
+                        self.restorePreview()
+                    }
+                }
+                return
             }
+            self.restorePreview()
         }
+    }
+
+    private func endMovieTask() {
+        if movieTask != .invalid {
+            UIApplication.shared.endBackgroundTask(movieTask)
+            movieTask = .invalid
+        }
+    }
+
+    private func restorePreview() {
+        let settings = SettingsManager.shared
+        cameraManager.configureSession(width: settings.getWidth(), height: settings.getHeight(),
+                                       fps: settings.fps, audioEnabled: false)
+        cameraManager.start { self.isStopping = false }
     }
     
     // ABR (Adaptive Bitrate) state
@@ -559,7 +674,7 @@ class StreamManager: NSObject, ObservableObject {
 
     /// Highest bitrate (bps) ABR may use: the user bitrate, lowered while the phone is hot.
     private func abrCeiling() -> Int {
-        let user = SettingsManager.shared.bitrate * 1_000_000
+        let user = outputBitrate * 1_000_000
         return max(user / 5, Int(Double(user) * thermalPolicy.factor))
     }
 
@@ -578,7 +693,7 @@ class StreamManager: NSObject, ObservableObject {
     }
 
     private func updateTarget() {
-        abrTargetBitrate = min(networkTarget, abrCeiling(), tcpPressure.ceiling)
+        abrTargetBitrate = recording ? abrCeiling() : min(networkTarget, abrCeiling(), tcpPressure.ceiling)
         videoEncoder.updateDynamicBitrate(bps: abrTargetBitrate)
         abrTargetBitrateMbps = Double(abrTargetBitrate) / 1_000_000
     }
@@ -629,7 +744,7 @@ class StreamManager: NSObject, ObservableObject {
         currentLossPercent = 0
         hasReceiverReport = false
         if isServerRunning {
-            networkTarget = SettingsManager.shared.bitrate * 1_000_000
+            networkTarget = outputBitrate * 1_000_000
             updateTarget()
         }
     }
@@ -677,9 +792,23 @@ class StreamManager: NSObject, ObservableObject {
     }
 
     private func tickTelemetry() {
-        currentFps = videoSender == nil ? 0 : videoEncoder.currentFps
+        let progress = videoEncoder.movie?.progress
+        if let progress {
+            let now = CACurrentMediaTime()
+            movieSeconds = movieName.isEmpty ? 0 : Int(now - movieStarted)
+            movieStall = progress.frames == movieFrames ? movieStall + 1 : 0
+            currentFps = Double(progress.frames - movieFrames) / max(0.001, previousSample == 0 ? 1 : now - previousSample)
+            movieFrames = progress.frames
+            if movieStall >= (movieName.isEmpty && takeStats.plan != nil ? 11 : 6) {
+                networkError = LocalizedMessage("video_timeout")
+                stopServer()
+                return
+            }
+        } else {
+            currentFps = videoSender == nil ? 0 : videoEncoder.currentFps
+        }
         let stats = videoSender?.deliveryStats
-        totalSentFrames = stats?.frames ?? 0
+        totalSentFrames = progress?.frames ?? stats?.frames ?? 0
         sendDelayMs = stats?.latencyMs ?? 0
         let drops = videoFrameProvider.dropStats
         let failures = stats?.failedFrames ?? 0
@@ -695,7 +824,7 @@ class StreamManager: NSObject, ObservableObject {
             memoryPressure = false
             updateRecoveryWindow()
         }
-        if let bytes = stats?.bytes {
+        if let bytes = progress?.bytes ?? stats?.bytes {
             if previousSample > 0 && now > previousSample {
                 actualMbps = Double(bytes - previousBytes) * 8 / (now - previousSample) / 1_000_000
             }
@@ -706,17 +835,17 @@ class StreamManager: NSObject, ObservableObject {
         let level = UIDevice.current.batteryLevel
         lowBattery = level >= 0 && level <= 0.2
         lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-        slowTicks = videoSender != nil && currentFps < Double(SettingsManager.shared.fps) * 0.9 ? slowTicks + 1 : 0
+        slowTicks = (recording || videoSender != nil) && currentFps < Double(SettingsManager.shared.fps) * 0.9 ? slowTicks + 1 : 0
         slowCapture = slowTicks >= 4
         applyThermalState(ProcessInfo.processInfo.thermalState)
         guard isServerRunning else { return }
         let settings = SettingsManager.shared
-        if !settings.bindIP.isEmpty && !Utils.addresses().contains(where: { $0.ip == settings.bindIP }) {
+        if !recording && !settings.bindIP.isEmpty && !Utils.addresses().contains(where: { $0.ip == settings.bindIP }) {
             networkError = LocalizedMessage("no_interface", detail: settings.bindIP)
             stopServer()
             return
         }
-        if !isClientConnected && settings.bindIP.isEmpty {
+        if !recording && !isClientConnected && settings.bindIP.isEmpty {
             let url = "rtsp://\(Utils.getIPAddress()):\(settings.rtspPort)\(settings.rtspPath)"
             if streamUrl != url { streamUrl = url }
         }

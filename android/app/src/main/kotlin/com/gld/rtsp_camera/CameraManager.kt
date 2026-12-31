@@ -28,6 +28,16 @@ import androidx.lifecycle.Lifecycle
 import com.google.common.util.concurrent.ListenableFuture
 import java.util.concurrent.ExecutorService
 
+internal fun <T : Any> cameraOutputOptions(encoder: T?, screen: T?, remote: T?): List<List<T>> {
+    val full = listOfNotNull(screen, encoder, remote)
+    if (full.size <= 1) return listOfNotNull(full.takeIf { it.isNotEmpty() })
+    return buildList {
+        add(full)
+        if (encoder != null && screen != null && remote != null) add(listOf(encoder, remote))
+        add(listOfNotNull(encoder ?: screen))
+    }
+}
+
 /** A superseded CameraX request can fail after a newer request or even after a rebind. */
 internal class LensRequest<T>(initial: T) {
     var value = initial
@@ -204,7 +214,7 @@ class CameraManager(
         actualVideoHeight = size.height
         // Direct SDR camera buffers at 720p / 1080p repeatedly stall the vendor
         // codec on REDMI K80 Pro (miro). HLG and single-output 4K use direct surfaces.
-        val needsRelay = settingsManager.previewStreamEnabled ||
+        val needsRelay = (settingsManager.previewStreamEnabled && streamManager?.recording != true) ||
             (!settingsManager.hdr && Build.DEVICE == "miro" && size.width <= 1920)
         if (!needsRelay) {
             provideInput(request, generation, surface, surface)
@@ -296,6 +306,8 @@ class CameraManager(
         }, ContextCompat.getMainExecutor(activity))
     }
 
+    internal val finder = DirectorFinder()
+
     fun bindCameraUseCases() {
         // CameraX binding must happen on the main thread
         if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
@@ -331,7 +343,6 @@ class CameraManager(
             ResolutionStrategy(targetSize, ResolutionStrategy.FALLBACK_RULE_NONE)
         ).build()
 
-        val useCases = mutableListOf<UseCase>()
         var screenPreview: Preview? = null
         if (settingsManager.previewEnabled) {
             // Calculate a lower preview size with the same aspect ratio to save camera ISP/GPU resources
@@ -357,7 +368,6 @@ class CameraManager(
                 request.provideSurface(surfaceView.holder.surface, ContextCompat.getMainExecutor(activity)) {}
             }
             screenPreview = preview
-            useCases.add(preview)
         }
 
         var encoderPreview: Preview? = null
@@ -370,41 +380,39 @@ class CameraManager(
                 attachEncoder(request, generation)
             }
             encoderPreview = encPreview
-            useCases.add(encPreview)
         }
 
-        try {
-            releaseUseCases(provider)
-            if (useCases.isNotEmpty()) {
-                ownedCases = useCases.toTypedArray()
-                onBound(provider.bindToLifecycle(activity, cameraSelector, *ownedCases))
-            } else {
-                finishLens()
-                callback?.onCameraBindingChanged()
-            }
-        } catch (e: Exception) {
-            camera = null
-            Log.e("CameraManager", "Binding use cases failed", e)
-            if (useCases.size > 1) {
-                // The device cannot run both streams at this size. Keep the one that matters:
-                // the encoder while streaming (the stream keeps working, the preview goes black),
-                // otherwise the on-screen preview.
-                val single: UseCase = encoderPreview ?: screenPreview!!
-                Log.w("CameraManager", "Retrying with a single use case as fallback: ${if (single === encoderPreview) "encoder" else "preview"}")
-                try {
-                    releaseUseCases(provider)
-                    ownedCases = arrayOf(single)
-                    previewAvailable = single === screenPreview
-                    onBound(provider.bindToLifecycle(activity, cameraSelector, single))
-                } catch (e2: Exception) {
-                    camera = null
+        val remote = if (DirectorAccess.peer.isNotEmpty() && (!isStreaming || streamManager?.recording == true)) {
+            finder.analysis(cameraExecutor)
+        } else null
+        releaseUseCases(provider)
+        if (encoderPreview == null && screenPreview == null && remote == null) {
+            finishLens()
+            callback?.onCameraBindingChanged()
+            return
+        }
+
+        // Some devices reject two PRIVATE surfaces plus YUV. Keep MP4 and the remote
+        // viewfinder together before considering an encoder-only session.
+        for (candidate in cameraOutputOptions(encoderPreview, screenPreview, remote)) {
+            try {
+                ownedCases = candidate.toTypedArray()
+                val bound = provider.bindToLifecycle(activity, cameraSelector, *ownedCases)
+                previewAvailable = screenPreview != null && screenPreview in candidate
+                onBound(bound)
+                if (remote != null) Log.i("CameraManager",
+                    "Console camera bound: encoder=${encoderPreview != null} screen=$previewAvailable remote=${remote in candidate}")
+                return
+            } catch (e: Exception) {
+                camera = null
+                releaseUseCases(provider)
+                if (candidate.size == 1) {
                     callback?.onCameraBindingChanged()
-                    Log.e("CameraManager", "Fallback binding also failed", e2)
-                    bindingError("Camera: ${e2.message ?: e2.javaClass.simpleName}")
+                    Log.e("CameraManager", "Camera binding failed", e)
+                    bindingError("Camera: ${e.message ?: e.javaClass.simpleName}")
+                    return
                 }
-            } else {
-                callback?.onCameraBindingChanged()
-                bindingError("Camera: ${e.message ?: e.javaClass.simpleName}")
+                Log.w("CameraManager", "Camera rejected ${candidate.size} outputs, retrying with fewer: ${e.message}")
             }
         }
     }
@@ -701,7 +709,7 @@ class CameraManager(
             }
             if (caps.shutterAllowed(speed, sm.fps)) {
                 b.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, 1_000_000_000L / speed)
-                if (Build.VERSION.SDK_INT >= 36 && caps.priority) {
+                if (Build.VERSION.SDK_INT >= 36 && caps.priority && !(sm.manualIso && !sm.autoProfile && caps.iso != null)) {
                     b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                     b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_PRIORITY_MODE,
                         CaptureRequest.CONTROL_AE_PRIORITY_MODE_SENSOR_EXPOSURE_TIME_PRIORITY)

@@ -26,7 +26,7 @@ internal data class FormatRates(
 
 internal data class CapabilityState(
     val lens: String, val ready: Boolean, val streaming: Boolean, val size: String,
-    val fps: Int, val codec: String, val hdr: Boolean, val alternate: Boolean
+    val fps: Int, val codec: String, val hdr: Boolean, val alternate: Boolean, val recording: Boolean = false
 )
 
 internal class CapabilityCatalog(context: Context, lenses: List<CameraLens>, sizes: List<String>) {
@@ -97,7 +97,7 @@ internal class CapabilityCatalog(context: Context, lenses: List<CameraLens>, siz
                 .put("formats", JSONArray(entry.formats.map { it.json(state) }))
             list.put(entry.info)
         }
-        val body = root.put("ready", state.ready).put("streaming", state.streaming)
+        val body = root.put("ready", state.ready).put("streaming", state.streaming && !state.recording).put("recording", state.recording)
             .put("lens", state.lens).put("resolution", state.size).put("fps", state.fps)
             .put("codec", state.codec).put("hdr", state.hdr).put("lenses", list)
         return CameraReply("200 OK", capabilities = CapabilityResponse(body.toString(), state.streaming)).also { cached = state to it }

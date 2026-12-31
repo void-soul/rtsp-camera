@@ -55,3 +55,19 @@ struct StreamProfile {
         bitrate = min(ceiling, hdr ? (target * 6 + 4) / 5 : target)
     }
 }
+
+/// Product limits, in Mbps. The encoder may impose a smaller limit.
+enum RecordingRate {
+    static let choices = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 35, 40, 50, 60, 80, 100, 120, 150, 200]
+
+    static func ceiling(width: Int, height: Int, fps: Int, codec: String, hardware: Int) -> Int {
+        let format: Int
+        switch width * height {
+        case ...1_300_000: format = 60
+        case ...2_100_000: format = fps <= 30 ? 100 : 120
+        case ...5_000_000: format = 150
+        default: format = codec == "h265" ? 200 : 150
+        }
+        return min(format, hardware)
+    }
+}

@@ -5,7 +5,20 @@ class SettingsManager {
     
     let defaults = UserDefaults.standard
     
-    private init() {}
+    private init() {
+        if defaults.object(forKey: "recordingBitrate") == nil {
+            defaults.set(bitrate, forKey: "recordingBitrate")
+        }
+    }
+
+    var maxRecordingBitrate: Int {
+        RecordingRate.maximum(width: getWidth(), height: getHeight(), fps: fps, codec: videoCodec)
+    }
+
+    var recordingBitrate: Int {
+        get { min(maxRecordingBitrate, max(1, defaults.integer(forKey: "recordingBitrate"))) }
+        set { defaults.set(newValue, forKey: "recordingBitrate") }
+    }
     
     var resolution: String {
         get { defaults.string(forKey: "resolution") ?? "1280x720" }

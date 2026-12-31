@@ -35,6 +35,11 @@ struct EncodedVideo: FramePayload {
 }
 
 class H264Encoder {
+    private var movieWriter: MovieRecorder?
+    var movie: MovieRecorder? {
+        get { lock.lock(); defer { lock.unlock() }; return movieWriter }
+        set { lock.lock(); movieWriter = newValue; lock.unlock() }
+    }
     private let requireHardware: Bool
 
     init(requireHardware: Bool = false) {
@@ -382,6 +387,12 @@ private let compressionCallback: VTCompressionOutputCallback = { (
         isKeyFrame = (notSync == nil)
     }
     
+    // MP4 accepts the original length-prefixed access unit and its format description.
+    if let movie = encoder.movie {
+        movie.offer(sampleBuffer, video: true, key: isKeyFrame)
+        return
+    }
+
     // Extract format description to get SPS/PPS/VPS
     let formatDescription = CMSampleBufferGetFormatDescription(sampleBuffer)
 

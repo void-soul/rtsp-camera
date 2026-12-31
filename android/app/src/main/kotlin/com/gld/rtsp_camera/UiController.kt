@@ -110,7 +110,8 @@ class UiController(
     private val statusUpdater = object : Runnable {
         override fun run() {
             if (callback?.isStreaming() == true) {
-                tvWifi.text = StreamService.getWifiInfo(activity)
+                if (settingsManager.recordToDisk) updateRtspAddress()
+                tvWifi.text = if (settingsManager.recordToDisk) "" else StreamService.getWifiInfo(activity)
                 tvWifi.visibility = if (tvWifi.text.isNullOrBlank()) View.GONE else View.VISIBLE
                 val bitrateText = bitrateLabel()
                 val fpsText = "${settingsManager.fps} FPS"
@@ -229,12 +230,13 @@ class UiController(
     fun showBitratePopup(anchor: View) {
         val popup = PopupMenu(activity, anchor)
         addModes(popup.menu)
-        val abr = popup.menu.add(activity.getString(R.string.adaptive_bitrate)).apply {
+        val local = settingsManager.recordToDisk
+        val abr = if (local) null else popup.menu.add(activity.getString(R.string.adaptive_bitrate)).apply {
             isCheckable = true
             isChecked = settingsManager.adaptiveBitrate
         }
-        val values = listOf(1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60)
-        (values + settingsManager.bitrate).distinct().sorted().forEach { popup.menu.add("$it Mbps") }
+        val maxRate = if (local) settingsManager.maxRecordingBitrate else 60
+        RecordingRate.options(maxRate, settingsManager.outputBitrate).forEach { popup.menu.add("$it Mbps") }
         popup.setOnMenuItemClickListener { item ->
             when (item) {
                 abr -> {
@@ -244,10 +246,17 @@ class UiController(
                 }
                 else -> {
                     val v = item.title.toString().replace(" Mbps", "").toIntOrNull()
-                    if (v == null || v !in 1..200) return@setOnMenuItemClickListener false
-                    leaveAutoProfile()
-                    settingsManager.bitrate = v
-                    callback?.updateEncoderBitrate()
+                    if (v == null || local != settingsManager.recordToDisk || v !in 1..maxRate)
+                        return@setOnMenuItemClickListener false
+                    if (local) {
+                        if (callback?.isStreaming() == true || cameraManager.streamManager?.finishingMovie == true ||
+                            v > settingsManager.maxRecordingBitrate) return@setOnMenuItemClickListener false
+                        settingsManager.recordingBitrate = v
+                    } else {
+                        leaveAutoProfile()
+                        settingsManager.bitrate = v
+                        callback?.updateEncoderBitrate()
+                    }
                 }
             }
             tvBitrate.text = bitrateLabel()
@@ -263,8 +272,12 @@ class UiController(
         StreamMode.SPORTS -> R.string.mode_sports
     })
 
+    internal fun refreshBitrateLabel() {
+        tvBitrate.text = bitrateLabel()
+    }
+
     private fun bitrateLabel() = (if (settingsManager.autoProfile) modeName(settingsManager.streamMode) + " " else "") +
-        "${settingsManager.bitrate} Mbps"
+        "${settingsManager.outputBitrate} Mbps"
 
     private fun profile(mode: StreamMode): StreamProfile {
         val s = settingsManager
@@ -275,11 +288,12 @@ class UiController(
     }
 
     private fun addModes(menu: android.view.Menu) {
+        if (cameraManager.streamManager?.recording == true) return
         val modes = menu.addSubMenu(activity.getString(R.string.auto_profile))
         for (mode in StreamMode.entries) {
             val label = if (mode == StreamMode.MANUAL) modeName(mode) else {
                 val p = profile(mode)
-                "${modeName(mode)}  ·  ${p.bitrate} Mbps  K:${p.gop}"
+                "${modeName(mode)}  ·  ${if (settingsManager.recordToDisk) settingsManager.recordingBitrate else p.bitrate} Mbps  K:${p.gop}"
             }
             modes.add(label).apply {
                 isCheckable = true
@@ -425,6 +439,137 @@ class UiController(
         popup.show()
     }
 
+    private fun folderName(): String {
+        val tree = settingsManager.movieTree
+        if (tree.isEmpty()) return activity.getString(R.string.disk_phone)
+        return android.net.Uri.parse(tree).lastPathSegment ?: tree
+    }
+
+    internal var spaceViewer = ""
+    internal var movieSpace: MovieSpace? = null
+        private set
+    private var readingSpace = false
+    private var watchingSpace = false
+    private val refreshSpace = object : Runnable {
+        override fun run() {
+            if (!watchingSpace || !settingsManager.recordToDisk || readingSpace) return
+            val tree = settingsManager.movieTree
+            readingSpace = true
+            java.util.concurrent.ForkJoinPool.commonPool().execute {
+                val result = runCatching { MovieSpace.read(activity.applicationContext, tree) }.getOrNull()
+                uiHandler.post {
+                    readingSpace = false
+                    if (watchingSpace && settingsManager.recordToDisk) {
+                        if (tree == settingsManager.movieTree) {
+                            movieSpace = result
+                            updateRtspAddress()
+                            updateCenterStatus()
+                            uiHandler.postDelayed(this, 5000)
+                        } else uiHandler.post(this)
+                    }
+                }
+            }
+        }
+    }
+
+    fun monitorSpace(active: Boolean) {
+        watchingSpace = active
+        uiHandler.removeCallbacks(refreshSpace)
+        movieSpace = null
+        if (active && settingsManager.recordToDisk) uiHandler.post(refreshSpace)
+    }
+
+    private fun shareSpace(console: Boolean) {
+        val ip = EditText(activity).apply {
+            hint = "IPv4"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setText(spaceViewer)
+        }
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle(if (console) activity.tr("配对多机控制台","Pair console") else activity.getString(R.string.disk_share))
+            .setMessage(if (console) activity.tr("允许你操作的局域网设备查看取景、容量和控制录制。进入后台即撤销。",
+                "Pair your LAN device for live view, recording control and storage display. Backgrounding revokes access.")
+                else activity.getString(R.string.disk_consent)).setView(ip)
+            .setPositiveButton(if (console) activity.tr("允许配对","Pair") else activity.getString(R.string.disk_allow), null)
+            .setNegativeButton(android.R.string.cancel, null)
+        if (spaceViewer.isNotEmpty() || DirectorAccess.peer.isNotEmpty()) dialog.setNeutralButton(R.string.disk_revoke) { _, _ ->
+            spaceViewer = ""
+            DirectorAccess.peer = ""
+            if (console && callback?.isStreaming() != true) cameraManager.bindCameraUseCases()
+        }
+        val shown = dialog.show()
+        shown.getButton(AlertDialog.BUTTON_POSITIVE).apply {
+            isEnabled = !console || callback?.isStreaming() != true
+            setOnClickListener {
+                val address = ip.text.toString().trim()
+                if (SyncService.isLocal(address) && (!console || callback?.isStreaming() != true)) {
+                    spaceViewer = address
+                    if (console) {
+                        DirectorAccess.peer = address
+                        cameraManager.bindCameraUseCases()
+                    }
+                    shown.dismiss()
+                } else ip.error = activity.getString(R.string.disk_invalid)
+            }
+        }
+    }
+
+    fun chooseOutput(local: Boolean) {
+        if (callback?.isStreaming() == true) return
+        if (!local) spaceViewer = ""
+        settingsManager.recordToDisk = local
+        refreshBitrateLabel()
+        monitorSpace(watchingSpace)
+        updateRtspAddress()
+        updateTransportLabel(null)
+        updateCenterStatus()
+        updateFab(false)
+    }
+
+    fun showOutput(anchor: View) {
+        if (callback?.isStreaming() == true || cameraManager.streamManager?.finishingMovie == true) return
+        val s = settingsManager
+        val popup = PopupMenu(activity, anchor)
+        fun item(title: String, selected: Boolean, action: () -> Unit) {
+            popup.menu.add(title).apply {
+                isCheckable = true
+                isChecked = selected
+                setOnMenuItemClickListener { action(); true }
+            }
+        }
+        item(activity.getString(R.string.disk_rtsp), !s.recordToDisk) { chooseOutput(false) }
+        item(activity.getString(R.string.disk_phone), s.recordToDisk && s.movieTree.isEmpty()) {
+            if (s.movieTree.isNotEmpty()) runCatching {
+                activity.contentResolver.releasePersistableUriPermission(android.net.Uri.parse(s.movieTree),
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            }
+            spaceViewer = ""
+            s.movieTree = ""
+            chooseOutput(true)
+        }
+        if (s.movieTree.isNotEmpty()) item(folderName(), s.recordToDisk) { chooseOutput(true) }
+        if (android.os.Build.VERSION.SDK_INT >= 26) {
+            popup.menu.add(R.string.disk_pick).setOnMenuItemClickListener {
+                (activity as? MainActivity)?.pickMovieFolder()
+                true
+            }
+        }
+        val segments = popup.menu.addSubMenu(activity.getString(R.string.disk_segment) + " · " + s.movieSegment.title(activity))
+        for (mode in MovieSegment.entries) {
+            segments.add(mode.title(activity)).apply {
+                isCheckable = true
+                isChecked = mode == s.movieSegment
+                setOnMenuItemClickListener {
+                    if (callback?.isStreaming() != true && cameraManager.streamManager?.finishingMovie != true) {
+                        s.movieSegment = mode
+                    }
+                    true
+                }
+            }
+        }
+        popup.show()
+    }
+
     fun showSettings(anchor: View) {
         deactivateDial()
         val s = settingsManager
@@ -443,6 +588,15 @@ class UiController(
             refreshSettingsUI()
         }
         with(popup.menu) {
+            option(activity.tr("多机控制台","Multi-camera console"), enabled = !streaming && cameraManager.streamManager?.finishingMovie != true) {
+                if (callback?.isStreaming() != true) activity.switchRole(true)
+            }
+            option(activity.getString(R.string.disk_output) + " · " +
+                (if (s.recordToDisk) "MP4" else "RTSP"), enabled = !streaming) { showOutput(anchor) }
+            if (s.recordToDisk) {
+                option(activity.tr("配对多机控制台","Pair console") + " " + DirectorAccess.peer) { shareSpace(true) }
+                if (DirectorAccess.peer.isEmpty()) option(activity.getString(R.string.disk_share) + " " + spaceViewer) { shareSpace(false) }
+            }
             addModes(this)
             val shutter = when {
                 s.shutter > 0 -> "1/${s.shutter}"
@@ -506,7 +660,7 @@ class UiController(
                 s.horizon = !s.horizon
                 updatePreviewState()
             }
-            option(activity.getString(R.string.pref_net_title)) {
+            option(activity.getString(R.string.pref_net_title), enabled = !s.recordToDisk) {
                 if (streaming) showAddresses() else showNetworkDialog()
             }
             option("Codec  ·  ${tvCodec.text}", enabled = !streaming) { showCodecPopup(anchor) }
@@ -720,7 +874,7 @@ class UiController(
 
         val items = if (isZh) listOf(
             HelpItem(android.R.drawable.ic_menu_crop, "分辨率", "视频画面尺寸。仅支持设备硬件支持的分辨率，不同摄像头支持的分辨率可能不同。"),
-            HelpItem(android.R.drawable.ic_menu_crop, "码率", "长效、均衡、高速运动会按分辨率和帧率设置编码、码率、K 和 Q，并关闭防抖。手动调整会退出推荐。开启自适应后，网络丢包时会降低码率。"),
+            HelpItem(android.R.drawable.ic_menu_crop, "码率", "RTSP 和 MP4 分别记忆码率。录制前可设置 MP4 目标，设备支持时最高 200 Mbps。调整 MP4 码率保留当前模式。自适应码率仅用于推流，热保护始终有效。"),
             HelpItem(android.R.drawable.ic_media_play, "帧率(FPS)", "每秒编码帧数。越高越流畅，但发热和带宽增加。"),
             HelpItem(android.R.drawable.ic_menu_agenda, "K(关键帧间隔)", "高速运动默认 K=5，可更快从丢包中恢复。同码率下，关键帧过密会影响细节。运动拖影优先调整快门。"),
             HelpItem(android.R.drawable.ic_menu_agenda, "Q(帧队列容量)", "发送前暂存的视频帧数。较小值(2-3)延迟最低但易因网络抖动丢包卡顿；较大值(15-30)更平滑但积压延迟。建议网络好设小，网络差调大。"),
@@ -735,7 +889,7 @@ class UiController(
             HelpItem(android.R.drawable.ic_menu_preferences, "语言", "切换界面语言(中文/English/自动)。"),
         ) else listOf(
             HelpItem(android.R.drawable.ic_menu_crop, "Resolution", "Video size. Only hardware-supported resolutions are available; support varies by camera."),
-            HelpItem(android.R.drawable.ic_menu_crop, "Bitrate", "Endurance, Balanced and Sports set the codec, bitrate, GOP and queue, and disable stabilization. Manual changes exit the preset. Adaptive bitrate responds to packet loss."),
+            HelpItem(android.R.drawable.ic_menu_crop, "Bitrate", "Set MP4 separately before recording, up to 200 Mbps where supported. This keeps the current profile. Only RTSP uses network adaptation. Thermal protection applies to both."),
             HelpItem(android.R.drawable.ic_media_play, "FPS", "Frames per second. Higher = smoother but more heat & bandwidth."),
             HelpItem(android.R.drawable.ic_menu_agenda, "K (Keyframe Interval)", "Sports uses GOP 5 for faster recovery. Frequent keyframes can reduce detail at a fixed bitrate. Use a faster shutter to reduce motion blur."),
             HelpItem(android.R.drawable.ic_menu_agenda, "Q (Queue Capacity)", "Number of frames cached before sending. Smaller (2-3) = lowest latency but prone to stutters; larger (15-30) = smoother but aggregates latency under packet loss."),
@@ -967,9 +1121,9 @@ class UiController(
         tvCodec.isEnabled = !isStreaming
         tvResolution.alpha = if (isStreaming) disabledAlpha else 1f
         tvResolution.isEnabled = !isStreaming
-        tvBitrate.alpha = 1f
-        tvFps.alpha = 1f
-        tvGop.alpha = 1f
+        tvFps.alpha = if (isStreaming && settingsManager.recordToDisk) disabledAlpha else 1f
+        tvBitrate.alpha = tvFps.alpha
+        tvGop.alpha = tvFps.alpha
         tvWbValue.setTextColor(if (cameraManager.currentWbMode != CaptureRequest.CONTROL_AWB_MODE_AUTO) activeColor else Color.parseColor("#FFD700"))
         tvFilterValue.setTextColor(if (cameraManager.currentEffectMode != CaptureRequest.CONTROL_EFFECT_MODE_OFF) activeColor else Color.parseColor("#FFD700"))
         updatePerfMonitorUI()
@@ -1014,6 +1168,13 @@ class UiController(
                 tvPerfFrames.visibility = View.VISIBLE
                 tvPerfRtp.visibility = View.VISIBLE
 
+                if (settingsManager.recordToDisk) {
+                    tvPerfAbrLoss.text = String.format(java.util.Locale.US, "MP4: %.1f Mbps", sentMbps)
+                    tvPerfFpsQueue.text = String.format(java.util.Locale.US, "FPS: %.1f/%d", fps, settingsManager.fps)
+                    tvPerfRtp.visibility = View.GONE
+                    tvPerfFrames.visibility = View.GONE
+                    return
+                }
                 val mode = if (settingsManager.adaptiveBitrate) "ABR" else "TARGET"
                 val lossText = if (loss < 0) "--" else String.format(java.util.Locale.US, "%.1f%%", loss)
                 tvPerfAbrLoss.text = String.format(java.util.Locale.US, "%s: %.1f/%d Mbps | Loss: %s", mode, abr, targetAbr, lossText)
@@ -1033,6 +1194,18 @@ class UiController(
     }
 
     fun updateRtspAddress() {
+        val stream = cameraManager.streamManager
+        if (settingsManager.recordToDisk) {
+            val space = movieSpace?.let { activity.getString(R.string.disk_free, it.free / 1e9, it.total / 1e9) }
+                ?: activity.getString(R.string.disk_unknown)
+            tvStreamUrl.text = when {
+                stream?.finishingMovie == true -> activity.getString(R.string.disk_finishing)
+                callback?.isStarting() == true -> activity.getString(R.string.disk_starting)
+                stream?.recording == true -> "● REC #${stream.moviePart} · $space"
+                else -> "MP4 · $space · " + folderName()
+            }
+            return
+        }
         tvStreamUrl.text = if (callback?.isStarting() == true) activity.getString(R.string.stream_starting)
         else urls().firstOrNull() ?: "rtsp://${Utils.getIPAddress(activity)}:${settingsManager.rtspPort}${settingsManager.rtspPath}"
     }
@@ -1046,7 +1219,7 @@ class UiController(
         }
         val tint = android.content.res.ColorStateList.valueOf(Color.parseColor(color))
         for (badge in listOf(tvTransport, tvCenterTransport)) {
-            badge.text = transport ?: activity.getString(R.string.transport_auto)
+            badge.text = if (settingsManager.recordToDisk) "MP4" else transport ?: activity.getString(R.string.transport_auto)
             badge.backgroundTintList = tint
         }
     }
@@ -1114,9 +1287,12 @@ class UiController(
         // Idle: red dot (start). Streaming: red rounded square (stop).
         fabAction.setImageDrawable(null)
         fabAction.setBackgroundResource(if (streaming) R.drawable.ic_shutter_stop else R.drawable.ic_shutter_pro)
-        fabAction.contentDescription = activity.getString(if (streaming) R.string.action_stop_stream else R.string.action_start_stream)
+        fabAction.isEnabled = cameraManager.streamManager?.finishingMovie != true
+        fabAction.contentDescription = activity.getString(if (settingsManager.recordToDisk) {
+            if (streaming) R.string.disk_stop else R.string.disk_start
+        } else if (streaming) R.string.action_stop_stream else R.string.action_start_stream)
         updateLensLabel()
-        tvResolution.isEnabled = !streaming; tvBitrate.isEnabled = true; tvFps.isEnabled = true; tvGop.isEnabled = true
+        tvResolution.isEnabled = !streaming; tvBitrate.isEnabled = !streaming || !settingsManager.recordToDisk; tvFps.isEnabled = !streaming || !settingsManager.recordToDisk; tvGop.isEnabled = tvFps.isEnabled
         updateTogglesUI()
     }
 

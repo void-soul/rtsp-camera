@@ -939,6 +939,21 @@ func checkStreamUpdates() {
     let batch = parse(#" { "gop" : 3, "fps":60, "resolution":"1920x1080", "adaptiveBitrate":false,"bitrate":25 } "#)
     precondition(batch == StreamUpdate(resolution: "1920x1080", fps: 60, bitrate: 25, gop: 3, adaptiveBitrate: false))
     precondition(parse(#"{"fps":30}"#)?.manual == false)
+    let file = parse(#"{"resolution":"3840x2160","fps":60,"recordingBitrate":100}"#)
+    precondition(file?.recordingBitrate == 100 && file?.bitrate == nil && file?.manual == false)
+    for value in [1, 80, 100, 120, 150, 200] {
+        precondition(parse(#"{"recordingBitrate":\#(value)}"#)?.valid == true)
+    }
+    for value in [0, -1, 201] { precondition(parse(#"{"recordingBitrate":\#(value)}"#)?.valid == false) }
+    for invalid in [#"{"recordingBitrate":true}"#, #"{"recordingBitrate":"100"}"#,
+                    #"{"recordingBitrate":100,"recordingBitrate":50}"#, #"{"recordingBitrate":100,"streaming":true}"#] {
+        precondition(parse(invalid) == nil)
+    }
+    precondition(RecordingRate.ceiling(width: 3840, height: 2160, fps: 60, codec: "h265", hardware: 250) == 200)
+    precondition(RecordingRate.ceiling(width: 3840, height: 2160, fps: 60, codec: "h264", hardware: 200) == 150)
+    precondition(RecordingRate.ceiling(width: 1920, height: 1080, fps: 60, codec: "h265", hardware: 92) == 92)
+    precondition(RecordingRate.ceiling(width: 1920, height: 1080, fps: 30, codec: "h265", hardware: 200) == 100)
+    precondition(RecordingRate.ceiling(width: 1280, height: 720, fps: 60, codec: "h265", hardware: 200) == 60)
     precondition(parse(#"{"adaptiveBitrate":true}"#)?.manual == true)
     for text in ["{}", "[]", #"{"fps":30,}"#, #"{"fps":"30"}"#, #"{"fps":1e2}"#,
                  #"{"fps":30,"fps":60}"#, #"{"streaming":true,"gop":1}"#, #"{"unknown":1}"#,
@@ -991,3 +1006,141 @@ do {
     precondition(String(decoding: live.packet(["If-None-Match: *"], now: 99_999_999), as: UTF8.self).hasPrefix("HTTP/1.1 304 "))
     precondition(live.packet([], now: 100_000_000) == ok)
 }
+
+func checkMovieRecording() throws {
+    for flag in [true, false] {
+        precondition(CameraCommand.parseRecording(Data("{ \"recording\" : \(flag) }".utf8)) == .recording(flag))
+    }
+    for option in MovieSegment.allCases {
+        let payload = Data("{\"segment\":\"\(option.rawValue)\"}".utf8)
+        precondition(CameraCommand.parseRecording(payload) == .segment(option))
+    }
+    for (option, threshold) in [(MovieSegment.seconds10, 10), (.minutes10, 600), (.minutes30, 1800), (.minutes60, 3600)] {
+        let time = CMTime(value: Int64(threshold * 1000), timescale: 1000)
+        precondition(!option.shouldSplit(elapsed: time - CMTime(value: 1, timescale: 1000), bytes: .max))
+        precondition(option.shouldSplit(elapsed: time, bytes: 0))
+    }
+    for (option, bytes) in [(MovieSegment.mb100, Int64(100_000_000)), (.gb2, 2_000_000_000), (.gb4, 4_000_000_000)] {
+        precondition(!option.shouldSplit(elapsed: .positiveInfinity, bytes: bytes - 1))
+        precondition(option.shouldSplit(elapsed: .zero, bytes: bytes))
+    }
+    precondition(!MovieSegment.off.shouldSplit(elapsed: .positiveInfinity, bytes: .max))
+    for text in ["{}", #"{"segment":"10min","recording":true}"#, #"{"segment":"5GB"}"#,
+                 #"{"segment":"off","segment":"2GB"}"#, #"{"segment":0}"#, #"{"recording":"false"}"#, #"{"recording":1}"#,
+                 #"{"recording":true,"recording":true}"#, #"{"recording":true,"path":"/"}"#] {
+        precondition(CameraCommand.parseRecording(Data(text.utf8)) == nil)
+    }
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    for (codec, mode) in [("h264", MovieSegment.seconds10), ("h265", .seconds10), ("h265", .off)] {
+        let encoder = H264Encoder()
+        var names = [String]()
+        // Sparse source timestamps reach each boundary without waiting for wall time.
+        let recorder = MovieRecorder(folder: MovieFolder(bookmark: nil, name: "test", localDirectory: dir),
+                                     audio: false, segment: mode, onStart: { names.append($0) },
+                                     onFailure: { fatalError($0) })
+        encoder.movie = recorder
+        var buffer: CVPixelBuffer?
+        let options = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
+        precondition(CVPixelBufferCreate(nil, 1280, 720, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                         options, &buffer) == kCVReturnSuccess)
+        precondition(encoder.configure(width: 1280, height: 720, codec: codec, fps: 30, bitrateMbps: 5, gop: 5))
+        for i in 0..<15 {
+            encoder.encode(pixelBuffer: buffer!, timestampUs: 5_000_000 + Int64(i * 2_000_000))
+        }
+        encoder.stop()
+        let done = DispatchSemaphore(value: 0)
+        recorder.finish { error, last, bytes, seconds in
+            precondition(error == nil && last == names.last && bytes > 0 && seconds > 0)
+            done.signal()
+        }
+        precondition(done.wait(timeout: .now() + 8) == .success)
+        precondition(names.count == (mode == .off ? 1 : 3))
+        var frames = 0
+        for name in names {
+            let asset = AVURLAsset(url: dir.appendingPathComponent(name))
+            let reader = try AVAssetReader(asset: asset)
+            let output = AVAssetReaderTrackOutput(track: asset.tracks(withMediaType: .video)[0], outputSettings: nil)
+            reader.add(output)
+            precondition(reader.startReading())
+            while let sample = output.copyNextSampleBuffer() { frames += sample.numSamples }
+            precondition(reader.status == .completed)
+        }
+        precondition(frames == 15, "Read \(frames) frames in \(names.count) files")
+        Swift.print("MP4 \(codec) · \(names.count) segments · \(frames) frames")
+    }
+}
+try checkMovieRecording()
+
+func checkDirector() {
+    let request = #"{"sessionID":"Match_12","startAt":1800000000000,"offsetMs":1799999996400,"uncertaintyMs":2}"#
+    let good = Data(request.utf8)
+    let plan = TakePlan.parse(good, now: 100)!
+    precondition(plan.deadline == 3600 && TakePlan.parse(good, now: 3650) == nil)
+    precondition(TakePlan.parse(Data(request.replacingOccurrences(of: "Match_12", with: "../").utf8), now: 100) == nil)
+    let stats = TakeStats(plan)
+    let recorder = MovieRecorder(folder: .current, audio: false, segment: .gb2, stats: stats,
+                                 onStart: { _ in }, onFailure: { _ in })
+    var keys = 0
+    for ms in [3000,3100,3599,3600,3617] {
+        let accept = recorder.admit(CMTime(value: Int64(ms), timescale: 1000)) { keys += 1 }
+        precondition(accept == (ms >= 3100))
+        if ms < 3600 { precondition(keys == 0) }
+    }
+    precondition(keys == 1)
+    stats.append(3600,newPart: true)
+    stats.append(3617,newPart: false)
+    stats.append(3650,newPart: true)
+    precondition(stats.snapshot["gaps"] as? Int == 1)
+    precondition(stats.snapshot["partAt"] as? Double == 1800000000050)
+    let access = DirectorAccess()
+    let ip = "10.0.0.10"
+    let route = "GET /v1/preview HTTP/1.1"
+    precondition(!access.permits(ip, path: route))
+    access.peer = ip
+    precondition(access.permits(ip, path: route))
+    precondition(!access.permits("10.0.0.11", path: "PUT /v1/recording HTTP/1.1"))
+    Swift.print("Director schedule, IDR gate, gap accounting and peer authorization passed")
+}
+checkDirector()
+
+func checkConsoleClock() throws {
+    precondition(ConsoleClient("10.0.0.126") != nil && ConsoleClient("192.168.1.33") != nil)
+    precondition(ConsoleClient("8.8.8.8") == nil && ConsoleClient("10.0.0.1@evil") == nil)
+    let good = ConsoleClock.Probe(before: 200, camera: 103, after: 206)
+    let slow = ConsoleClock.Probe(before: 200, camera: 880, after: 320)
+    let bad = ConsoleClock.Probe(before: 201, camera: 1500, after: 204)
+    let measured = try ConsoleClock([good, bad, slow, good, good])
+    precondition(measured.offset == 100 && measured.uncertainty == 3)
+    precondition((try? ConsoleClock([good, good, slow])) == nil)
+    let json = try JSONSerialization.data(withJSONObject: measured.payload(utc: 1800000000000, anchor: 200))
+    precondition(TakePlan.parse(json, now: 100)?.deadline == 3600)
+    Swift.print("Console peer and clock tests passed")
+}
+try checkConsoleClock()
+
+func checkConsoleStop() {
+    var state: ConsoleJSON = ["cameraID": "A", "starting": false, "recording": true, "stopping": false,
+                              "error": "", "file": "take.mp4", "savedBytes": 200, "durationMs": 20]
+    func receipt() -> StopReceipt { StopReceipt.check(state, identity: "A", needsFile: true) }
+    precondition(receipt() == .pending)
+    state["recording"] = false
+    state["stopping"] = true
+    precondition(receipt() == .pending)
+    state["stopping"] = false
+    precondition(receipt() == .saved)
+    precondition(StopReceipt.check(state, identity: "B", needsFile: true) == .failed)
+    state["savedBytes"] = 0
+    precondition(receipt() == .failed)
+    precondition(StopReceipt.check(state, identity: "A", needsFile: false) == .stopped)
+    state["error"] = "disk full"
+    precondition(StopReceipt.check(state, identity: "A", needsFile: false) == .failed)
+    state["error"] = ""
+    state["starting"] = true
+    precondition(receipt() == .pending)
+    state.removeValue(forKey: "starting")
+    precondition(receipt() == .failed)
+    Swift.print("Console stop receipt tests passed")
+}
+checkConsoleStop()

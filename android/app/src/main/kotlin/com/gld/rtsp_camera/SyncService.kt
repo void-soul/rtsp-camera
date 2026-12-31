@@ -386,11 +386,19 @@ object SyncService {
             }
             val received = SyncClock.now()
             var body = "{}"
-            val code = when (request.line) {
+            val code = if (!DirectorAccess.permits(caller,request.line)) "403 Forbidden" else when (request.line) {
+                "GET /v1/probe HTTP/1.1" -> { body = JSONObject().put("tick", ConsoleClock.now()).toString(); "200 OK" }
                 "GET /v1/status HTTP/1.1" -> { body = status().toJson(); "200 OK" }
                 "GET /v1/capabilities HTTP/1.1", "GET /v1/camera HTTP/1.1", ControlRequest.PUT_CAMERA,
+                "GET /v1/preview HTTP/1.1", "GET /v1/director HTTP/1.1", ControlRequest.PUT_DIRECTOR,
+                "GET /v1/recording HTTP/1.1", ControlRequest.PUT_RECORDING,
                 "GET /v1/stream HTTP/1.1", ControlRequest.PUT_STREAM -> {
                     val command = when (request.line) {
+                        "GET /v1/preview HTTP/1.1" -> CameraCommand.Director(caller,view=true,low=request.validators.contains("low"))
+                        "GET /v1/director HTTP/1.1" -> CameraCommand.Director(caller)
+                        ControlRequest.PUT_DIRECTOR -> request.body?.let { CameraCommand.Director(caller,it) }
+                        "GET /v1/recording HTTP/1.1" -> CameraCommand.Recording(caller = caller)
+                        ControlRequest.PUT_RECORDING -> request.body?.let { CameraCommand.Recording.parse(it) }
                         ControlRequest.PUT_CAMERA -> request.body?.let { CameraCommand.parse(it) }
                         ControlRequest.PUT_STREAM -> request.body?.let { StreamUpdate.parse(it) }?.let { CameraCommand.Stream(it) }
                         "GET /v1/capabilities HTTP/1.1" -> CameraCommand.Capabilities
@@ -414,6 +422,9 @@ object SyncService {
                     else if (resync()) "202 Accepted" else "429 Too Many Requests"
                 else -> "404 Not Found"
             }
+            if (request.line.startsWith("PUT ") && DirectorAccess.peer == caller) {
+                Log.d(TAG, "Console ${request.line} -> $code")
+            }
             val payload = body.toByteArray()
             val head = "HTTP/1.1 $code\r\nContent-Type: application/json\r\nContent-Length: ${payload.size}\r\n" +
                 "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
@@ -426,6 +437,8 @@ object SyncService {
 class ControlRequest(val line: String, val body: ByteArray?, val validators: List<String> = emptyList()) {
     companion object {
         const val MAX_BYTES = 4096
+        const val PUT_DIRECTOR = "PUT /v1/director HTTP/1.1"
+        const val PUT_RECORDING = "PUT /v1/recording HTTP/1.1"
         const val PUT_STREAM = "PUT /v1/stream HTTP/1.1"
         const val PUT_CAMERA = "PUT /v1/camera HTTP/1.1"
         const val PUT_NTP = "PUT /v1/ntp HTTP/1.1"
@@ -447,7 +460,8 @@ class ControlRequest(val line: String, val body: ByteArray?, val validators: Lis
             if (lines[0] == "GET /v1/capabilities HTTP/1.1") {
                 return ControlRequest(lines[0], null, header("If-None-Match"))
             }
-            if (lines[0] != PUT_NTP && lines[0] != PUT_TIME && lines[0] != PUT_CAMERA && lines[0] != PUT_STREAM) return ControlRequest(lines[0], null)
+            if (lines[0] == "GET /v1/preview HTTP/1.1") return ControlRequest(lines[0], null, header("X-Preview"))
+            if (lines[0] != PUT_DIRECTOR && lines[0] != PUT_NTP && lines[0] != PUT_TIME && lines[0] != PUT_CAMERA && lines[0] != PUT_STREAM && lines[0] != PUT_RECORDING) return ControlRequest(lines[0], null)
 
             val start = end + 4
             val size = header("Content-Length").singleOrNull()?.toIntOrNull()

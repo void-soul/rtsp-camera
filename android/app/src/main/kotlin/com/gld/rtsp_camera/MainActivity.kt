@@ -28,6 +28,53 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cameraControl: RemoteCameraControl
     private lateinit var eventHandlers: MainEventHandlers
 
+    private var recordAfterPicking = false
+
+    fun confirmRecording() {
+        val destination = if (settingsManager.movieTree.isEmpty()) getString(R.string.disk_phone)
+            else android.net.Uri.parse(settingsManager.movieTree).lastPathSegment
+        val choices = mutableListOf(getString(R.string.disk_start) + " · " + destination)
+        if (android.os.Build.VERSION.SDK_INT >= 26) choices.add(getString(R.string.disk_pick))
+        androidx.appcompat.app.AlertDialog.Builder(this).setTitle(R.string.disk_output)
+            .setItems(choices.toTypedArray()) { _, index ->
+                if (index == 0) streamManager.startAll(local = true) else pickMovieFolder(start = true)
+            }.setNegativeButton(android.R.string.cancel, null).show()
+    }
+
+    private val chooseMovieFolder = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        val start = recordAfterPicking
+        recordAfterPicking = false
+        if (uri != null && !streamManager.isStreaming()) {
+            try {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                contentResolver.takePersistableUriPermission(uri, flags)
+                val old = settingsManager.movieTree
+                uiController.spaceViewer = ""
+                settingsManager.movieTree = uri.toString()
+                if (old.isNotBlank() && old != uri.toString()) runCatching {
+                    contentResolver.releasePersistableUriPermission(android.net.Uri.parse(old), flags)
+                }
+                uiController.chooseOutput(true)
+                if (start) window.decorView.post {
+                    if (isOnScreen && !isDestroyed && !isFinishing) streamManager.startAll(local = true)
+                }
+            } catch (_: SecurityException) {
+                android.widget.Toast.makeText(this, R.string.disk_error, android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    fun pickMovieFolder(start: Boolean = false) {
+        recordAfterPicking = start
+        try {
+            chooseMovieFolder.launch(settingsManager.movieTree.takeIf { it.isNotEmpty() }?.let(android.net.Uri::parse))
+        } catch (_: android.content.ActivityNotFoundException) {
+            android.widget.Toast.makeText(this, R.string.disk_error, android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
+
     private var currentLanguage: String? = null
 
     companion object {
@@ -86,6 +133,7 @@ class MainActivity : AppCompatActivity() {
             currentLanguage = settingsManager.language
         }
         uiController.refreshSettingsUI()
+        uiController.monitorSpace(true)
         uiController.sampleHorizon(true)
         uiController.updateRtspAddress()
         cameraManager.bindCameraUseCases()
@@ -93,9 +141,11 @@ class MainActivity : AppCompatActivity() {
         updatePerfMonitorPolling()
     }
 
+    private val ad by lazy { CameraAdvertisement(this) }
     override fun onStart() {
         super.onStart()
         isOnScreen = true
+        ad.start()
         SyncService.cameraControl = cameraControl
         updateSyncService()
         syncHandler.post(syncRunnable)
@@ -105,9 +155,12 @@ class MainActivity : AppCompatActivity() {
         syncHandler.removeCallbacks(syncRunnable)
         super.onStop()
         isOnScreen = false
+        uiController.spaceViewer = ""
+        DirectorAccess.peer = ""
+        ad.stop()
         // CameraX may never produce the first format/frame with a stopped lifecycle.
         // Leave already listening sessions alone.
-        if (streamManager.isStarting()) streamManager.stopAll()
+        if (streamManager.isStarting() || streamManager.recording) streamManager.stopAll()
         updateSyncService()
     }
 
@@ -139,6 +192,7 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         cameraManager.flushControls()
         stopPerfMonitor()
+        uiController.monitorSpace(false)
         uiController.sampleHorizon(false)
         super.onPause()
     }
@@ -195,10 +249,14 @@ class MainActivity : AppCompatActivity() {
             tvSyncBadge = findViewById(R.id.tvSyncBadge)
             tvWarning = findViewById(R.id.tvWarning)
         }
-        findViewById<View>(R.id.btnRtspUrlLayout).setOnClickListener { uiController.showAddresses() }
+        findViewById<View>(R.id.btnRtspUrlLayout).setOnClickListener {
+            if (settingsManager.recordToDisk) uiController.showOutput(it) else uiController.showAddresses()
+        }
         uiController.tvResolution.text = settingsManager.resolution
         uiController.updatePreviewState()
         uiController.updateRtspAddress()
+        uiController.updateTransportLabel(null)
+        uiController.updateFab(false)
         uiController.updateTogglesUI()
         uiController.updateCenterStatus()
     }

@@ -11,6 +11,11 @@
 		2B11111428E95F6C000B26E1 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11111328E95F6C000B26E1 /* ContentView.swift */; };
 		2B11111628E95F6C000B26E1 /* CameraManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11111528E95F6C000B26E1 /* CameraManager.swift */; };
 		2B11111828E95F6C000B26E1 /* H264Encoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11111728E95F6C000B26E1 /* H264Encoder.swift */; };
+		CA91111828E95F6C000B26E1 /* MovieRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA91111728E95F6C000B26E1 /* MovieRecorder.swift */; };
+		DD91111828E95F6C000B26E1 /* Director.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD91111728E95F6C000B26E1 /* Director.swift */; };
+		DD92110828E95F6C000B26E1 /* ConsoleClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD92110728E95F6C000B26E1 /* ConsoleClient.swift */; };
+		DD92111828E95F6C000B26E1 /* ConsoleModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD92111728E95F6C000B26E1 /* ConsoleModel.swift */; };
+		DD92112828E95F6C000B26E1 /* ConsoleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD92112728E95F6C000B26E1 /* ConsoleView.swift */; };
 		2B11111A28E95F6C000B26E1 /* AudioEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11111928E95F6C000B26E1 /* AudioEncoder.swift */; };
 		2B11111C28E95F6C000B26E1 /* SimpleRTSPServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11111B28E95F6C000B26E1 /* SimpleRTSPServer.swift */; };
 		2B11111E28E95F6C000B26E1 /* RTPSender.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11111D28E95F6C000B26E1 /* RTPSender.swift */; };
@@ -33,6 +38,7 @@
 		2B11112B28E95F6C000B26E1 /* Localization.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11112A28E95F6C000B26E1 /* Localization.swift */; };
 		2B11113D28E95F6C000B26E1 /* CameraCapabilities.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B11113C28E95F6C000B26E1 /* CameraCapabilities.swift */; };
 		2B11113F28E95F6C000B26E1 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2B11113E28E95F6C000B26E1 /* Assets.xcassets */; };
+		BC11113F28E95F6C000B26E1 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = BC11113E28E95F6C000B26E1 /* PrivacyInfo.xcprivacy */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -41,6 +47,11 @@
 		2B11111328E95F6C000B26E1 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		2B11111528E95F6C000B26E1 /* CameraManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraManager.swift; sourceTree = "<group>"; };
 		2B11111728E95F6C000B26E1 /* H264Encoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = H264Encoder.swift; sourceTree = "<group>"; };
+		CA91111728E95F6C000B26E1 /* MovieRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovieRecorder.swift; sourceTree = "<group>"; };
+		DD91111728E95F6C000B26E1 /* Director.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Director.swift; sourceTree = "<group>"; };
+		DD92110728E95F6C000B26E1 /* ConsoleClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConsoleClient.swift; sourceTree = "<group>"; };
+		DD92111728E95F6C000B26E1 /* ConsoleModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConsoleModel.swift; sourceTree = "<group>"; };
+		DD92112728E95F6C000B26E1 /* ConsoleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConsoleView.swift; sourceTree = "<group>"; };
 		2B11111928E95F6C000B26E1 /* AudioEncoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioEncoder.swift; sourceTree = "<group>"; };
 		2B11111B28E95F6C000B26E1 /* SimpleRTSPServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SimpleRTSPServer.swift; sourceTree = "<group>"; };
 		2B11111D28E95F6C000B26E1 /* RTPSender.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RTPSender.swift; sourceTree = "<group>"; };
@@ -64,6 +75,7 @@
 		2B11112A28E95F6C000B26E1 /* Localization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Localization.swift; sourceTree = "<group>"; };
 		2B11113C28E95F6C000B26E1 /* CameraCapabilities.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraCapabilities.swift; sourceTree = "<group>"; };
 		2B11113E28E95F6C000B26E1 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		BC11113E28E95F6C000B26E1 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -101,6 +113,11 @@
 				2B11111328E95F6C000B26E1 /* ContentView.swift */,
 				2B11111528E95F6C000B26E1 /* CameraManager.swift */,
 				2B11111728E95F6C000B26E1 /* H264Encoder.swift */,
+				CA91111728E95F6C000B26E1 /* MovieRecorder.swift */,
+				DD91111728E95F6C000B26E1 /* Director.swift */,
+				DD92110728E95F6C000B26E1 /* ConsoleClient.swift */,
+				DD92111728E95F6C000B26E1 /* ConsoleModel.swift */,
+				DD92112728E95F6C000B26E1 /* ConsoleView.swift */,
 				2B11111928E95F6C000B26E1 /* AudioEncoder.swift */,
 				2B11111B28E95F6C000B26E1 /* SimpleRTSPServer.swift */,
 				2B11111D28E95F6C000B26E1 /* RTPSender.swift */,
@@ -123,6 +140,7 @@
 				2B11112A28E95F6C000B26E1 /* Localization.swift */,
 				2B11113C28E95F6C000B26E1 /* CameraCapabilities.swift */,
 				2B11113E28E95F6C000B26E1 /* Assets.xcassets */,
+				BC11113E28E95F6C000B26E1 /* PrivacyInfo.xcprivacy */,
 				2B11112528E95F6C000B26E1 /* Info.plist */,
 			);
 			sourceTree = "<group>";
@@ -187,6 +205,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				2B11113F28E95F6C000B26E1 /* Assets.xcassets in Resources */,
+				BC11113F28E95F6C000B26E1 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -201,6 +220,11 @@
 				2B11111428E95F6C000B26E1 /* ContentView.swift in Sources */,
 				2B11111628E95F6C000B26E1 /* CameraManager.swift in Sources */,
 				2B11111828E95F6C000B26E1 /* H264Encoder.swift in Sources */,
+				CA91111828E95F6C000B26E1 /* MovieRecorder.swift in Sources */,
+				DD91111828E95F6C000B26E1 /* Director.swift in Sources */,
+				DD92110828E95F6C000B26E1 /* ConsoleClient.swift in Sources */,
+				DD92111828E95F6C000B26E1 /* ConsoleModel.swift in Sources */,
+				DD92112828E95F6C000B26E1 /* ConsoleView.swift in Sources */,
 				2B11111A28E95F6C000B26E1 /* AudioEncoder.swift in Sources */,
 				2B11111C28E95F6C000B26E1 /* SimpleRTSPServer.swift in Sources */,
 				2B11111E28E95F6C000B26E1 /* RTPSender.swift in Sources */,

@@ -6,8 +6,21 @@ import org.json.JSONObject
 
 /** Apply one control at a time, since switching lenses restores its own saved controls. */
 internal sealed class CameraCommand {
+    data class Director(val peer: String, val data: ByteArray? = null, val view: Boolean = false, val low: Boolean = false) : CameraCommand()
     object Capabilities : CameraCommand()
     object Snapshot : CameraCommand()
+    data class Recording(val enabled: Boolean? = null, val segment: MovieSegment? = null, val caller: String = "") : CameraCommand() {
+        companion object {
+            private val field = Regex("""\s*\{\s*"recording"\s*:\s*(true|false)\s*\}\s*""")
+            private val split = Regex("""\s*\{\s*"segment"\s*:\s*"([a-zA-Z0-9]+)"\s*\}\s*""")
+            fun parse(data: ByteArray): Recording? {
+                val text = data.toString(Charsets.UTF_8)
+                field.matchEntire(text)?.let { return Recording(it.groupValues[1].toBooleanStrict()) }
+                val code = split.matchEntire(text)?.groupValues?.get(1) ?: return null
+                return Recording(segment = MovieSegment.parse(code) ?: return null)
+            }
+        }
+    }
     data class Stream(val update: StreamUpdate? = null) : CameraCommand()
     data class Lens(val id: String) : CameraCommand()
     data class Zoom(val ratio: Double) : CameraCommand()
@@ -71,7 +84,9 @@ internal class RemoteCameraControl(
     private val camera: CameraManager, private val ui: UiController, private val stream: StreamControl
 ) {
     fun handle(command: CameraCommand): CameraReply {
+        if (command is CameraCommand.Director) return stream.director(command)
         if (command == CameraCommand.Capabilities) return stream.capabilities()
+        if (command is CameraCommand.Recording) return stream.controlRecording(command)
         if (command is CameraCommand.Stream) return stream.handle(command.update)
         val caps = camera.getCameraCaps()
         val lens = camera.selectedLens
@@ -89,7 +104,7 @@ internal class RemoteCameraControl(
                 lenses.put(info)
             }
             val state = JSONObject().put("cameraID", SyncService.cameraID)
-                .put("ready", ready).put("streaming", camera.isStreaming)
+                .put("ready", ready).put("streaming", camera.isStreaming && camera.streamManager?.recording != true)
                 .put("switching", camera.changingLens).put("lens", lens?.key ?: "").put("lenses", lenses)
             if (ready) {
                 val physical = camera.activePhysical ?: lens.takeUnless { it.kind == LensKind.AUTO }
@@ -110,7 +125,7 @@ internal class RemoteCameraControl(
         if (!ready) return CameraReply.busy
         if (!command.inRange(caps.minZoom, caps.maxZoom)) return CameraReply.unsupported
         when (command) {
-            CameraCommand.Capabilities, CameraCommand.Snapshot, is CameraCommand.Stream -> return CameraReply.busy
+            CameraCommand.Capabilities, CameraCommand.Snapshot, is CameraCommand.Stream, is CameraCommand.Recording, is CameraCommand.Director -> return CameraReply.busy
             is CameraCommand.Lens -> {
                 val target = camera.lensOptions.firstOrNull { it.key == command.id }
                     ?: return CameraReply.unsupported

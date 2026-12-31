@@ -450,11 +450,22 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
     }
 
+    let effects = VideoEffects()
+    private var consoleEnabled = false
+    private var streamingOutput = false
+    func enableConsole(_ enabled: Bool) {
+        sessionQueue.async {
+            self.consoleEnabled = enabled
+            self.videoOutput.connection(with: .video)?.isEnabled = enabled || self.streamingOutput
+        }
+    }
+
     private func configureConnection(_ videoDevice: AVCaptureDevice, streaming: Bool) {
         if let connection = self.videoOutput.connection(with: .video) {
             // The preview has its own connection. Avoid delivering full-size
             // pixel buffers to the CPU while only the viewfinder is in use.
-            connection.isEnabled = streaming
+            streamingOutput = streaming
+            connection.isEnabled = streaming || consoleEnabled
             if connection.isVideoOrientationSupported {
                 connection.videoOrientation = UserDefaults.standard.bool(forKey: "rotated180") ? .landscapeLeft : .landscapeRight
             }
@@ -613,6 +624,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     /// Must run on sessionQueue.
     private func startRunningLocked() {
+        guard UserDefaults.standard.string(forKey: "cameraRole") != "console" else { return }
         guard ProcessInfo.processInfo.thermalState != .critical else {
             if captureSession.isRunning { captureSession.stopRunning() }
             setError(LocalizedMessage("critical"))
@@ -1027,7 +1039,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             firstFrame?(connection, sampleBuffer)
             guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer),
                   let frame = oriented(buffer, connection: connection) else { return }
-            onVideoSampleBuffer?(frame, CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+            onVideoSampleBuffer?(effects.apply(frame), CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
         } else if output == audioOutput {
             onAudioSampleBuffer?(sampleBuffer)
         }

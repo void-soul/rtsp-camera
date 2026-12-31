@@ -84,7 +84,10 @@ class MainEventHandlers(
         }
 
         uiController.callback = object : UiController.Callback {
-            override fun onStartStreaming() { streamManager.startAll() }
+            override fun onStartStreaming() {
+                if (settingsManager.recordToDisk) (activity as? MainActivity)?.confirmRecording()
+                else streamManager.startAll()
+            }
             override fun onStopStreaming() { streamManager.stopAll() }
             override fun onToggleFlash() {
                 cameraManager.setTorch(!cameraManager.isTorchOn)

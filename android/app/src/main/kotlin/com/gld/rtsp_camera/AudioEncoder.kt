@@ -13,6 +13,7 @@ import androidx.core.content.ContextCompat
 import java.util.concurrent.atomic.AtomicBoolean
 
 class AudioEncoder(private val frameProvider: AudioFrameProvider) {
+    internal var movie: MovieRecorder? = null
     private val tag = "AudioEncoder"
     private var encoder: MediaCodec? = null
     private var audioRecord: AudioRecord? = null
@@ -56,6 +57,7 @@ class AudioEncoder(private val frameProvider: AudioFrameProvider) {
 
         thread = Thread {
             val bufferInfo = MediaCodec.BufferInfo()
+            var movieFormat: MediaFormat? = null
             var framesRead = 0L
             var lastPtsUs = 0L
             while (running.get()) {
@@ -84,7 +86,14 @@ class AudioEncoder(private val frameProvider: AudioFrameProvider) {
                         try {
                             if (bufferInfo.size > 0 && bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
                                 val outputBuffer = checkNotNull(enc.getOutputBuffer(outputIndex))
-                                val frame = frameProvider.obtainEmptyFrame()
+                                val writer = movie
+                                if (writer != null) {
+                                    val format = movieFormat ?: enc.outputFormat.also { movieFormat = it }
+                                    outputBuffer.position(bufferInfo.offset)
+                                    outputBuffer.limit(bufferInfo.offset + bufferInfo.size)
+                                    writer.offer(false, format, outputBuffer, bufferInfo.presentationTimeUs, false)
+                                }
+                                val frame = if (writer == null) frameProvider.obtainEmptyFrame() else null
                                 if (frame != null) {
                                     try {
                                         check(bufferInfo.size <= frame.buffer.size) { "Oversized AAC packet" }

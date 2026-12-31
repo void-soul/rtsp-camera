@@ -264,6 +264,7 @@ private final class ClockWorker {
             let parameters = NWParameters.tcp
             parameters.allowLocalEndpointReuse = true
             let listener = try NWListener(using: parameters, on: 9124)
+            listener.service = NWListener.Service(name: status.cameraID, type: "_rtspcam._tcp")
             control = listener
             listener.stateUpdateHandler = { [weak self, weak listener] state in
                 guard let self, let listener, listener === self.control else { return }
@@ -375,9 +376,26 @@ private final class ClockWorker {
             let lines = String(decoding: bytes[..<end.lowerBound], as: UTF8.self).components(separatedBy: "\r\n")
             let code: String
             var body = Data("{}".utf8)
+            let line = lines[0]
+            guard DirectorAccess.shared.permits(caller, path: line) else {
+                self.respond("403 Forbidden", body, to: c); return
+            }
             switch lines.first {
+            case "GET /v1/probe HTTP/1.1":
+                let tick = SyncClock.now * 1000
+                code = "200 OK"
+                body = Data("{\"tick\":\(tick)}".utf8)
+            case "GET /v1/preview HTTP/1.1":
+                self.camera(.viewfinder(lines.contains { $0.lowercased() == "x-preview: low" }, caller), to: c)
+                return
+            case "GET /v1/director HTTP/1.1":
+                self.camera(.director(nil, caller), to: c)
+                return
             case "GET /v1/capabilities HTTP/1.1":
                 self.camera(.capabilities, to: c, lines: lines)
+                return
+            case "GET /v1/recording HTTP/1.1":
+                self.camera(.recording(nil, caller: caller), to: c)
                 return
             case "GET /v1/stream HTTP/1.1":
                 self.camera(.stream(nil), to: c)
@@ -389,7 +407,7 @@ private final class ClockWorker {
                 self.refresh()
                 code = "200 OK"
                 body = (try? JSONEncoder().encode(self.status)) ?? body
-            case "PUT /v1/ntp HTTP/1.1", "PUT /v1/time HTTP/1.1", "PUT /v1/camera HTTP/1.1", "PUT /v1/stream HTTP/1.1":
+            case "PUT /v1/director HTTP/1.1", "PUT /v1/ntp HTTP/1.1", "PUT /v1/time HTTP/1.1", "PUT /v1/camera HTTP/1.1", "PUT /v1/stream HTTP/1.1", "PUT /v1/recording HTTP/1.1":
                 let lengths = lines.dropFirst().filter { $0.lowercased().hasPrefix("content-length:") }
                 guard lengths.count == 1, let length = Int(lengths[0].dropFirst(15).trimmingCharacters(in: .whitespaces)),
                       (1...512).contains(length), length <= 4096-end.upperBound,
@@ -403,6 +421,18 @@ private final class ClockWorker {
                     return
                 }
                 if payload.count != length { code = "400 Bad Request" }
+                else if lines[0] == "PUT /v1/director HTTP/1.1" {
+                    self.camera(.director(payload, caller), to: c)
+                    return
+                }
+                else if lines[0] == "PUT /v1/recording HTTP/1.1" {
+                    guard let command = CameraCommand.parseRecording(payload) else {
+                        code = "400 Bad Request"
+                        break
+                    }
+                    self.camera(command, to: c)
+                    return
+                }
                 else if lines[0] == "PUT /v1/stream HTTP/1.1" {
                     guard let update = StreamUpdate.parse(payload) else {
                         code = "400 Bad Request"

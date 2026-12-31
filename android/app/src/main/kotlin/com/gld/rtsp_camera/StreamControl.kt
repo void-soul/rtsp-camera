@@ -10,12 +10,13 @@ import org.json.JSONObject
 /** A lifecycle operation is separate from a validated batch of settings. */
 internal data class StreamUpdate(
     val streaming: Boolean? = null, val resolution: String? = null, val fps: Int? = null,
-    val bitrate: Int? = null, val gop: Int? = null, val adaptiveBitrate: Boolean? = null
+    val bitrate: Int? = null, val gop: Int? = null, val adaptiveBitrate: Boolean? = null,
+    val recordingBitrate: Int? = null
 ) {
     val manual get() = bitrate != null || gop != null || adaptiveBitrate != null
 
     fun valid() = (fps == null || fps > 0) && (bitrate == null || bitrate in 1..60) &&
-        (gop == null || gop in 1..120)
+        (gop == null || gop in 1..120) && (recordingBitrate == null || recordingBitrate in 1..200)
 
     companion object {
         // Restrict the wire format to a flat object. JSONObject alone silently accepts
@@ -35,6 +36,7 @@ internal data class StreamUpdate(
                     "resolution" -> if (value.startsWith('"')) patch.copy(resolution = value.trim('"')) else return null
                     "fps" -> patch.copy(fps = value.toIntOrNull() ?: return null)
                     "bitrate" -> patch.copy(bitrate = value.toIntOrNull() ?: return null)
+                    "recordingBitrate" -> patch.copy(recordingBitrate = value.toIntOrNull() ?: return null)
                     "gop" -> patch.copy(gop = value.toIntOrNull() ?: return null)
                     "adaptiveBitrate" -> patch.copy(adaptiveBitrate = value.toBooleanStrictOrNull() ?: return null)
                     else -> return null
@@ -53,7 +55,7 @@ internal class StreamControl(
     private val foreground get() = activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
         activity.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
     private val ready get() = foreground && camera.getCameraCaps() != null &&
-        !camera.changingLens && !stream.isStarting()
+        !camera.changingLens && !stream.isStarting() && !stream.finishingMovie
 
     // With local preview off and no viewer, the camera is intentionally unbound.
     // Accept saved controls now. onBound applies them to the next camera session.
@@ -61,6 +63,123 @@ internal class StreamControl(
         (!s.previewEnabled && !camera.encoderInputEnabled && camera.getCamera() == null))
     val cameraOpen: Boolean get() =
         camera.getCamera()?.cameraInfo?.cameraState?.value?.type == CameraState.Type.OPEN
+
+    fun director(command: CameraCommand.Director): CameraReply {
+        if (!foreground || command.peer.isEmpty() || command.peer != DirectorAccess.peer) return CameraReply("403 Forbidden")
+        if (command.view) return camera.finder.read(command.low)
+        val caps = camera.getCameraCaps() ?: return CameraReply.busy
+        val payload = command.data
+        if (payload == null) {
+            val battery = activity.getSystemService(android.os.BatteryManager::class.java)
+            val heat = when (stream.thermalStatus()) { in 4..6 -> 3; 3 -> 2; 1,2 -> 1; else -> 0 }
+            camera.finder.hot = heat >= 2
+            val data = stream.takeStats.snapshot().put("cameraID",SyncService.cameraID).put("heat",heat)
+                .put("battery",battery.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY))
+                .put("charging",battery.isCharging).put("actualFps",stream.getPushFps()).put("mbps",stream.getSentMbps())
+                .put("filter",camera.currentEffectMode).put("filters",JSONArray(caps.supportedEffects))
+                .put("shutter",s.shutter).put("iso",s.sensorIso).put("ev",camera.exposureIndex)
+                .put("stabilization",s.stabilization).put("hdr",s.hdr)
+            return CameraReply("200 OK",data.toString())
+        }
+        val values = runCatching { JSONObject(String(payload,Charsets.UTF_8)) }.getOrNull()
+            ?: return CameraReply("400 Bad Request")
+        if (values.has("startAt")) {
+            val plan = TakePlan.parse(values) ?: return CameraReply.unsupported
+            if (plan.id == stream.takeStats.plan?.id) return if (stream.recording) CameraReply.accepted else CameraReply.busy
+            if (!s.recordToDisk || !ready || stream.isStreaming() ||
+                (s.audioEnabled && activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)) return CameraReply.busy
+            stream.startScheduled(plan)
+            return if (stream.recording) CameraReply.accepted else CameraReply.busy
+        }
+        if (!controlsReady) return CameraReply.busy
+        if (values.length()!=1) return CameraReply("400 Bad Request")
+        val key = values.keys().next()
+        val v = values.opt(key)
+        val n = v as? Int
+        when(key) {
+            "shutter" -> {
+                if (n==null || (n!=0 && !caps.shutterAllowed(n,s.fps))) return CameraReply.unsupported
+                s.streamMode = StreamMode.MANUAL
+                s.shutter = n
+                s.manualIso = false
+            }
+            "iso" -> {
+                if (n==null || s.shutter==0 || caps.iso==null || n !in caps.iso) return CameraReply.unsupported
+                val shutter = s.shutter
+                s.streamMode = StreamMode.MANUAL
+                s.shutter = shutter
+                s.sensorIso = n
+                s.manualIso = true
+            }
+            "ev" -> {
+                val value = (v as? Number)?.toDouble() ?: return CameraReply.unsupported
+                if (value!=value.toInt().toDouble() || value.toInt() !in caps.minEv..caps.maxEv ||
+                    (s.shutter!=0 && (!caps.priority || s.manualIso))) return CameraReply.unsupported
+                camera.dialExposure(value.toInt())
+            }
+            "filter" -> {
+                if (n==null || n !in caps.supportedEffects) return CameraReply.unsupported
+                camera.setFilter(n)
+            }
+            "stabilization" -> {
+                if (v !is Boolean || (v && !caps.ois && !caps.eis)) return CameraReply.unsupported
+                s.streamMode = StreamMode.MANUAL
+                s.stabilization = v
+            }
+            "hdr" -> {
+                if (stream.isStreaming()) return CameraReply.busy
+                if (v !is Boolean || (v && !caps.encoderSupports(s.resolution,s.fps,true,true,true))) return CameraReply.unsupported
+                if (v) s.videoCodec = "h265"
+                s.hdr = v
+                camera.bindCameraUseCases()
+            }
+            else -> return CameraReply.unsupported
+        }
+        camera.flushControls()
+        camera.applyCamera2Options()
+        ui.refreshSettingsUI()
+        return CameraReply.accepted
+    }
+
+    fun controlRecording(command: CameraCommand.Recording): CameraReply {
+        command.segment?.let {
+            if (stream.isStreaming() || stream.finishingMovie) return CameraReply.busy
+            s.movieSegment = it
+            return CameraReply("200 OK")
+        }
+        val enabled = command.enabled
+        val canStart = ready && !stream.isStreaming() &&
+            (!s.audioEnabled || activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+        if (enabled == null) {
+            val state = JSONObject().put("cameraID", SyncService.cameraID).put("ready", canStart)
+                .put("recording", stream.recording && !stream.isStarting())
+                .put("starting", stream.recording && stream.isStarting()).put("stopping", stream.finishingMovie)
+                .put("destination", if (s.movieTree.isEmpty()) "phone" else "folder")
+                .put("folder", if (s.movieTree.isEmpty()) {
+                    if (android.os.Build.VERSION.SDK_INT >= 29) "Movies/RTSPCamera" else "Movies"
+                } else android.net.Uri.parse(s.movieTree).lastPathSegment)
+                .put("consolePaired",command.caller.isNotEmpty() && command.caller==DirectorAccess.peer)
+                .put("segment", s.movieSegment.code).put("part", stream.moviePart)
+                .put("savedBytes", stream.savedMovieBytes).put("durationMs", stream.movieDurationMs)
+                .put("file", stream.movieName).put("seconds", stream.movieSeconds()).put("error", stream.movieError)
+            if (foreground && s.recordToDisk && command.caller.isNotEmpty() && ui.spaceViewer == command.caller) {
+                ui.movieSpace?.let { state.put("freeBytes", it.free).put("totalBytes", it.total) }
+            }
+            return CameraReply("200 OK", state.toString())
+        }
+        val ok = CameraReply("200 OK")
+        if (!enabled) {
+            if (stream.finishingMovie) return CameraReply.accepted
+            if (!stream.recording) return ok
+            stream.stopAll()
+            return CameraReply.accepted
+        }
+        if (stream.recording) return if (stream.isStarting()) CameraReply.accepted else ok
+        if (!canStart) return CameraReply.busy
+        ui.chooseOutput(true)
+        stream.startAll(local = true)
+        return if (stream.recording) CameraReply.accepted else CameraReply.busy
+    }
 
     fun capabilities(): CameraReply {
         val catalog = camera.catalog ?: return CameraReply.busy
@@ -72,7 +191,7 @@ internal class StreamControl(
         val size = if (active && camera.actualVideoWidth > 0)
             "${camera.actualVideoWidth}x${camera.actualVideoHeight}" else s.resolution
         return catalog.reply(CapabilityState(lens.key, controlsReady, active, size, s.fps, codec, s.hdr,
-            !active && s.autoProfile))
+            !active && s.autoProfile, stream.recording))
     }
 
     fun handle(patch: StreamUpdate?): CameraReply {
@@ -84,13 +203,16 @@ internal class StreamControl(
                 if (rates.isNotEmpty()) formats.put(JSONObject().put("resolution", size).put("fps", JSONArray(rates)))
             }
             val snapshot = JSONObject().put("cameraID", SyncService.cameraID)
-                .put("ready", ready).put("streaming", active && !stream.isStarting())
-                .put("starting", stream.isStarting()).put("stopping", false)
+                .put("ready", ready).put("streaming", active && !stream.isStarting() && !stream.recording)
+                .put("recording", stream.recording && !stream.isStarting()).put("output", if (s.recordToDisk) "file" else "rtsp")
+                .put("starting", stream.isStarting()).put("stopping", stream.finishingMovie)
                 .put("resolution", s.resolution).put("fps", s.fps).put("bitrate", s.bitrate)
+                .put("recordingBitrate", s.recordingBitrate).put("maxRecordingBitrate", s.maxRecordingBitrate)
                 .put("gop", s.gop).put("adaptiveBitrate", s.adaptiveBitrate)
                 .put("mode", s.streamMode.name.lowercase()).put("formats", formats)
             return CameraReply("200 OK", snapshot.toString())
         }
+        if (stream.recording || stream.finishingMovie) return CameraReply.busy
         val ok = CameraReply("200 OK")
         if (patch.streaming == false) {
             if (!active) return ok
@@ -102,6 +224,7 @@ internal class StreamControl(
         if (patch.streaming == true) {
             if (s.audioEnabled && activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
                 return CameraReply.busy
+            ui.chooseOutput(false)
             stream.startAll()
             return if (stream.isStreaming()) CameraReply.accepted else CameraReply.busy
         }
@@ -110,14 +233,26 @@ internal class StreamControl(
         val fps = patch.fps ?: s.fps
         val sizeChanged = size != s.resolution
         val fpsChanged = fps != s.fps
-        if (active && sizeChanged) return CameraReply.busy
+        if (active && (sizeChanged || patch.recordingBitrate != null)) return CameraReply.busy
         if (!patch.valid() || size !in sizes || fps !in camera.rates(size, allowAlternate = !patch.manual))
             return CameraReply.unsupported
+        patch.recordingBitrate?.let { rate ->
+            val hevc = if (!patch.manual && s.autoProfile && (sizeChanged || fpsChanged))
+                camera.getCameraCaps()?.encoderSupports(size, fps, true, s.hdr, true) == true
+            else s.videoCodec == "h265"
+            val limit = EncoderTuning.maxRecordingBitrate(size.substringBefore('x').toInt(),
+                size.substringAfter('x').toInt(), fps, hevc, s.hdr)
+            if (rate > limit) return CameraReply.unsupported
+        }
         val resetRate = patch.bitrate?.let { it != s.bitrate } == true ||
             patch.adaptiveBitrate?.let { it != s.adaptiveBitrate } == true
         val gopChanged = patch.gop?.let { it != s.gop } == true
         val leaveProfile = patch.manual && s.autoProfile
-        if (!sizeChanged && !fpsChanged && !resetRate && !gopChanged && !leaveProfile) return ok
+        patch.recordingBitrate?.let { s.recordingBitrate = it }
+        if (!sizeChanged && !fpsChanged && !resetRate && !gopChanged && !leaveProfile) {
+            if (patch.recordingBitrate != null) ui.refreshBitrateLabel()
+            return ok
+        }
         camera.flushControls()
         if (leaveProfile) s.streamMode = StreamMode.MANUAL
         if (sizeChanged) s.resolution = size
