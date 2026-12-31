@@ -197,6 +197,36 @@ func checkTimestampGaps() {
     precondition(provider.totalDroppedFrames == 0)
 }
 
+func checkCaptureDemand() {
+    let idle = CaptureDemand(audio: true)
+    precondition(!idle.video && !idle.microphone)
+    precondition(!idle.needsVideo(viewfinder: false, switchingLens: false))
+    precondition(idle.needsVideo(viewfinder: true, switchingLens: false))
+    precondition(idle.needsVideo(viewfinder: false, switchingLens: true))
+    let preview = CaptureDemand(preview: true, audio: true)
+    precondition(preview.video && !preview.microphone)
+    precondition(CaptureDemand(priming: true) == preview)
+    precondition(CaptureDemand(main: true) == preview)
+    let both = CaptureDemand(main: true, preview: true, audio: true)
+    precondition(both.video && both.microphone)
+    precondition(CaptureDemand(recording: true, audio: true) == both)
+    precondition(CaptureDemand(recording: true) == preview)
+
+    let finder = DirectorViewfinder()
+    var transitions = [Bool]()
+    finder.onActivityChanged = { transitions.append($0) }
+    finder.clear()
+    precondition(transitions.isEmpty)
+    _ = finder.read(small: true)
+    _ = finder.read(small: false)
+    precondition(transitions == [true])
+    finder.clear()
+    precondition(transitions == [true, false])
+    _ = finder.read(small: false)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.4))
+    precondition(transitions == [true, false, true, false])
+}
+
 func checkVideo() {
     let encoder = H264Encoder()
     var pixelBuffer: CVPixelBuffer?
@@ -214,11 +244,13 @@ func checkVideo() {
         let before = frames
         let codec = i.isMultiple(of: 2) ? "h265" : "h264"
         encoder.configure(width: 1280, height: 720, codec: codec, fps: 60, bitrateMbps: 5, gop: 10)
+        precondition(encoder.shouldPrimeSDP())
+        precondition(!encoder.shouldPrimeSDP(at: .infinity))
         for j in 0..<6 {
             encoder.encode(pixelBuffer: pixelBuffer!, timestampUs: Int64(j * 16_667))
         }
         encoder.stop()
-        precondition(frames > before && !encoder.needsParameterSets)
+        precondition(frames > before && !encoder.shouldPrimeSDP())
     }
     print("40 H.264/HEVC start-stop cycles, \(frames) frames")
 }
@@ -241,8 +273,8 @@ func checkHDRTransition() {
             encoder.encode(pixelBuffer: buffer!, timestampUs: Int64(i * 16_667))
         }
         let deadline = Date().addingTimeInterval(3)
-        while encoder.needsParameterSets && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
-        precondition(!encoder.needsParameterSets && encoder.vps != nil)
+        while encoder.shouldPrimeSDP(ifBusy: true) && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        precondition(!encoder.shouldPrimeSDP() && encoder.vps != nil && encoder.sps != nil && encoder.pps != nil)
     }
     encoder.stop()
     precondition(frames == 36)
@@ -272,11 +304,13 @@ func checkAudio(rate: Int32) {
         precondition(CMSampleBufferSetDataBufferFromAudioBufferList(
             sample!, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
             flags: 0, bufferList: pcm.audioBufferList) == noErr)
-        encoder.encode(sampleBuffer: sample!)
+        let mapped = CMTimeAdd(pts, CMTime(value: 10, timescale: 1))
+        encoder.encode(sampleBuffer: sample!, presentationTime: rate == 48_000 ? mapped : nil)
     }
     encoder.stop()
     // Allow for converter priming and one unflushed packet.
     precondition(abs(Double(timestamps.count) - 160 * 44_100 / Double(rate)) <= 2)
+    precondition(timestamps.first == (rate == 48_000 ? 10_000_000 : 0))
     for (a, b) in zip(timestamps, timestamps.dropFirst()) {
         precondition((23_219...23_220).contains(b - a))
     }
@@ -285,6 +319,7 @@ func checkAudio(rate: Int32) {
 
 checkSlowReader()
 checkTimestampGaps()
+checkCaptureDemand()
 checkVideo()
 checkHDRTransition()
 for rate: Int32 in [8000, 16000, 44100, 48000] { checkAudio(rate: rate) }
@@ -853,7 +888,8 @@ func checkPrimingDuringSetup() {
     encoder.lock.lock()
     let done = DispatchSemaphore(value: 0)
     DispatchQueue.global().async {
-        precondition(!encoder.needsParameterSets)
+        precondition(!encoder.shouldPrimeSDP())
+        precondition(encoder.shouldPrimeSDP(ifBusy: true))
         done.signal()
     }
     let status = done.wait(timeout: .now() + 2)

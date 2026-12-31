@@ -477,7 +477,7 @@ struct ContentView: View {
                 isUiVisible = true
                 streamManager.resumeConsole()
                 SyncService.shared.resume()
-                cameraManager.resumeAfterForeground(streaming: streamManager.isServerRunning)
+                cameraManager.resumeAfterForeground()
             } else if phase == .background {
                 showingSpaceViewer = false
                 streamManager.suspendConsole()
@@ -568,7 +568,7 @@ struct ContentView: View {
                         }
                         .buttonStyle(.borderedProminent)
                     }
-                    Button(L.tr("cam_retry")) { cameraManager.retry(streaming: streamManager.isServerRunning) }
+                    Button(L.tr("cam_retry")) { cameraManager.retry() }
                         .buttonStyle(.bordered)
                 }
             } else {
@@ -1633,8 +1633,7 @@ struct ContentView: View {
         streamManager.cameraManager.configureSession(
             width: settings.getWidth(),
             height: settings.getHeight(),
-            fps: settings.fps,
-            audioEnabled: false // No audio needed for preview only
+            fps: settings.fps
         )
         streamManager.cameraManager.start()
     }

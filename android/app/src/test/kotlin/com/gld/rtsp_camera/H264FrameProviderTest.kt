@@ -3,6 +3,7 @@ package com.gld.rtsp_camera
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
+import java.nio.ByteBuffer
 
 class H264FrameProviderTest {
 
@@ -352,6 +353,52 @@ class H264FrameProviderTest {
         // Verify NAL type byte
         assertEquals(0x67.toByte(), sps[4]) // SPS type 7 with forbidden=0, ref_idc=3 -> 0x67
         assertEquals(0x68.toByte(), pps[4]) // PPS type 8 with forbidden=0, ref_idc=3 -> 0x68
+    }
+
+    @Test
+    fun `warmup retains AVC parameters from a direct buffer without queueing or moving the frame`() {
+        provider.setConsumerActive(false)
+        val sps = byteArrayOf(0, 0, 1, 0x67, 0x42, 0, 0x1E)
+        val pps = byteArrayOf(0, 0, 0, 1, 0x68, 0x12)
+        val prefix = byteArrayOf(0, 0, 1, 9, 1) + sps + pps + byteArrayOf(0, 0, 1, 0x65)
+        val data = ByteBuffer.allocateDirect(2 * 1024 * 1024)
+        data.position(17)
+        data.put(prefix)
+        data.position(17)
+        val output = data.asReadOnlyBuffer()
+        provider.setSPSPPS(output, hevc = false)
+        assertEquals(17, output.position())
+        assertEquals(data.limit(), output.limit())
+        provider.recordIdleFrame()
+        provider.trimPool()
+        assertEquals(0, provider.getFilledQueueSize())
+        assertEquals("42001E", provider.getProfileLevelId())
+        assertArrayEquals(sps, provider.getSPS())
+        assertArrayEquals(pps, provider.getPPS())
+        provider.setConsumerActive(true)
+        assertArrayEquals(sps, provider.getSPS())
+        assertArrayEquals(pps, provider.getPPS())
+    }
+
+    @Test
+    fun `HEVC parameter sets may span config and in-band buffers`() {
+        val vps = byteArrayOf(0, 0, 0, 1, 0x40, 1)
+        val sps = byteArrayOf(0, 0, 1, 0x42, 1)
+        val pps = byteArrayOf(0, 0, 0, 1, 0x44, 1)
+        provider.setSPSPPS(ByteBuffer.wrap(vps), hevc = true)
+        val data = ByteBuffer.wrap(sps + pps + byteArrayOf(0, 0, 1, 0x26, 1))
+        provider.setSPSPPS(data, hevc = true)
+        assertEquals(0, data.position())
+        assertArrayEquals(vps, provider.getVPS())
+        assertArrayEquals(sps, provider.getSPS())
+        assertArrayEquals(pps, provider.getPPS())
+    }
+
+    @Test
+    fun `picture headers cannot masquerade as parameter sets of the other codec`() {
+        provider.setSPSPPS(ByteBuffer.wrap(byteArrayOf(0, 0, 1, 0x41, 1)), hevc = false)
+        provider.setSPSPPS(ByteBuffer.wrap(byteArrayOf(0, 0, 1, 0x28, 1)), hevc = true)
+        assertEquals(CodecParameters(), provider.parameterSets())
     }
 
     @Test

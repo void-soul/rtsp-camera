@@ -234,7 +234,7 @@ class CameraManager(
             return
         }
         val executor = ContextCompat.getMainExecutor(activity)
-        val active = relay ?: VideoRelay(surface, size.width, size.height, { streamManager?.mainPlaying == true }) {
+        val active = relay ?: VideoRelay(surface, size.width, size.height, { streamManager?.needsMainInput == true }) {
             executor.execute {
                 if (isStreaming && relay?.primary === surface)
                     bindingError(activity.getString(R.string.encoder_failed))
@@ -320,6 +320,21 @@ class CameraManager(
     }
 
     internal val finder = DirectorFinder()
+    private var activeAnalysis: ImageAnalysis? = null
+
+    // Leave the small standby surface bound. Toggling its analyzer changes
+    // repeating requests without rebuilding the local preview or RTSP session.
+    internal fun updateFinderAnalysis() {
+        val analysis = ownedCases.firstOrNull { it is ImageAnalysis } as? ImageAnalysis ?: return
+        val needed = !isStreaming || encoderInputEnabled || changingLens || finder.wanted(ConsoleClock.now())
+        if (needed && activeAnalysis == null) {
+            analysis.setAnalyzer(cameraExecutor, finder.analyzer)
+            activeAnalysis = analysis
+        } else if (!needed && activeAnalysis != null) {
+            analysis.clearAnalyzer()
+            activeAnalysis = null
+        }
+    }
 
     fun bindCameraUseCases() {
         // CameraX binding must happen on the main thread
@@ -407,7 +422,7 @@ class CameraManager(
             useAnalysisForFinder(encoderPreview != null, streamManager?.recording == true, isUhd60Recording())) {
             // With local preview off this may be the only bound use case.
             // Its capture results must still confirm a remote lens switch.
-            finder.analysis(cameraExecutor) {
+            finder.analysis {
                 configureLens(Camera2Interop.Extender(it), generation, screenPreview == null && encoderPreview == null)
             }
         } else null
@@ -423,6 +438,7 @@ class CameraManager(
         for (candidate in cameraOutputOptions(encoderPreview, screenPreview, remote)) {
             try {
                 ownedCases = candidate.toTypedArray()
+                updateFinderAnalysis()
                 val bound = provider.bindToLifecycle(activity, cameraSelector, *ownedCases)
                 previewAvailable = screenPreview != null && screenPreview in candidate
                 if (monitor && previewAvailable) {
@@ -450,6 +466,8 @@ class CameraManager(
     private fun releaseUseCases(provider: ProcessCameraProvider) {
         if (ownedCases.isEmpty()) return
         recordMonitor.visibility = android.view.View.GONE
+        activeAnalysis?.clearAnalyzer()
+        activeAnalysis = null
         provider.unbind(*ownedCases)
         ownedCases = emptyArray()
     }
@@ -521,6 +539,7 @@ class CameraManager(
         useLens(lens)
         if (sameSession) {
             activePhysical = active
+            updateFinderAnalysis()
             applyLensControls()
             // A preset may already be active, in which case the HAL sends no ID change.
             if (lens.logicalZoom == null || lens == active) finishLens()

@@ -1,6 +1,7 @@
 package com.gld.rtsp_camera
 
 import android.util.Log
+import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -405,48 +406,41 @@ class H264FrameProvider {
     }
 
     fun setSPSPPS(data: ByteArray, length: Int) {
-        if (length !in 1..data.size) return
-        var updated = parameters
-        var i = 0
-        while (i < length - 2) {
-            val startCodeSize = if (i < length - 3 && data[i] == 0.toByte() && data[i + 1] == 0.toByte() &&
-                data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte()) {
-                4
-            } else if (data[i] == 0.toByte() && data[i + 1] == 0.toByte() && data[i + 2] == 1.toByte()) {
-                3
-            } else {
-                0
-            }
+        if (length in 1..data.size) setSPSPPS(ByteBuffer.wrap(data, 0, length), hevc = null)
+    }
 
-            if (startCodeSize > 0) {
-                val start = i + startCodeSize
-                if (start >= length) break
-                // Find next start code (3 or 4 byte)
-                var end = length
-                for (j in start until length - 2) {
-                    if (data[j] == 0.toByte() && data[j + 1] == 0.toByte()) {
-                        if ((j < length - 3 && data[j + 2] == 0.toByte() && data[j + 3] == 1.toByte()) ||
-                            data[j + 2] == 1.toByte()) {
-                            end = j
-                            break
-                        }
-                    }
-                }
-                val nalData = data.copyOfRange(i, end)
-                val rawByte = data[start].toInt() and 0xFF
-                val h264Type = rawByte and 0x1F
-                val h265Type = (rawByte shr 1) and 0x3F
-                when {
-                    h264Type == 7 -> updated = updated.copy(sps = nalData)
-                    h264Type == 8 -> updated = updated.copy(pps = nalData)
-                    h265Type == 32 -> updated = updated.copy(vps = nalData)
-                    h265Type == 33 -> updated = updated.copy(sps = nalData)
-                    h265Type == 34 -> updated = updated.copy(pps = nalData)
-                }
-                i = end
-            } else {
-                i++
+    /** Inspect an Annex B prefix without moving the codec buffer or copying the picture.
+     * The codec is known for real access units. Config-only byte arrays can contain either. */
+    internal fun setSPSPPS(data: ByteBuffer, hevc: Boolean?) {
+        val limit = data.position() + minOf(data.remaining(), 64 * 1024)
+        fun nextCode(from: Int): Int {
+            for (i in from until limit - 2) {
+                if (data[i].toInt() != 0 || data[i + 1].toInt() != 0) continue
+                if (data[i + 2].toInt() == 1 ||
+                    (data[i + 2].toInt() == 0 && i + 3 < limit && data[i + 3].toInt() == 1)) return i
             }
+            return limit
+        }
+
+        var updated = parameters
+        var i = nextCode(data.position())
+        while (i < limit) {
+            val start = i + if (data[i + 2].toInt() == 1) 3 else 4
+            if (start >= limit) break
+            val header = data[start].toInt()
+            val avcType = if (hevc == true) -1 else header and 31
+            val hevcType = if (hevc == false) -1 else (header shr 1) and 63
+            if (hevc != null && (avcType in 1..5 || hevcType in 0..31)) break
+            val end = nextCode(start)
+            if (end == limit && limit < data.limit()) break // truncated parameter set
+            fun copyNal() = ByteArray(end - i) { data[i + it] }
+            updated = when {
+                avcType == 7 || hevcType == 33 -> updated.copy(sps = copyNal())
+                avcType == 8 || hevcType == 34 -> updated.copy(pps = copyNal())
+                hevcType == 32 -> updated.copy(vps = copyNal())
+                else -> updated
+            }
+            i = end
         }
         parameters = updated
     }

@@ -21,7 +21,7 @@ import java.nio.ByteOrder
  */
 internal class VideoRelay(
     val primary: Surface, private val width: Int, private val height: Int,
-    private val mainPlaying: () -> Boolean, private val onError: () -> Unit
+    private val needsMainInput: () -> Boolean, private val onError: () -> Unit
 ) {
     private val thread = HandlerThread("CameraRelay", android.os.Process.THREAD_PRIORITY_DISPLAY).apply { start() }
     private val worker = Handler(thread.looper)
@@ -144,14 +144,16 @@ internal class VideoRelay(
 
     private fun render(frame: SurfaceTexture) {
         frame.updateTexImage()
+        val time = frame.timestamp
+        val main = needsMainInput()
+        val sub = secondary?.takeIf { time + 2_000_000L >= nextPreview }
+        if (!main && sub == null) return
         frame.getTransformMatrix(matrix)
         glUniformMatrix4fv(transform, 1, false, matrix, 0)
-        val time = frame.timestamp
-        // Prime the main codec for SDP, then save the full-size encode if only
-        // the preview client is watching. PLAY explicitly requests a new IDR.
-        if (secondary == null || mainPlaying()) draw(output, width, height, time)
-        val sub = secondary ?: return
-        if (time + 2_000_000L < nextPreview) return
+        // After warmup only a main PLAY or a recording needs a full-size encode.
+        // Removing the preview must not restart it during the rebind grace period.
+        if (main) draw(output, width, height, time)
+        if (sub == null) return
         nextPreview = time + 1_000_000_000L / 15
         try {
             if (small == EGL_NO_SURFACE) small = window(sub.surface)

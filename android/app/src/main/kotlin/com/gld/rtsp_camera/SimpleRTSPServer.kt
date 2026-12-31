@@ -1,5 +1,9 @@
 package com.gld.rtsp_camera
 
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -28,10 +32,14 @@ class SimpleRTSPServer(
     val captureTime: Boolean get() = activeSession?.includeCaptureTime == true
 
     companion object {
-        /** A session with no RTSP request, RTCP report or successful TCP write for this long is considered dead. */
+        /** A new player can replace a session this quiet. A passive UDP player can still be alive. */
         const val STALE_SESSION_MS = 60_000L
         /** Advertised in the Session header so clients send keep-alives in time (RFC 2326 §12.37). */
         const val SESSION_TIMEOUT_S = 60
+        // Linux UAPI (linux/tcp.h), absent from Android's public OsConstants.
+        private const val TCP_KEEPIDLE = 4
+        private const val TCP_KEEPINTVL = 5
+        private const val TCP_KEEPCNT = 6
         private const val MAX_LINE = 8192
         private const val MAX_BODY = 64 * 1024
         private val interleavedField = Regex("""(?:^|;)\s*interleaved\s*=\s*([^;]*)""", RegexOption.IGNORE_CASE)
@@ -198,6 +206,24 @@ class SimpleRTSPServer(
 
     private fun acceptClient(client: Socket, source: ServerSocket) {
         client.tcpNoDelay = true
+        // Probe the control connection even when media uses UDP and the player
+        // sends no RTCP. A failed probe wakes readRequest() and closes only this session.
+        try {
+            client.keepAlive = true
+            // Before Q fromSocket shares the live descriptor. Keep system defaults there.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ParcelFileDescriptor.fromSocket(client)?.use {
+                    val fd = it.fileDescriptor
+                    Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, TCP_KEEPIDLE, 30)
+                    Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, TCP_KEEPINTVL, 10)
+                    Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, TCP_KEEPCNT, 3)
+                    // Interleaved RTP can leave unacknowledged writes instead of an idle socket.
+                    Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, OsConstants.TCP_USER_TIMEOUT, STALE_SESSION_MS.toInt())
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(tag, "RTSP keepalive tuning unavailable: ${e.message}")
+        }
         runCatching { client.sendBufferSize = 512 * 1024 }
         synchronized(sessionLock) {
             if (source !== serverSocket || pending.size >= 8) {

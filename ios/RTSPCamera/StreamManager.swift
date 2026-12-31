@@ -77,7 +77,6 @@ class StreamManager: NSObject, ObservableObject {
         spaceViewer = viewer
         consoleCode = key.isEmpty || peer.isEmpty ? "" : ConsoleIdentity.fingerprint(key)
         finder.clear()
-        cameraManager.enableConsole(!peer.isEmpty)
     }
 
     func approveConsole(ip: String, spaceOnly: Bool, rememberKey key: String) throws {
@@ -226,41 +225,51 @@ class StreamManager: NSObject, ObservableObject {
     }
 
     private func setupCallbacks() {
+        finder.onActivityChanged = { [weak self] active in
+            self?.cameraManager.setViewfinderActive(active)
+        }
         cameraManager.onLensFrame = { [weak self] in self?.videoEncoder.requestKeyframe() }
         cameraManager.onVideoDrop = { [weak self] reason in
             self?.videoFrameProvider.recordCaptureDrop(reason: reason)
         }
         // Prime SDP once. A listener with no viewers does not need continuous encoding.
-        cameraManager.onVideoSampleBuffer = { [weak self] pixelBuffer, pts in
+        cameraManager.onVideoSampleBuffer = { [weak self] pixelBuffer, pts, clock in
             guard let self else { return }
-
-            let timestampUs = Int64(CMTimeGetSeconds(pts) * 1_000_000)
 
             self.finder.offer(pixelBuffer)
             let movie = self.videoEncoder.movie
             if let movie, !movie.admit(pts, sync: self.videoEncoder.requestKeyframe) { return }
-            if self.videoFrameProvider.hasConsumer || self.videoEncoder.needsParameterSets || movie != nil {
+            let time = movie == nil ? self.hostTime(pts, from: clock) : pts
+            let timestampUs = Int64(time.seconds * 1_000_000)
+            if movie != nil || self.videoFrameProvider.hasConsumer || self.videoEncoder.shouldPrimeSDP() {
                 self.videoEncoder.encode(pixelBuffer: pixelBuffer, timestampUs: timestampUs)
             }
             self.remotePreview.offer(pixelBuffer, pts: timestampUs)
         }
 
         // Local MP4 uses timestamped PCM. The network path receives encoded AAC.
-        cameraManager.onAudioSampleBuffer = { [weak self] sampleBuffer in
+        cameraManager.onAudioSampleBuffer = { [weak self] sampleBuffer, clock in
             guard let self else { return }
             if let writer = self.videoEncoder.movie {
                 writer.offer(sampleBuffer, video: false)
                 return
             }
             guard self.audioFrameProvider.hasConsumer else { return }
-            self.audioEncoder.encode(sampleBuffer: sampleBuffer)
+            let pts = self.hostTime(sampleBuffer.presentationTimeStamp, from: clock)
+            self.audioEncoder.encode(sampleBuffer: sampleBuffer, presentationTime: pts)
         }
 
         // Queue immutable encoder output without copying the frame.
         videoEncoder.setCallback(onDrop: { [weak self] in
             self?.videoFrameProvider.recordEncoderDrop()
         }) { [weak self] data, isKeyFrame, timestampUs in
-            self?.videoFrameProvider.add(data, timestampUs: timestampUs, isKeyFrame: isKeyFrame)
+            guard let self else { return }
+            self.videoFrameProvider.add(data, timestampUs: timestampUs, isKeyFrame: isKeyFrame)
+            if isKeyFrame && !self.videoFrameProvider.hasConsumer {
+                DispatchQueue.main.async {
+                    if self.priming { self.updateCaptureDemand() }
+                }
+            }
         }
         audioEncoder.setCallback { [weak self] data, timestampUs in
             self?.audioFrameProvider.add(data, timestampUs: timestampUs)
@@ -276,8 +285,7 @@ class StreamManager: NSObject, ObservableObject {
         let s = SettingsManager.shared
         s.fps = cameraManager.cameraCaps.validatedFPS(s.fps, for: s.resolution)
         let reset = s.applyRecommendation(hdr: cameraManager.hdr)
-        cameraManager.configureSession(width: s.getWidth(), height: s.getHeight(),
-                                       fps: s.fps, audioEnabled: isServerRunning && s.audioEnabled, streaming: isServerRunning)
+        cameraManager.configureSession(width: s.getWidth(), height: s.getHeight(), fps: s.fps)
         applyEncoderSettings(resetNetwork: reset || resetNetwork)
     }
 
@@ -304,6 +312,19 @@ class StreamManager: NSObject, ObservableObject {
         }
         updateTarget()
         videoEncoder.requestKeyframe()
+        if videoSender == nil { updateCaptureDemand() }
+    }
+
+    // Main queue. Only a successful PLAY or local recording needs continuous
+    // data delivery. Keep the capture session and the phone preview intact.
+    private var priming = false
+
+    private func updateCaptureDemand() {
+        priming = isServerRunning && !recording && videoSender == nil && videoEncoder.shouldPrimeSDP(ifBusy: true)
+        cameraManager.setCaptureDemand(CaptureDemand(
+            main: videoSender != nil, preview: remotePreview.playing, recording: recording,
+            audio: audioSender != nil || (recording && SettingsManager.shared.audioEnabled),
+            priming: priming))
     }
 
     func startServer(local: Bool = false, plan: TakePlan? = nil) {
@@ -470,6 +491,7 @@ class StreamManager: NSObject, ObservableObject {
                 self.remotePreview.play(server: server, host: host, port: port, tcp: tcp, connection: connection,
                                         channel: channel, state: self.streamState(captureTime: captureTime))
                 self.previewPlaying = self.remotePreview.playing
+                self.updateCaptureDemand()
                 if self.previewPlaying { SyncClock.shared.setLive(true) }
             }
         }
@@ -478,6 +500,7 @@ class StreamManager: NSObject, ObservableObject {
                 guard let self, let server, self.rtspServer === server else { return }
                 self.remotePreview.stop()
                 self.previewPlaying = false
+                self.updateCaptureDemand()
                 SyncClock.shared.setLive(self.videoSender != nil)
             }
         }
@@ -495,37 +518,17 @@ class StreamManager: NSObject, ObservableObject {
         UIDevice.current.isBatteryMonitoringEnabled = true
         startFpsMonitor()
 
-        // Only activate the microphone when audio is enabled.
-        if settings.audioEnabled { configureAudioSession() }
-
         // Start camera and configure encoder immediately so SPS/PPS are available
         // before any client connects (matches Android's approach)
         cameraManager.configureSession(
             width: settings.getWidth(),
             height: settings.getHeight(),
             fps: settings.fps,
-            audioEnabled: settings.audioEnabled, streaming: true
+            demand: CaptureDemand(recording: recording, audio: settings.audioEnabled, priming: !recording)
         )
         cameraManager.start()
 
         applyEncoderSettings(resetNetwork: true)
-    }
-    
-    private func configureAudioSession() {
-        let session = AVAudioSession.sharedInstance()
-        do {
-            // Configure for background audio playback
-            #if compiler(>=6.2)
-            let bluetooth: AVAudioSession.CategoryOptions = .allowBluetoothHFP
-            #else
-            let bluetooth: AVAudioSession.CategoryOptions = .allowBluetooth
-            #endif
-            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, bluetooth])
-            try? session.setPreferredSampleRate(44100)
-            try session.setActive(true)
-        } catch {
-            print("Failed to configure audio session: \(error)")
-        }
     }
     
     func stopServer() {
@@ -615,8 +618,7 @@ class StreamManager: NSObject, ObservableObject {
 
     private func restorePreview() {
         let settings = SettingsManager.shared
-        cameraManager.configureSession(width: settings.getWidth(), height: settings.getHeight(),
-                                       fps: settings.fps, audioEnabled: false)
+        cameraManager.configureSession(width: settings.getWidth(), height: settings.getHeight(), fps: settings.fps)
         cameraManager.start { self.isStopping = false }
     }
     
@@ -631,12 +633,15 @@ class StreamManager: NSObject, ObservableObject {
     var pausePreview: Bool { isServerRunning && thermalState == .serious }
     private var thermalObserver: NSObjectProtocol?
 
+    // Attaching a microphone can change AVCapture's clock during preview
+    // PLAY. Use a stable clock for both RTP paths across audio graph changes.
+    private func hostTime(_ pts: CMTime, from clock: CMClock) -> CMTime {
+        let time = CMSyncConvertTime(pts, from: clock, to: CMClockGetHostTimeClock())
+        return time.isNumeric ? time : pts
+    }
+
     private func streamState(captureTime: Bool) -> SharedStreamState {
-        let session = cameraManager.captureSession
-        let clock: CMClock?
-        if #available(iOS 15.4, *) { clock = session.synchronizationClock }
-        else { clock = session.masterClock }
-        return SharedStreamState(clock: clock ?? CMClockGetHostTimeClock(), includeCaptureTime: captureTime)
+        SharedStreamState(clock: CMClockGetHostTimeClock(), includeCaptureTime: captureTime)
     }
 
     private func protectPreview() {
@@ -647,6 +652,7 @@ class StreamManager: NSObject, ObservableObject {
         if previewPaused != remotePreview.paused { previewPaused = remotePreview.paused }
         if previewPlaying && !remotePreview.playing {
             previewPlaying = false
+            updateCaptureDemand()
             SyncClock.shared.setLive(videoSender != nil)
         }
     }
@@ -744,6 +750,7 @@ class StreamManager: NSObject, ObservableObject {
                 audioSender?.sendFrame(.audio(frame.data), timestampUs: frame.timestampUs)
             }
         }
+        updateCaptureDemand()
     }
 
     /// A synchronized TCP session buffers short stalls, except while memory is tight.
@@ -843,8 +850,7 @@ class StreamManager: NSObject, ObservableObject {
         SyncClock.shared.setLive(remotePreview.playing)
         wantsRecoveryWindow = false
         updateRecoveryWindow()
-        // Only stop senders — keep encoder running so SPS/PPS remain available
-        // for the next client connection. Encoder is stopped in stopServer().
+        // Retain the main compression session and its SDP parameter sets.
         videoSender?.stop()
         videoSender = nil
 
@@ -854,6 +860,7 @@ class StreamManager: NSObject, ObservableObject {
         videoFrameProvider.setConsumer(nil)
         audioFrameProvider.setConsumer(nil)
         audioEncoder.stop()
+        updateCaptureDemand()
 
         actualMbps = 0
         currentLossPercent = 0
@@ -899,7 +906,7 @@ class StreamManager: NSObject, ObservableObject {
             return
         case .restart:
             cameraManager.log("No encoded video. Restarting encoder for active RTSP client")
-            if !cameraManager.captureSession.isRunning { cameraManager.retry(streaming: true) }
+            if !cameraManager.captureSession.isRunning { cameraManager.retry() }
             videoEncoder.stop()
             videoFrameProvider.discardPending()
             applyEncoderSettings(resetNetwork: false)
@@ -907,6 +914,8 @@ class StreamManager: NSObject, ObservableObject {
     }
 
     private func tickTelemetry() {
+        // Handles a silent encoder, a late parameter set, or no camera frames.
+        if priming { updateCaptureDemand() }
         let progress = videoEncoder.movie?.progress
         if let progress {
             let now = CACurrentMediaTime()

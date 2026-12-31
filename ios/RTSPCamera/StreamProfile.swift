@@ -1,3 +1,19 @@
+/// Sample buffers are independent of the phone's AVCaptureVideoPreviewLayer.
+struct CaptureDemand: Equatable {
+    let video: Bool
+    let microphone: Bool
+
+    init(main: Bool = false, preview: Bool = false, recording: Bool = false,
+         audio: Bool = false, priming: Bool = false) {
+        video = main || preview || recording || priming
+        microphone = audio && (main || recording)
+    }
+
+    func needsVideo(viewfinder: Bool, switchingLens: Bool) -> Bool {
+        video || viewfinder || switchingLens
+    }
+}
+
 enum StreamMode: String, CaseIterable {
     case endurance, balanced, sports, manual
 

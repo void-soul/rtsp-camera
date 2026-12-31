@@ -29,14 +29,14 @@ final class AudioEncoder {
         ])
     }
 
-    func encode(sampleBuffer: CMSampleBuffer) {
+    func encode(sampleBuffer: CMSampleBuffer, presentationTime: CMTime? = nil) {
         lock.lock()
         defer { lock.unlock() }
         guard let target, let description = sampleBuffer.formatDescription,
               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description),
               asbd.pointee.mFormatID == kAudioFormatLinearPCM,
               let format = AVAudioFormat(streamDescription: asbd) else { return }
-        let pts = sampleBuffer.presentationTimeStamp.seconds
+        let pts = (presentationTime ?? sampleBuffer.presentationTimeStamp).seconds
         guard pts.isFinite else { return }
         let frames = AVAudioFrameCount(sampleBuffer.numSamples)
         guard frames > 0 else { return }

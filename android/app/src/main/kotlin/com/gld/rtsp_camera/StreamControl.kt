@@ -66,7 +66,7 @@ internal class StreamControl(
 
     fun director(command: CameraCommand.Director): CameraReply {
         if (!foreground || command.peer.isEmpty() || command.peer != DirectorAccess.peer) return CameraReply("403 Forbidden")
-        if (command.view) return camera.finder.read(command.low)
+        if (command.view) return camera.finder.read(command.low).also { camera.updateFinderAnalysis() }
         val caps = camera.getCameraCaps() ?: return CameraReply.busy
         val shutter = s.shutter
         val autoExposure = caps.autoExposure(shutter, s.manualIso && !s.autoProfile)

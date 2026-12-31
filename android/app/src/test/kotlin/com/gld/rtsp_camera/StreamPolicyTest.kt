@@ -70,6 +70,34 @@ class StreamPolicyTest {
     }
 
     @Test
+    fun `frames alone prime an idle codec but a missing first frame still runs the watchdog`() {
+        val watchdog = VideoWatchdog()
+        fun tick(frame: Boolean) = watchdog.tick(true, frame, starting = !frame, canDetach = true)
+        repeat(3) { assertEquals(VideoWatchdog.Action.WAIT, tick(false)) }
+        assertEquals(false, watchdog.primed)
+        assertEquals(VideoWatchdog.Action.WAIT, tick(true))
+        assertEquals(true, watchdog.primed)
+        assertEquals(VideoWatchdog.Action.DETACH_INPUT, tick(true))
+    }
+
+    @Test
+    fun `silent main relay stays bound for preview then detaches even without a new frame`() {
+        val watchdog = VideoWatchdog()
+        assertEquals(VideoWatchdog.Action.WAIT, watchdog.tick(true, true, false, true))
+        repeat(20) {
+            assertEquals(VideoWatchdog.Action.WAIT, watchdog.tick(false, false, false, false))
+        }
+        fun idle() = watchdog.tick(expecting = true, delivered = false, starting = false, canDetach = true)
+        assertEquals(VideoWatchdog.Action.WAIT, idle())
+        watchdog.onPlay(resumingInput = false)
+        assertEquals(VideoWatchdog.Action.WAIT, watchdog.tick(true, true, false, false))
+        assertEquals(VideoWatchdog.Action.WAIT, idle())
+        assertEquals(VideoWatchdog.Action.DETACH_INPUT, idle())
+        watchdog.onPlay(resumingInput = true)
+        assertEquals(VideoWatchdog.Action.WAIT, watchdog.tick(true, true, false, false))
+    }
+
+    @Test
     fun `profile follows size, frame rate and codec`() {
         assertEquals(6, StreamProfile(1920, 1080, 30).bitrate)
         assertEquals(10, StreamProfile(1920, 1080, 60).bitrate)

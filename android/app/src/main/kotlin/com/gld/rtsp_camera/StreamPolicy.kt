@@ -61,6 +61,8 @@ enum class Heat { NORMAL, SERIOUS, CRITICAL }
 internal class VideoWatchdog {
     enum class Action { WAIT, DETACH_INPUT, RESTART, STOP }
 
+    // Set by codec configuration or by the first actual frame, read by the GL relay.
+    @Volatile var primed = false
     private var idleTicks = 0
     private var silentTicks = 0
     private var attemptedRecovery = false
@@ -84,12 +86,17 @@ internal class VideoWatchdog {
     }
 
     fun tick(expecting: Boolean, delivered: Boolean, starting: Boolean, canDetach: Boolean): Action {
-        if (delivered) attemptedRecovery = false
-        silentTicks = if (expecting && !delivered) silentTicks + 1 else 0
+        if (delivered) {
+            primed = true
+            attemptedRecovery = false
+        }
+        val idle = expecting && primed && canDetach
+        silentTicks = if (expecting && !idle && !delivered) silentTicks + 1 else 0
         if (silentTicks >= (if (starting) 10 else 4)) return failure()
 
-        // Keep SDP available during idle periods and avoid rebinding on a quick reconnect.
-        idleTicks = if (expecting && delivered && canDetach) idleTicks + 1 else 0
+        // A primed GL relay already suppresses the main output while idle. Count
+        // the reconnect grace period even if it produces no more frames.
+        idleTicks = if (idle) idleTicks + 1 else 0
         if (idleTicks < 2) return Action.WAIT
         idleTicks = 0
         return Action.DETACH_INPUT

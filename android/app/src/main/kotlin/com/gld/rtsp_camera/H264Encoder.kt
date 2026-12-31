@@ -174,7 +174,7 @@ abstract class SurfaceVideoEncoder internal constructor(
                         outputFormat = format
                         for (i in 0..2) {
                             val csd = format.getByteBuffer("csd-$i") ?: continue
-                            readConfig(active, csd.duplicate())
+                            readConfig(active, csd)
                         }
                     }
                     retries = 0
@@ -197,9 +197,7 @@ abstract class SurfaceVideoEncoder internal constructor(
     private fun readConfig(active: Session, data: ByteBuffer) {
         synchronized(codecLock) {
             if (active.stopped || !data.hasRemaining()) return
-            val bytes = ByteArray(data.remaining())
-            data.get(bytes)
-            frameProvider.setSPSPPS(bytes, bytes.size)
+            frameProvider.setSPSPPS(data, hevc)
             if (active.configured || frameProvider.getSPS() == null || frameProvider.getPPS() == null ||
                 (hevc && frameProvider.getVPS() == null)) return
             active.configured = true
@@ -222,17 +220,23 @@ abstract class SurfaceVideoEncoder internal constructor(
             if (active.policy.shouldRequestSync(key) || startKey) requestSyncFrame()
             return
         }
-        if (!config && !frameProvider.wantsVideo()) {
+        // Some codecs only prepend parameter sets to the first access unit. Read
+        // its prefix even during warmup, before discarding unrequested frames.
+        val readParameters = config || !active.configured
+        val data = if (readParameters || frameProvider.wantsVideo()) {
+            checkNotNull(active.codec.getOutputBuffer(index)) { "Missing encoded output buffer" }.apply {
+                position(info.offset)
+                limit(info.offset + info.size)
+            }
+        } else null
+        if (data != null && readParameters) {
+            readConfig(active, data)
+            if (config) return
+        }
+        if (data == null || !frameProvider.wantsVideo()) {
             synchronized(codecLock) {
                 if (!active.stopped) frameProvider.recordIdleFrame()
             }
-            return
-        }
-        val data = checkNotNull(active.codec.getOutputBuffer(index)) { "Missing encoded output buffer" }
-        data.position(info.offset)
-        data.limit(info.offset + info.size)
-        if (config) {
-            readConfig(active, data)
             return
         }
 

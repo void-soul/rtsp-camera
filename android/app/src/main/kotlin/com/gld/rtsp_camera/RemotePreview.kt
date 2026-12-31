@@ -8,7 +8,8 @@ import android.os.SystemClock
 internal class RemotePreview(
     private val camera: CameraManager,
     settings: SettingsManager,
-    audio: AudioFrameProvider
+    audio: AudioFrameProvider,
+    private val onPlaybackChanged: () -> Unit
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val frames = H264FrameProvider().apply { setQueueCapacity(3) }
@@ -57,6 +58,7 @@ internal class RemotePreview(
                         } else null
                     }
                 }, { if (sender === player) suspendPreview() })
+                onPlaybackChanged()
             }
         }
         mount.setStreamingCallbacks({}, { main.post { release() } }, {})
@@ -104,5 +106,6 @@ internal class RemotePreview(
         }
         encoder = null
         frames.trimPool()
+        onPlaybackChanged()
     }
 }

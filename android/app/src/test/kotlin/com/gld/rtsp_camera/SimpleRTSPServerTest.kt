@@ -368,6 +368,38 @@ class SimpleRTSPServerTest {
     }
 
     @Test
+    fun `a lost RTSP connection stops only its own UDP stream and permits immediate replay`() {
+        server.stop()
+        val preview = SimpleRTSPServer(port, "/small", H264FrameProvider(), AudioFrameProvider(), false)
+        val stopped = LinkedBlockingQueue<String>()
+        server.setStreamingCallbacks({}, { stopped.add("main") }, {})
+        preview.setStreamingCallbacks({}, { stopped.add("preview") }, {})
+        server.addPreview(preview)
+        startAndWait()
+        fun play(path: String): Client {
+            val client = Client(path)
+            val transport = "Transport: RTP/AVP;client_port=6000-6001"
+            assertEquals("200 OK", client.request("SETUP", "/track0", transport).first)
+            assertEquals("200 OK", client.request("PLAY").first)
+            return client
+        }
+        fun reset(client: Client, name: String) {
+            // Simulate transport loss without TEARDOWN or RTCP.
+            client.socket.setSoLinger(true, 0)
+            client.socket.close()
+            assertEquals(name, stopped.poll(3, TimeUnit.SECONDS))
+        }
+        val main = play("/live")
+        reset(play("/small"), "preview")
+        assertEquals("200 OK", main.request("GET_PARAMETER").first)
+        val next = play("/small")
+        reset(main, "main")
+        assertEquals("200 OK", next.request("GET_PARAMETER").first)
+        play("/live")
+        assertTrue(stopped.isEmpty())
+    }
+
+    @Test
     fun independentMountsKeepPrimaryPlaying() {
         server.stop()
         val preview = SimpleRTSPServer(port, "/small", H264FrameProvider(), AudioFrameProvider(), false)

@@ -13,7 +13,6 @@ import androidx.camera.core.ImageAnalysis
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
-import java.util.concurrent.Executor
 import kotlin.math.roundToInt
 
 internal object DirectorAccess {
@@ -217,24 +216,24 @@ internal class DirectorFinder {
         return CameraReply("200 OK",JSONObject().put("stamp",frame.stamp)
             .put("jpeg", if (fresh) frame.jpeg else "").toString())
     }
-    fun analysis(executor: Executor, configure: (ImageAnalysis.Builder) -> Unit): ImageAnalysis =
+    fun analysis(configure: (ImageAnalysis.Builder) -> Unit): ImageAnalysis =
         ImageAnalysis.Builder().also(configure).setTargetResolution(Size(640,360))
-            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build().also {
-                it.setAnalyzer(executor) { image ->
-                    try {
-                        val now = ConsoleClock.now()
-                        if (due(now)) {
-                            val jpeg = compress(image.width, image.height) { i ->
-                                val p = image.planes[i]
-                                Plane(p.buffer, p.rowStride, p.pixelStride)
-                            }
-                            publish(now, jpeg)
-                        }
-                    } catch (_: Exception) {
-                        // Losing a thumbnail should never stop the encoder.
-                    } finally { image.close() }
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
+
+    val analyzer = ImageAnalysis.Analyzer { image ->
+        try {
+            val now = ConsoleClock.now()
+            if (due(now)) {
+                val jpeg = compress(image.width, image.height) { i ->
+                    val p = image.planes[i]
+                    Plane(p.buffer, p.rowStride, p.pixelStride)
                 }
+                publish(now, jpeg)
             }
+        } catch (_: Exception) {
+            // Losing a thumbnail should never stop the encoder.
+        } finally { image.close() }
+    }
 
     private class Plane(val buffer: java.nio.ByteBuffer, val rowStride: Int, val pixelStride: Int, val offset: Int = 0)
 

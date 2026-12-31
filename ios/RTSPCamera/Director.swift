@@ -150,7 +150,18 @@ final class DirectorViewfinder {
     private var width = 640
     private var epoch = 0
 
+    // Reads and revocation run on main. A paired control-only console needs
+    // no video output. Renew one timer while the console polls for pictures.
+    private static let lifetime = 1.2
+    private var expiry: Timer?
+    var onActivityChanged: ((Bool) -> Void)?
+
     func clear() {
+        if let expiry {
+            expiry.invalidate()
+            self.expiry = nil
+            onActivityChanged?(false)
+        }
         lock.lock(); defer { lock.unlock() }
         epoch += 1
         frame = ""
@@ -164,6 +175,16 @@ final class DirectorViewfinder {
         let stamp = last
         let jpg = requested - last < 1 ? frame : ""
         lock.unlock()
+        if let expiry {
+            expiry.fireDate = Date(timeIntervalSinceNow: Self.lifetime)
+        } else {
+            let timer = Timer(timeInterval: Self.lifetime, repeats: false) { [weak self] _ in
+                self?.clear()
+            }
+            expiry = timer
+            RunLoop.main.add(timer, forMode: .common)
+            onActivityChanged?(true)
+        }
         return (try? JSONSerialization.data(withJSONObject: ["jpeg": jpg, "stamp": stamp])) ?? Data()
     }
 
@@ -171,7 +192,7 @@ final class DirectorViewfinder {
         let now = SyncClock.now
         lock.lock()
         let size = width, generation = epoch, elapsed = now - last
-        guard !busy, requested > 0, now - requested < 1.2, now - last >= (size == 320 ? 0.19 : 0.063)
+        guard !busy, requested > 0, now - requested < Self.lifetime, now - last >= (size == 320 ? 0.19 : 0.063)
         else { lock.unlock(); return }
         busy = true
         lock.unlock()

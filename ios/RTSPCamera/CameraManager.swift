@@ -91,7 +91,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
               !enabled || (s.videoCodec == "h265" && supportsHDR(d, fps: s.fps)) else { return }
         changingLens = true
         hdr = enabled
-        configureSession(width: s.getWidth(), height: s.getHeight(), fps: s.fps, audioEnabled: false)
+        configureSession(width: s.getWidth(), height: s.getHeight(), fps: s.fps)
     }
 
     // Only sessionQueue mutates the pending input. Do not persist the new
@@ -182,8 +182,21 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private var position: AVCaptureDevice.Position = .back
 
     var onVideoDrop: ((String?) -> Void)?
-    var onVideoSampleBuffer: ((CVPixelBuffer, CMTime) -> Void)?
-    var onAudioSampleBuffer: ((CMSampleBuffer) -> Void)?
+    var onVideoSampleBuffer: ((CVPixelBuffer, CMTime, CMClock) -> Void)?
+    var onAudioSampleBuffer: ((CMSampleBuffer, CMClock) -> Void)?
+    private var videoClock = CMClockGetHostTimeClock()
+    private var audioClock = CMClockGetHostTimeClock()
+
+    // The session can change clocks when its microphone changes. Read the
+    // graph on sessionQueue, never from the sample buffer callbacks.
+    private func refreshCaptureClock() {
+        let clock: CMClock?
+        if #available(iOS 15.4, *) { clock = captureSession.synchronizationClock }
+        else { clock = captureSession.masterClock }
+        let source = clock ?? CMClockGetHostTimeClock()
+        videoDataQueue.async { self.videoClock = source }
+        audioDataQueue.async { self.audioClock = source }
+    }
 
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -278,9 +291,10 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     // MARK: - Session configuration
 
-    func configureSession(width: Int, height: Int, fps: Int, audioEnabled: Bool, streaming: Bool = false) {
+    func configureSession(width: Int, height: Int, fps: Int, demand: CaptureDemand? = nil) {
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
+            if let demand { self.demand = demand }
             if self.pendingLens != nil {
                 self.videoDataQueue.async { self.firstFrame = nil }
                 self.finishSwitch(failed: false)
@@ -291,9 +305,11 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 return
             }
 
-            self.log("Configuring \(width)x\(height)@\(fps)fps, audio=\(audioEnabled), position=\(self.position == .front ? "front" : "back")")
+            self.log("Configuring \(width)x\(height)@\(fps)fps, audio=\(self.demand.microphone), position=\(self.position == .front ? "front" : "back")")
 
             // Commit input changes atomically so toggling audio keeps the preview attached.
+            self.activateAudioSession()
+            defer { self.releaseUnusedAudioSession() }
             self.captureSession.beginConfiguration()
             self.captureSession.automaticallyConfiguresCaptureDeviceForWideColor = false
 
@@ -377,30 +393,6 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 return
             }
 
-            // Configure audio input (reuse or add if enabled)
-            if audioEnabled && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
-                if self.audioDeviceInput == nil {
-                    if let audioDevice = AVCaptureDevice.default(for: .audio) {
-                        do {
-                            let audioInput = try AVCaptureDeviceInput(device: audioDevice)
-                            if self.captureSession.canAddInput(audioInput) {
-                                self.captureSession.addInput(audioInput)
-                                self.audioDeviceInput = audioInput
-                                self.log("Audio input added")
-                            } else {
-                                self.log("Failed to add audio input")
-                            }
-                        } catch {
-                            self.log("Could not create audio input: \(error.localizedDescription)")
-                        }
-                    }
-                }
-            } else if let currentAudioInput = self.audioDeviceInput {
-                self.captureSession.removeInput(currentAudioInput)
-                self.audioDeviceInput = nil
-                self.log("Audio input removed")
-            }
-
             // Configure video output (reuse if already added)
             if !self.captureSession.outputs.contains(self.videoOutput) {
                 if self.captureSession.canAddOutput(self.videoOutput) {
@@ -426,46 +418,125 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             self.videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: Int(pixelType)]
             self.videoOutput.setSampleBufferDelegate(self, queue: self.videoDataQueue)
 
-            // Configure audio output
-            if self.audioDeviceInput != nil {
-                if !self.captureSession.outputs.contains(self.audioOutput) {
-                    if self.captureSession.canAddOutput(self.audioOutput) {
-                        self.captureSession.addOutput(self.audioOutput)
-                    } else {
-                        self.log("Failed to add audio output")
-                    }
-                }
-                self.audioOutput.setSampleBufferDelegate(self, queue: self.audioDataQueue)
-            } else {
-                if self.captureSession.outputs.contains(self.audioOutput) {
-                    self.captureSession.removeOutput(self.audioOutput)
-                }
-                self.audioOutput.setSampleBufferDelegate(nil, queue: nil)
-            }
+            self.commitCaptureConfiguration()
 
-            self.captureSession.commitConfiguration()
-
-            self.configureConnection(videoDevice, streaming: streaming)
+            self.configureConnection(videoDevice)
             self.publishLens(videoDevice, newLens: newLens, formats: caps)
         }
     }
 
     let effects = VideoEffects()
-    private var consoleEnabled = false
-    private var streamingOutput = false
-    func enableConsole(_ enabled: Bool) {
+    // sessionQueue owns demand across capture retries and input replacements.
+    private var demand = CaptureDemand()
+    private var viewfinderActive = false
+    private var audioSessionActive = false
+
+    func setCaptureDemand(_ demand: CaptureDemand) {
         sessionQueue.async {
-            self.consoleEnabled = enabled
-            self.videoOutput.connection(with: .video)?.isEnabled = enabled || self.streamingOutput
+            guard self.demand != demand else { return }
+            let changeAudio = self.demand.microphone != demand.microphone
+            self.demand = demand
+            self.updateVideoOutput()
+            if changeAudio {
+                // Resume video before audio route activation. Avoid holding
+                // the capture graph open while waiting for a Bluetooth mic.
+                self.activateAudioSession()
+                self.captureSession.beginConfiguration()
+                self.commitCaptureConfiguration()
+                self.updateVideoOutput()
+                self.releaseUnusedAudioSession()
+            }
         }
     }
 
-    private func configureConnection(_ videoDevice: AVCaptureDevice, streaming: Bool) {
+    private func commitCaptureConfiguration() {
+        let hadMicrophone = audioDeviceInput != nil
+        configureMicrophone()
+        captureSession.commitConfiguration()
+        refreshCaptureClock()
+        // Queue the new clock before the first PCM sample establishes AAC's origin.
+        if !hadMicrophone && audioDeviceInput != nil {
+            audioOutput.setSampleBufferDelegate(self, queue: audioDataQueue)
+        }
+    }
+
+    // Only change the microphone input/output. Reconfiguring formats or
+    // replacing the video device here would interrupt the other RTSP path.
+    private func configureMicrophone() {
+        guard demand.microphone, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            if let audioDeviceInput {
+                audioOutput.setSampleBufferDelegate(nil, queue: nil)
+                captureSession.removeOutput(audioOutput)
+                captureSession.removeInput(audioDeviceInput)
+                self.audioDeviceInput = nil
+            }
+            return
+        }
+        guard audioSessionActive, audioDeviceInput == nil,
+              let device = AVCaptureDevice.default(for: .audio) else { return }
+        do {
+            let input = try AVCaptureDeviceInput(device: device)
+            guard captureSession.canAddInput(input) else { log("Failed to add audio input"); return }
+            captureSession.addInput(input)
+            guard captureSession.canAddOutput(audioOutput) else {
+                captureSession.removeInput(input)
+                log("Failed to add audio output")
+                return
+            }
+            captureSession.addOutput(audioOutput)
+            audioDeviceInput = input
+        } catch {
+            log("Could not start microphone: \(error.localizedDescription)")
+        }
+    }
+
+    private func activateAudioSession() {
+        guard demand.microphone, !audioSessionActive,
+              AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            #if compiler(>=6.2)
+            let bluetooth: AVAudioSession.CategoryOptions = .allowBluetoothHFP
+            #else
+            let bluetooth: AVAudioSession.CategoryOptions = .allowBluetooth
+            #endif
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, bluetooth])
+            try? session.setPreferredSampleRate(44100)
+            try session.setActive(true)
+            audioSessionActive = true
+        } catch {
+            log("Could not activate audio session: \(error.localizedDescription)")
+        }
+    }
+
+    private func releaseUnusedAudioSession() {
+        guard audioSessionActive, audioDeviceInput == nil else { return }
+        // Deactivation can report a busy route even when it has already
+        // deactivated. Always reactivate explicitly on the next audio PLAY.
+        audioSessionActive = false
+        do {
+            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        } catch {
+            log("Could not deactivate microphone session: \(error.localizedDescription)")
+        }
+    }
+
+    func setViewfinderActive(_ active: Bool) {
+        sessionQueue.async {
+            self.viewfinderActive = active
+            self.updateVideoOutput()
+        }
+    }
+
+    private func updateVideoOutput() {
+        guard let connection = videoOutput.connection(with: .video) else { return }
+        let enabled = demand.needsVideo(viewfinder: viewfinderActive, switchingLens: pendingLens != nil)
+        if connection.isEnabled != enabled { connection.isEnabled = enabled }
+    }
+
+    private func configureConnection(_ videoDevice: AVCaptureDevice) {
         if let connection = self.videoOutput.connection(with: .video) {
-            // The preview has its own connection. Avoid delivering full-size
-            // pixel buffers to the CPU while only the viewfinder is in use.
-            streamingOutput = streaming
-            connection.isEnabled = streaming || consoleEnabled
+            updateVideoOutput()
             if connection.isVideoOrientationSupported {
                 connection.videoOrientation = UserDefaults.standard.bool(forKey: "rotated180") ? .landscapeLeft : .landscapeRight
             }
@@ -644,6 +715,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         // runtime-error notification carries the reason.
         let running = captureSession.isRunning
         if running {
+            refreshCaptureClock()
+            updateVideoOutput()
             setError(nil)
         } else {
             log("Capture session did not start")
@@ -669,10 +742,10 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         }
     }
 
-    func resumeAfterForeground(streaming: Bool) {
+    func resumeAfterForeground() {
         guard !isRunning, cameraError != nil else { return }
         guard interruptedSession else {
-            retry(streaming: streaming)
+            retry()
             return
         }
         // The scene may become active before or after interruptionEnded. Never
@@ -688,14 +761,14 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     }
 
     /// Re-run the whole setup with the current settings (used by the "Retry" button).
-    func retry(streaming: Bool = false) {
+    func retry() {
         DispatchQueue.main.async {
             self.cameraError = nil
         }
         ensureAuthorized(includeAudio: false) { ok in
             guard ok else { return }
             let s = SettingsManager.shared
-            self.configureSession(width: s.getWidth(), height: s.getHeight(), fps: s.fps, audioEnabled: streaming && s.audioEnabled, streaming: streaming)
+            self.configureSession(width: s.getWidth(), height: s.getHeight(), fps: s.fps)
             self.start()
         }
     }
@@ -720,8 +793,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             self.selectedID = id
             self.position = device.position
         }
-        configureSession(width: s.getWidth(), height: s.getHeight(), fps: s.fps,
-                         audioEnabled: streaming && s.audioEnabled, streaming: streaming)
+        configureSession(width: s.getWidth(), height: s.getHeight(), fps: s.fps)
     }
 
     // Replace only the video input. Audio, the encoder and the RTSP session
@@ -778,8 +850,9 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         videoDeviceInput = input
         let valid = configureFPS(device: input.device, width: s.getWidth(), height: s.getHeight(), fps: s.fps)
         // Apply rotation and stabilization in the same transaction as the input.
-        if valid { configureConnection(input.device, streaming: true) }
+        if valid { configureConnection(input.device) }
         captureSession.commitConfiguration()
+        refreshCaptureClock()
         guard valid, videoOutput.connection(with: .video) != nil else { return false }
         if !captureSession.isRunning && !captureSession.isInterrupted { startRunningLocked() }
         return captureSession.isRunning
@@ -801,6 +874,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     private func finishSwitch(failed: Bool) {
         pendingLens = nil
         previousLens = nil
+        updateVideoOutput()
         DispatchQueue.main.async {
             self.changingLens = false
             if failed { self.lensWarning = LocalizedMessage("lens_failed") }
@@ -1039,9 +1113,9 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             firstFrame?(connection, sampleBuffer)
             guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer),
                   let frame = oriented(buffer, connection: connection) else { return }
-            onVideoSampleBuffer?(effects.apply(frame), CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+            onVideoSampleBuffer?(effects.apply(frame), CMSampleBufferGetPresentationTimeStamp(sampleBuffer), videoClock)
         } else if output == audioOutput {
-            onAudioSampleBuffer?(sampleBuffer)
+            onAudioSampleBuffer?(sampleBuffer, audioClock)
         }
     }
 

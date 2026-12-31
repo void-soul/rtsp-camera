@@ -61,12 +61,15 @@ class H264Encoder {
     fileprivate var _pps: Data?
     fileprivate var _vps: Data?
     
-    var needsParameterSets: Bool {
-        // Only used for idle SDP priming. Never hold an old capture buffer
-        // waiting for VideoToolbox to finish creating a new PLAY session.
-        guard lock.try() else { return false }
+    private var primeUntil = 0.0
+
+    // The capture callback skips a contended frame. The control path keeps
+    // capture enabled until it can confirm the parameter sets are ready.
+    func shouldPrimeSDP(at now: TimeInterval = CACurrentMediaTime(), ifBusy: Bool = false) -> Bool {
+        guard lock.try() else { return ifBusy }
         defer { lock.unlock() }
-        return session != nil && (_sps == nil || _pps == nil || (_currentCodec == "h265" && _vps == nil))
+        return session != nil && now < primeUntil &&
+            (_sps == nil || _pps == nil || (_currentCodec == "h265" && _vps == nil))
     }
 
     var sps: Data? {
@@ -266,6 +269,9 @@ class H264Encoder {
             stopLocked()
             return false
         }
+        // A missing parameter set must not keep a silent listener encoding
+        // indefinitely. PLAY starts a fresh session and sends sets in-band.
+        primeUntil = CACurrentMediaTime() + 3
         return true
     }
     

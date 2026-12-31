@@ -129,12 +129,20 @@ final class SimpleRTSPServer {
         guard !isRunning else { return }
         
         do {
-            let parameters = NWParameters.tcp
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            // A passive UDP player need not send RTCP or RTSP requests.
+            // Probe its control connection and let transport failure end PLAY.
+            tcpOptions.enableKeepalive = true
+            tcpOptions.keepaliveIdle = 30
+            tcpOptions.keepaliveInterval = 10
+            tcpOptions.keepaliveCount = 3
+            // Interleaved RTP can have outstanding writes or a stuck zero window.
+            tcpOptions.connectionDropTime = 60
+            tcpOptions.persistTimeout = 60
+            let parameters = NWParameters(tls: nil, tcp: tcpOptions)
             parameters.serviceClass = .interactiveVideo
             parameters.allowLocalEndpointReuse = true
-            if let tcpOptions = parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
-                tcpOptions.noDelay = true
-            }
             let listenPort = NWEndpoint.Port(integerLiteral: port)
             if bindIP.isEmpty {
                 listener = try NWListener(using: parameters, on: listenPort)

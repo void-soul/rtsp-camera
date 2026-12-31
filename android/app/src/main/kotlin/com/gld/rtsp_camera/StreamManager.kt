@@ -29,7 +29,6 @@ class StreamManager(
     private var configuredGop = 0
     private var encoderWidth = 0
     private var encoderHeight = 0
-    private var primed = false
     private var startingAddress: String? = null
     // Microphone startup and teardown run on the serial camera executor.
     private var audioEncoder: AudioEncoder? = null
@@ -37,6 +36,7 @@ class StreamManager(
     private var preview: RemotePreview? = null
     val mainPlaying get() = videoSender != null || recording
     val previewPlaying get() = preview?.playing == true
+    internal val needsMainInput get() = !watchdog.primed || mainPlaying
 
     // Encoder target: user bitrate, lowered by packet loss and heat (used from several threads)
     private val bitrate = BitrateController()
@@ -316,7 +316,7 @@ class StreamManager(
         val server = SimpleRTSPServer(settingsManager.rtspPort, settingsManager.rtspPath, videoProvider, audioProvider, audioActive, activeCodec,
             startingAddress, SyncService.cameraID)
         if (settingsManager.previewStreamEnabled) {
-            preview = RemotePreview(cameraManager, settingsManager, audioProvider).also {
+            preview = RemotePreview(cameraManager, settingsManager, audioProvider, ::updatePlaybackLocks).also {
                 it.tick(currentHeat() != Heat.NORMAL)
                 server.addPreview(it.mount)
             }
@@ -354,7 +354,6 @@ class StreamManager(
                 if (rtspserver !== server || !isStarting()) return@post
                 handler.removeCallbacks(startTimeout)
                 listening = true
-                acquireLocks()
                 startForegroundService()
                 callback?.onStreamingChanged(true)
             }
@@ -434,7 +433,7 @@ class StreamManager(
         enc.onConfigured = {
             handler.post {
                 if (isStreaming() && videoEncoder === enc) {
-                    primed = true
+                    watchdog.primed = true
                     startListener()
                 }
             }
@@ -452,7 +451,10 @@ class StreamManager(
         val surface = old.getInputSurface()
         old.release()
         if (surface != null) cameraManager.retire(surface)
-        primed = false
+        // Never prime a replacement from the old encoder's last uncounted frames.
+        lastEncoded = videoProvider.totalEncodedFrames
+        watchdog.primed = false
+        watchdog.resetTimers()
         videoProvider.resetEncoder()
     }
 
@@ -504,12 +506,15 @@ class StreamManager(
                     if (tcpPlayback) handler.postDelayed(pressureCheck, 200)
                     val resuming = !cameraManager.encoderInputEnabled
                     watchdog.onPlay(resuming)
+                    // A preview client may have kept CameraX bound with the main drain asleep.
+                    videoEncoder?.setInputPaused(false)
                     if (resuming) {
                         cameraManager.encoderInputEnabled = true
                         slowSince = null
                         cameraManager.bindCameraUseCases()
                     }
                     if (videoSender === vs && isStreaming()) videoProvider.requestKeyframe()
+                    updatePlaybackLocks()
                 }
             }
 
@@ -581,6 +586,7 @@ class StreamManager(
             updateRecoveryWindow()
             SyncClock.setLive(false)
         }
+        handler.post { updatePlaybackLocks() }
     }
 
     fun stopAll(rebind: Boolean = true) {
@@ -742,6 +748,7 @@ class StreamManager(
 
         val heat = currentHeat()
         if (slow) cameraManager.finder.suspendPreview()
+        cameraManager.updateFinderAnalysis()
         videoEncoder?.thumbnails?.idleCheck()
         preview?.tick(heat != Heat.NORMAL || slow || memoryPressureUntil > now)
         thermal.update(heat, slow, now)
@@ -761,10 +768,12 @@ class StreamManager(
                 "dropped=${getDroppedFrames()} writeFailures=${getWriteFailures()} ptsGaps=${getMissingFrames()}")
         }
 
-        // Some encoders only emit parameter sets in-band.
+        // A codec can produce frames without a separate config buffer. The listener
+        // can still use in-band parameters and PLAY will request a fresh IDR.
         if (delivered && videoEncoder != null) startListener()
         handleVideoAction(watchdog.tick(expectingVideo, delivered, starting = encoded == 0L,
-            canDetach = !recording && primed && videoSender == null && !previewPlaying))
+            canDetach = !mainPlaying && !previewPlaying))
+        if (previewPlaying && !needsMainInput) videoEncoder?.setInputPaused(true)
         if (isStreaming()) callback?.onWarning(warnings(heat, slow))
     }
 
@@ -791,8 +800,6 @@ class StreamManager(
         cameraManager.unbind()
         releaseVideo()
         videoProvider.discardPending()
-        watchdog.resetTimers()
-        lastEncoded = videoProvider.totalEncodedFrames
         cameraManager.encoderInputEnabled = true
         cameraManager.bindCameraUseCases()
     }
@@ -825,9 +832,14 @@ class StreamManager(
         if (isStreaming() && videoEncoder != null) restartEncoder()
     }
 
+    // Main looper only. Re-read both mounts so a late disconnect cannot release
+    // the locks of a new player. Listening and SDP warmup need neither lock.
     @Suppress("DEPRECATION", "WakelockTimeout")
-    private fun acquireLocks() {
-        // CPU must keep running for the whole stream (no 4h cutoff); released in stopAll()
+    private fun updatePlaybackLocks() {
+        if (!isStreaming() || (videoSender == null && !previewPlaying)) {
+            releaseLocks()
+            return
+        }
         try {
             if (wakeLock == null) {
                 val pm = activity.getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -835,7 +847,7 @@ class StreamManager(
                     setReferenceCounted(false)
                 }
             }
-            wakeLock?.acquire()
+            wakeLock?.let { if (!it.isHeld) it.acquire() }
         } catch (e: Exception) { Log.w(tag, "Failed to acquire WakeLock: ${e.message}") }
         // Keep Wi-Fi out of power-save mode, which otherwise adds 100ms+ latency spikes and stalls
         try {
@@ -848,7 +860,7 @@ class StreamManager(
                 }
                 wifiLock = wm.createWifiLock(mode, "rtsp-camera::wifi").apply { setReferenceCounted(false) }
             }
-            wifiLock?.acquire()
+            wifiLock?.let { if (!it.isHeld) it.acquire() }
         } catch (e: Exception) { Log.w(tag, "Failed to acquire WifiLock: ${e.message}") }
     }
 
