@@ -1153,6 +1153,10 @@ struct ContentView: View {
     
     // MARK: - Help Dialog
     
+    private static let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+    private static let appBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+    private static let repository = URL(string: "https://github.com/void-soul/rtsp-camera")
+
     private var helpDialogOverlay: some View {
         ZStack {
             Color.black.opacity(0.4)
@@ -1166,6 +1170,18 @@ struct ContentView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(verbatim: "\(L.tr("app_version")) \(Self.appVersion) · \(L.tr("app_build")) \(Self.appBuild)")
+                                .fontWeight(.semibold)
+                            if let url = Self.repository {
+                                Link(destination: url) {
+                                    Text(verbatim: url.absoluteString).underline()
+                                }
+                                .accessibilityLabel(L.tr("repository"))
+                            }
+                        }
+                        .font(.footnote)
+                        Divider()
                         helpItem(L.tr("h_camera_preview"), L.tr("d_camera_preview"))
                         helpItem(L.tr("h_start_stop"),     L.tr("d_start_stop"))
                         helpItem(L.tr("h_resolution"),     L.tr("d_resolution"))
@@ -1331,7 +1347,7 @@ struct ContentView: View {
                     .foregroundColor(Color(red: 1.0, green: 0.84, blue: 0.0))
                     .tracking(1.0)
                 Spacer(minLength: 2)
-                Text("V\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                Text("V\(Self.appVersion) (\(Self.appBuild))")
                     .font(.system(size: 8, design: .monospaced))
                     .foregroundColor(.white.opacity(0.6))
             }

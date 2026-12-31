@@ -94,6 +94,7 @@
     <string name="image_settings">画面</string>
     <string name="queue_label">发送队列</string>
     <string name="help_label">帮助</string>
+    <string name="help_version">版本 %1$s（构建 %2$d）</string>
     <string name="copy_address">点击地址复制</string>
     <string name="battery_temperature">电池温度  %1$.1f°C</string>
     <string name="battery_temperature_unavailable">电池温度  暂无数据</string>

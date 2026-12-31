@@ -937,7 +937,20 @@ class UiController(
             }
         }
 
+        val info = activity.packageManager.getPackageInfo(activity.packageName, 0)
+        val build = androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(info)
+        val version = activity.getString(R.string.help_version, info.versionName ?: "?", build)
+        val about = TextView(activity).apply {
+            val gap = (8 * resources.displayMetrics.density).toInt()
+            setPadding(0, gap, 0, gap)
+            setTextColor(Color.WHITE)
+            setLinkTextColor(activity.getColor(R.color.text_accent))
+            textSize = 13f
+            autoLinkMask = android.text.util.Linkify.WEB_URLS
+            text = "$version\nhttps://github.com/void-soul/rtsp-camera"
+        }
         val listView = ListView(activity).apply {
+            addHeaderView(about, null, false)
             this.adapter = adapter
             choiceMode = ListView.CHOICE_MODE_NONE
             setPadding(24, 0, 24, 0)

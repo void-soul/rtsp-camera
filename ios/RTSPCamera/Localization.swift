@@ -156,6 +156,9 @@ enum L {
         "cancel":           ["en": "Cancel",                        "zh": "取消"],
         "ok":               ["en": "OK",                            "zh": "确定"],
         "help":             ["en": "Help",                          "zh": "帮助"],
+        "app_version":      ["en": "Version",                       "zh": "版本"],
+        "app_build":        ["en": "Build",                         "zh": "构建号"],
+        "repository":       ["en": "GitHub repository",             "zh": "GitHub 仓库"],
         "close":            ["en": "Close",                         "zh": "关闭"],
         "url_copied":       ["en": "URL Copied",                    "zh": "地址已复制"],
         // Camera diagnostics
