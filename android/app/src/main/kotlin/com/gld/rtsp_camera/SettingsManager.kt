@@ -13,8 +13,15 @@ class SettingsManager(context: Context) {
         }
     }
 
-    val maxRecordingBitrate: Int get() = EncoderTuning.maxRecordingBitrate(
-        getWidth(), getHeight(), fps, videoCodec == "h265", hdr)
+    // Keep the stored sensor selection stable. Codec limits use the actual raster.
+    @Volatile internal var portraitOutput = false
+    internal fun encodedSize(size: String) = if (portraitOutput) transposeSize(size) else size
+    internal fun recordingLimit(size: String, fps: Int, hevc: Boolean): Int {
+        val raster = encodedSize(size)
+        return EncoderTuning.maxRecordingBitrate(raster.substringBefore('x').toInt(), raster.substringAfter('x').toInt(),
+            fps, hevc, hdr)
+    }
+    val maxRecordingBitrate: Int get() = recordingLimit(resolution, fps, videoCodec == "h265")
     private val savedRecordingBitrate get() = prefs.getInt("recording_bitrate", 10)
     var recordingBitrate: Int
         get() = savedRecordingBitrate.coerceIn(1, maxRecordingBitrate)
@@ -23,7 +30,7 @@ class SettingsManager(context: Context) {
 
     // A preset may switch codecs. Preview the target format without changing preferences.
     fun profileBitrate(profile: StreamProfile, local: Boolean): Int {
-        val limit = EncoderTuning.maxRecordingBitrate(getWidth(), getHeight(), fps, profile.codec == "h265", hdr)
+        val limit = recordingLimit(resolution, fps, profile.codec == "h265")
         return if (local) savedRecordingBitrate.coerceIn(1, limit) else minOf(profile.bitrate, limit)
     }
 
@@ -40,6 +47,10 @@ class SettingsManager(context: Context) {
     var selectedLens: String
         get() = prefs.getString("selected_lens", "") ?: ""
         set(value) = prefs.edit().putString("selected_lens", value).apply()
+
+    internal var shootingOrientation: ShootingOrientation
+        get() = ShootingOrientation.parse(prefs.getString("shooting_orientation", null)) ?: ShootingOrientation.LANDSCAPE
+        set(value) = prefs.edit().putString("shooting_orientation", value.key).apply()
 
     var resolution: String
         get() = prefs.getString("resolution", "1280x720") ?: "1280x720"

@@ -129,6 +129,7 @@ class StreamManager: NSObject, ObservableObject {
         finder.onActivityChanged = { [weak self] active in
             self?.cameraManager.setViewfinderActive(active)
         }
+        cameraManager.onDirectionChanged = { [weak self] in self?.finder.invalidateFrame() }
         cameraManager.onLensFrame = { [weak self] in self?.videoEncoder.requestKeyframe() }
         cameraManager.onVideoDrop = { [weak self] reason in
             self?.videoFrameProvider.recordCaptureDrop(reason: reason)
@@ -205,7 +206,8 @@ class StreamManager: NSObject, ObservableObject {
             abrLastLossCheckTime = CACurrentMediaTime()
         }
         updateRecoveryWindow()
-        guard videoEncoder.configure(width: Int32(s.getWidth()), height: Int32(s.getHeight()),
+        let size = cameraManager.outputSize
+        guard videoEncoder.configure(width: Int32(size.width), height: Int32(size.height),
                                codec: s.videoCodec, fps: s.fps, bitrateMbps: outputBitrate, gop: s.gop, hdr: cameraManager.hdr) else {
             networkError = LocalizedMessage("encode_config_error")
             stopServer()
@@ -411,6 +413,9 @@ class StreamManager: NSObject, ObservableObject {
 
     private func startCapture() {
         let settings = SettingsManager.shared
+        // Freeze before SDP priming or recording. PLAY/teardown and live
+        // capture reconfiguration must never change the encoded aspect.
+        cameraManager.lockOrientation(true)
         isServerRunning = true
         networkTarget = outputBitrate * 1_000_000
         applyThermalState(ProcessInfo.processInfo.thermalState)
@@ -520,7 +525,10 @@ class StreamManager: NSObject, ObservableObject {
     private func restorePreview() {
         let settings = SettingsManager.shared
         cameraManager.configureSession(width: settings.getWidth(), height: settings.getHeight(), fps: settings.fps)
-        cameraManager.start { self.isStopping = false }
+        cameraManager.start {
+            self.cameraManager.lockOrientation(false)
+            self.isStopping = false
+        }
     }
     
     // ABR (Adaptive Bitrate) state

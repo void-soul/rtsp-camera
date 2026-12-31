@@ -1,5 +1,6 @@
 import AVFoundation
 import VideoToolbox
+import CoreImage
 
 // Fail on a stalled encoder teardown instead of leaving CI blocked forever.
 DispatchQueue.global().asyncAfter(deadline: .now() + 45) { fatalError("Test timeout") }
@@ -91,6 +92,58 @@ func checkHorizon() {
     }
 }
 checkHorizon()
+
+func checkCaptureOrientation() {
+    let suite = "RTSPCamera.orientation." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    var framing = CaptureFraming(defaults: defaults)
+    precondition(framing.mode == .landscape && framing.direction == .landscapeRight)
+    defaults.set("unsupported", forKey: "captureOrientation")
+    precondition(CaptureFraming(defaults: defaults).mode == .landscape)
+    framing.select(.portrait, defaults: defaults)
+    framing.follow(.landscapeLeft)
+    precondition(framing.direction == .portrait && !framing.tracksGravity)
+    precondition(CaptureFraming(defaults: defaults).mode == .portrait)
+    framing.rotated180 = true
+    precondition(framing.direction == .portraitUpsideDown)
+    framing.rotated180 = false
+    framing.select(.auto, defaults: defaults)
+    precondition(framing.direction == .portrait)
+    var filter = GravityFilter()
+    for (x, y, direction) in [(-1.0, 0.0, CaptureDirection.landscapeRight), (0, -1, .portrait),
+                              (1, 0, .landscapeLeft), (0, 1, .portraitUpsideDown)] {
+        precondition(filter.update(x: x, y: y) == nil)
+        precondition(filter.update(x: x, y: y) == nil)
+        precondition(filter.update(x: 0.01, y: 0.01) == nil)
+        precondition(filter.update(x: x, y: y) == nil)
+        precondition(filter.update(x: x, y: y) == nil)
+        precondition(filter.update(x: x, y: y) == direction)
+        for _ in 0..<4 { precondition(filter.update(x: 0.68, y: 0.72) == nil) }
+        framing.follow(direction)
+        precondition(framing.direction == direction && direction.reversed.reversed == direction)
+        let portrait = direction.orientation == .portrait
+        let size = direction.dimensions(width: 3840, height: 2160)
+        precondition(size == (portrait ? (2160, 3840) : (3840, 2160)))
+        // Lock is attached to server/recording lifetime, independent of PLAY.
+        framing.locked = true
+        framing.follow(portrait ? .landscapeLeft : .portrait)
+        framing.select(.landscape, defaults: defaults)
+        precondition(framing.mode == .auto && framing.direction == direction && !framing.tracksGravity)
+        framing.locked = false
+        precondition(framing.tracksGravity)
+    }
+    for (w, h) in [(3840, 2160), (2560, 1920), (1280, 720), (640, 480)] {
+        let a = PreviewStream.dimensions(width: w, height: h)
+        let b = PreviewStream.dimensions(width: h, height: w)
+        precondition(a.width == 640 && a.height % 2 == 0 && a.width * h == a.height * w)
+        precondition(b == (a.height, a.width))
+    }
+    let frame = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: 720, height: 1280))
+    precondition(DirectorViewfinder.thumbnail(frame, longEdge: 640).extent.size == CGSize(width: 360, height: 640))
+    precondition(DirectorViewfinder.thumbnail(frame, longEdge: 320).extent.size == CGSize(width: 180, height: 320))
+}
+checkCaptureOrientation()
 
 func checkPreviewPaths() {
     precondition(RTSPMount.normalize("live") == "/live")
@@ -217,6 +270,7 @@ func checkCaptureDemand() {
     finder.clear()
     precondition(transitions.isEmpty)
     _ = finder.read(small: true)
+    finder.invalidateFrame()
     _ = finder.read(small: false)
     precondition(transitions == [true])
     finder.clear()
@@ -874,6 +928,7 @@ func checkLiveRotation() {
         precondition(out[0] == 210 && out[width - 1] == 120 && out[last] == 70 && out[last + width - 1] == 32)
         CVPixelBufferUnlockBaseAddress(result, .readOnly)
     }
+    check(width: 360, height: 640)
     check(width: 640, height: 360)
     check(width: 1280, height: 720)
 }
@@ -959,6 +1014,14 @@ func checkCameraCommands() {
     precondition(parse(#"{"focus":"auto"}"#) == .focus(nil))
     precondition(parse(#"{"whiteBalance":"AUTO"}"#) == .whiteBalance("AUTO"))
     precondition(parse(#"{"rotated180":false}"#) == .rotated180(false))
+    for mode in CaptureOrientation.allCases {
+        let command = parse(#"{"orientation":"\#(mode.rawValue)"}"#)
+        precondition(command == .orientation(mode) && command?.requiresForeground == true)
+    }
+    for body in [#"{"orientation":"Portrait"}"#, #"{"orientation":1}"#, #"{"orientation":false}"#,
+                 #"{"orientation":"portrait","orientation":"landscape"}"#, #"{"effectiveOrientation":"portrait"}"#] {
+        precondition(parse(body) == nil)
+    }
     precondition(CameraCommand.zoom(0.5).inRange(minZoom: 0.5, maxZoom: 5))
     precondition(!CameraCommand.zoom(5.01).inRange(minZoom: 0.5, maxZoom: 5))
     precondition(!CameraCommand.focus(-0.01).inRange(minZoom: 0.5, maxZoom: 5))
@@ -1107,9 +1170,11 @@ func checkMovieRecording() throws {
         encoder.movie = recorder
         var buffer: CVPixelBuffer?
         let options = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
-        precondition(CVPixelBufferCreate(nil, 1280, 720, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        let direction: CaptureDirection = codec == "h264" || mode == .off ? .portrait : .landscapeRight
+        let (width, height) = direction.dimensions(width: 1280, height: 720)
+        precondition(CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                                          options, &buffer) == kCVReturnSuccess)
-        precondition(encoder.configure(width: 1280, height: 720, codec: codec, fps: 30, bitrateMbps: 5, gop: 5))
+        precondition(encoder.configure(width: Int32(width), height: Int32(height), codec: codec, fps: 30, bitrateMbps: 5, gop: 5))
         for i in 0..<15 {
             encoder.encode(pixelBuffer: buffer!, timestampUs: 5_000_000 + Int64(i * 2_000_000))
         }
@@ -1125,7 +1190,10 @@ func checkMovieRecording() throws {
         for name in names {
             let asset = AVURLAsset(url: dir.appendingPathComponent(name))
             let reader = try AVAssetReader(asset: asset)
-            let output = AVAssetReaderTrackOutput(track: asset.tracks(withMediaType: .video)[0], outputSettings: nil)
+            let track = asset.tracks(withMediaType: .video)[0]
+            precondition(track.naturalSize == CGSize(width: CGFloat(width), height: CGFloat(height)))
+            precondition(track.preferredTransform.isIdentity)
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
             reader.add(output)
             precondition(reader.startReading())
             while let sample = output.copyNextSampleBuffer() { frames += sample.numSamples }

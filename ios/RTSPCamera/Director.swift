@@ -28,7 +28,7 @@ final class DirectorViewfinder {
     private var last = 0.0
     private var busy = false
     private var frame = ""
-    private var width = 640
+    private var longEdge = 640
     private var epoch = 0
 
     // Reads and clearing run on main. Only active preview requests need
@@ -49,10 +49,19 @@ final class DirectorViewfinder {
         requested = 0
     }
 
+    // Keep the viewer lease alive, but discard both queued and cached JPEGs
+    // when the capture direction changes.
+    func invalidateFrame() {
+        lock.lock(); defer { lock.unlock() }
+        epoch += 1
+        frame = ""
+        last = 0
+    }
+
     func read(small: Bool) -> Data {
         lock.lock()
         requested = SyncClock.now
-        width = small ? 320 : 640
+        longEdge = small ? 320 : 640
         let stamp = last
         let jpg = requested - last < 1 ? frame : ""
         lock.unlock()
@@ -69,10 +78,16 @@ final class DirectorViewfinder {
         return (try? JSONSerialization.data(withJSONObject: ["jpeg": jpg, "stamp": stamp])) ?? Data()
     }
 
+    static func thumbnail(_ image: CIImage, longEdge: Int) -> CIImage {
+        let edge = max(image.extent.width, image.extent.height)
+        let scale = min(1, CGFloat(longEdge) / edge)
+        return image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+    }
+
     func offer(_ pixel: CVPixelBuffer) {
         let now = SyncClock.now
         lock.lock()
-        let size = width, generation = epoch, elapsed = now - last
+        let size = longEdge, generation = epoch, elapsed = now - last
         guard !busy, requested > 0, now - requested < Self.lifetime, now - last >= (size == 320 ? 0.19 : 0.063)
         else { lock.unlock(); return }
         busy = true
@@ -82,8 +97,7 @@ final class DirectorViewfinder {
             let jpeg: String = autoreleasepool {
                 if heat == .critical || (heat == .serious && elapsed < 0.45) { return "" }
                 let image = CIImage(cvPixelBuffer: pixel)
-                let scale = CGFloat(heat == .serious ? 320 : size) / image.extent.width
-                let scaled = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                let scaled = Self.thumbnail(image, longEdge: heat == .serious ? 320 : size)
                 let option = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
                 return self.context.jpegRepresentation(of: scaled, colorSpace: CGColorSpaceCreateDeviceRGB(),
                     options: [option: 0.48])?.base64EncodedString() ?? ""

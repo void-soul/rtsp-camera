@@ -143,4 +143,5 @@
     <string name="disk_saved">Saved %1$s</string>
     <string name="disk_start">Start recording</string>
     <string name="disk_stop">Stop recording</string>
+    <string name="orientation_unsupported">This format cannot be encoded in the selected orientation. Try SDR or a lower resolution.</string>
 </resources>

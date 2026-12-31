@@ -5,6 +5,7 @@ enum CameraCommand: Equatable {
     case recording(Bool?), segment(MovieSegment)
     case director(Data?), viewfinder(Bool)
     case stream(StreamUpdate?)
+    case orientation(CaptureOrientation)
     case capabilities, snapshot, lens(String), zoom(Double), focus(Double?), whiteBalance(String), rotated180(Bool)
 
     // RTSP may keep the clock service alive in the background. Only
@@ -58,6 +59,7 @@ enum CameraCommand: Equatable {
               json.count == 1, let (key, value) = json.first else { return nil }
         if let text = value as? String, !text.isEmpty {
             switch key {
+            case "orientation": return CaptureOrientation(rawValue: text).map(CameraCommand.orientation)
             case "lens": return .lens(text)
             case "whiteBalance": return .whiteBalance(text)
             case "focus" where text == "auto": return .focus(nil)
@@ -257,8 +259,11 @@ extension StreamManager {
                     if !rates.isEmpty { formats.append(["resolution": size.resolutionKey, "fps": rates]) }
                 }
             }
+            let output = capture.outputSize
             var status: [String: Any] = [
                 "cameraID": SyncService.shared.cameraID, "ready": ready, "streaming": listening,
+                "orientation": capture.framing.mode.rawValue, "effectiveOrientation": capture.framing.direction.orientation.rawValue,
+                "outputWidth": output.width, "outputHeight": output.height,
                 "recording": recording && !starting, "output": recordToDisk ? "file" : "rtsp",
                 "starting": starting, "stopping": isStopping, "resolution": s.resolution, "fps": s.fps,
                 "recordingBitrate": s.recordingBitrate,
@@ -383,6 +388,7 @@ extension StreamManager {
             var state: [String: Any] = [
                 "cameraID": SyncService.shared.cameraID, "streaming": isServerRunning && !recording,
                 "ready": ready, "switching": camera.changingLens, "lenses": lenses,
+                "orientation": camera.framing.mode.rawValue, "effectiveOrientation": camera.framing.direction.orientation.rawValue,
                 "lens": camera.activeLensID, "rotated180": camera.rotated180
             ]
             if ready, let active {
@@ -428,6 +434,9 @@ extension StreamManager {
         case .whiteBalance(let preset):
             guard caps.supportedWbPresets.contains(preset) else { return .unsupported }
             camera.applyWhiteBalancePreset(preset)
+        case .orientation(let mode):
+            guard !isServerRunning, !camera.framing.locked else { return .busy }
+            camera.setOrientation(mode)
         case .rotated180(let enabled):
             if camera.rotated180 != enabled { camera.setRotated180(enabled) }
         }

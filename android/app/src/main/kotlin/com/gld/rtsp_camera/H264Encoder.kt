@@ -82,7 +82,9 @@ abstract class SurfaceVideoEncoder internal constructor(
         session?.let { return !it.stopped }
         val selected = EncoderTuning.selectEncoder(mime, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
             width, height, framerate, hdr, hardwareOnly = preview)
-        if (preview && selected == null) return false
+        // Do not let createEncoderByType bypass the rotated size/rate check
+        // (including when HEVC startup falls back to AVC).
+        if ((preview || width < height) && selected == null) return false
         if (hdr && (!hevc || selected == null)) return false
         // Retry without optional keys for devices that reject the tuned format.
         for (tuned in listOf(true, false)) {

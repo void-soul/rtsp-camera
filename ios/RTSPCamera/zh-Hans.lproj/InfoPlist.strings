@@ -1,1 +1,2 @@
 "NSLocalNetworkUsageDescription" = "用于发现相机和传输视频。在相机模式下，局域网内的任何设备均可查看画面、控制推流和录像，并查看电量、热状态和存储容量。";
+"NSMotionUsageDescription" = "使用重力感应识别拍摄方向并在相机预览中显示水平仪。";

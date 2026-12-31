@@ -29,7 +29,7 @@
             android:exported="true"
             android:screenOrientation="landscape"
             android:launchMode="singleTask"
-            android:configChanges="orientation|screenSize|keyboardHidden|locale">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|locale">
         </activity>
         <activity android:name=".ConsoleActivity" android:theme="@style/ConsoleTheme" android:exported="false" android:screenOrientation="landscape" />
         <activity android:name=".RoleActivity" android:theme="@style/ConsoleTheme" android:exported="true" android:screenOrientation="landscape">

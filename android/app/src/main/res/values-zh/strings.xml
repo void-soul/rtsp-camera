@@ -143,4 +143,5 @@
     <string name="disk_saved">已保存 %1$s</string>
     <string name="disk_start">开始录制</string>
     <string name="disk_stop">停止录制</string>
+    <string name="orientation_unsupported">当前方向不支持此编码格式，请使用 SDR 或降低分辨率。</string>
 </resources>

@@ -66,6 +66,7 @@ curl -i -X PUT --data '{"zoom":2}' "$url"
 curl -i -X PUT --data '{"focus":0.75}' "$url"
 curl -i -X PUT --data '{"focus":"auto"}' "$url"
 curl -i -X PUT --data '{"whiteBalance":"DAYLIGHT"}' "$url"
+curl -i -X PUT --data '{"orientation":"auto"}' "$url"  # 停止推流或录制后设置
 curl -i -X PUT --data '{"rotated180":true}' "$url"  # 仅 iOS
 ```
 
@@ -77,6 +78,7 @@ curl -i -X PUT --data '{"rotated180":true}' "$url"  # 仅 iOS
 {
   "cameraID": "CAM-123456",
   "ready": true, "streaming": true, "switching": false,
+  "orientation": "auto", "effectiveOrientation": "portrait",
   "lens": "0", "physicalLens": "0/1",
   "lenses": [
     {"id": "0", "kind": "auto", "name": "自动多摄", "nameEn": "Auto", "selectable": true},
@@ -92,6 +94,8 @@ curl -i -X PUT --data '{"rotated180":true}' "$url"  # 仅 iOS
 
 - `cameraID` 与 `/v1/status` 一致。`streaming` 表示推流服务状态，不能用来判断是否已有客户端连接。`ready=false` 时暂不接受写入，部分参数会省略。
 - `lens` 是选中的镜头 ID，`physicalLens` 是系统能报告的当前物理镜头 ID。自动多摄时二者可能不同。镜头类型 `kind` 包括 `auto` 自动多摄、`wide` 主摄、`ultra` 超广角、`tele` 长焦、`front` 前摄和 `other` 其他。以每台手机返回的 `id` 为准，不要跨设备复用。
+- `orientation` 表示相机保存的[拍摄方向](../API.md#拍摄方向)，`effectiveOrientation` 表示实际使用的横屏（`"landscape"`）或竖屏（`"portrait"`）。自动模式待机时跟随手机，短暂晃动或平放时保持原方向。推流或录像开始后锁定至停止，等待收流端时同样锁定。旧机位可能省略这两个字段。
+- `GET /v1/stream` 还会返回像素宽高 `outputWidth`、`outputHeight`。竖屏 1080 × 1920 的 `resolution` 仍是 `"1920x1080"`。收流时根据解码后的原始宽高等比显示。
 - 只选 `selectable=true` 的镜头。推流中会按分辨率、帧率和 HDR 等条件筛选。自动多摄由系统决定实际使用的镜头，变焦后可回读状态。Android 在变焦跨过逻辑镜头的光学范围时可能切回自动多摄。
 - 参数反映 App 的控制设定。自动对焦的合焦结果、变焦动画进度和实际色温无法通过本接口确认。
 
@@ -105,6 +109,7 @@ curl -i -X PUT --data '{"rotated180":true}' "$url"  # 仅 iOS
 | `zoom` | 当前镜头的绝对倍率，`minZoom` 到 `maxZoom`，含两端 |
 | `focus` | 支持自动对焦时用 `"auto"`，支持手动对焦时用 0 到 1 的数字。0 最近，1 最远。iOS 使用镜头位置，Android 按最大屈光度反向换算，相同数值在不同镜头上不保证相同物距 |
 | `whiteBalance` | `whiteBalances` 中的字符串，区分大小写 |
+| `orientation` | `"landscape"`（默认）、`"auto"` 或 `"portrait"`。空闲时可写，自动保存 |
 | `rotated180` | 布尔值，控制倒装机位的 180° 旋转。仅 iOS 返回并支持该字段，Android 写入返回 422 |
 
 写入沿用手机上的设置保存规则。切换镜头会恢复对应镜头的设置。建议每台手机串行发送命令。切镜头后每隔 250–500 ms 查询一次，等待 `switching=false`、`ready=true` 并核对 `lens`。若约 5 秒仍未匹配，停止后续写入并检查设备，硬件切换失败时可能回退到原镜头。
@@ -112,8 +117,8 @@ curl -i -X PUT --data '{"rotated180":true}' "$url"  # 仅 iOS
 | 状态码 | 含义 |
 | --- | --- |
 | 202 | 请求已受理。相机操作可能异步完成，用 GET 回读 |
-| 400 | 正文不合法、字段未知、重复、多字段或类型错误 |
-| 409 | 相机未就绪、切换中或控制线程繁忙，重新查询状态 |
+| 400 | 正文不合法、字段未知、重复、多字段、类型错误或 `orientation` 值无效 |
+| 409 | 相机未就绪、切换中、控制线程繁忙，或在推流、录制期间尝试修改拍摄方向 |
 | 422 | 镜头不存在、与当前流不兼容、功能不支持或数值越界 |
 
 ### 运动场景切换后摄

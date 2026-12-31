@@ -2,41 +2,98 @@ import Foundation
 import AVFoundation
 import UIKit
 
+extension CaptureDirection {
+    var captureOrientation: AVCaptureVideoOrientation {
+        switch self {
+        case .landscapeRight: return .landscapeRight
+        case .landscapeLeft: return .landscapeLeft
+        case .portrait: return .portrait
+        case .portraitUpsideDown: return .portraitUpsideDown
+        }
+    }
+}
+
 class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     @Published var isRunning = false
-    @Published private(set) var rotated180 = UserDefaults.standard.bool(forKey: "rotated180")
+    @Published private(set) var framing = CaptureFraming()
+    let motion = HorizonSensor()
+    var rotated180: Bool { framing.rotated180 }
+    var onDirectionChanged: (() -> Void)?
+    private var foreground = false
 
-    // Mount orientation belongs to the phone, including when switching lenses.
-    // Both RTSP renditions consume the same hardware-rotated pixel buffer.
-    func setRotated180(_ enabled: Bool) {
-        UserDefaults.standard.set(enabled, forKey: "rotated180")
-        rotated180 = enabled
-        if #available(iOS 16, *) {
-            // Changing the capture connection during PLAY stops delivery for
-            // several frames. Apply the change at the next video callback.
-            videoDataQueue.async {
-                self.requestedRotation = enabled
-                self.onLensFrame?()
-            }
-        } else { applyCaptureRotation() }
-    }
-
-    private var requestedRotation = UserDefaults.standard.bool(forKey: "rotated180")
+    // Queue-local snapshots. Never read SwiftUI state from a video callback.
+    private var sessionDirection = CaptureDirection.landscapeRight
+    private var requestedDirection = CaptureDirection.landscapeRight
     private var rotation: ((CVPixelBuffer) -> CVPixelBuffer?)?
 
-    private func applyCaptureRotation() {
-        sessionQueue.async { [weak self] in
-            guard let connection = self?.videoOutput.connection(with: .video),
-                  connection.isVideoOrientationSupported else { return }
-            connection.videoOrientation = UserDefaults.standard.bool(forKey: "rotated180") ? .landscapeLeft : .landscapeRight
+    var outputSize: (width: Int, height: Int) {
+        let settings = SettingsManager.shared
+        return framing.direction.dimensions(width: settings.getWidth(), height: settings.getHeight())
+    }
+
+    func setCameraForeground(_ active: Bool) {
+        foreground = active
+        resumeOrientationTracking()
+    }
+
+    func lockOrientation(_ locked: Bool) {
+        framing.locked = locked
+        resumeOrientationTracking()
+    }
+
+    func setOrientation(_ mode: CaptureOrientation) {
+        guard !framing.locked, mode != framing.mode else { return }
+        let previous = framing.direction
+        framing.select(mode)
+        resumeOrientationTracking(previous: previous)
+    }
+
+    private func resumeOrientationTracking(previous: CaptureDirection? = nil) {
+        let before = previous ?? framing.direction
+        motion.tracksGravity = foreground && framing.tracksGravity
+        // The visible horizon may already have a stable gravity reading. Use
+        // it immediately if a controller sets Auto just before starting.
+        if motion.tracksGravity, let turn = motion.stableDirection { framing.follow(turn) }
+        if framing.direction != before { updateDirection() }
+    }
+
+    func setRotated180(_ enabled: Bool) {
+        guard rotated180 != enabled else { return }
+        UserDefaults.standard.set(enabled, forKey: "rotated180")
+        framing.rotated180 = enabled
+        updateDirection()
+    }
+
+    private func updateDirection() {
+        let direction = framing.direction
+        let live = framing.locked
+        videoDataQueue.async {
+            self.requestedDirection = direction
+            self.onDirectionChanged?()
+            self.onLensFrame?()
+        }
+        sessionQueue.async {
+            self.sessionDirection = direction
+            // Keep live 180° flips off the connection to avoid stalling PLAY.
+            if #available(iOS 16, *), live { return }
+            self.applyCaptureRotation()
         }
     }
 
-    // Runs only on videoDataQueue. Normal startup, lens changes and session
-    // rebuilds use the native capture orientation and need no extra surfaces.
+    private func applyCaptureRotation() {
+        guard let connection = videoOutput.connection(with: .video),
+              connection.isVideoOrientationSupported else { return }
+        let direction = sessionDirection.captureOrientation
+        if connection.videoOrientation != direction { connection.videoOrientation = direction }
+    }
+
+    // Drop transitional buffers already queued in the old shape. In
+    // particular, they must not size a new preview pool or start an MP4.
     private func oriented(_ source: CVPixelBuffer, connection: AVCaptureConnection) -> CVPixelBuffer? {
+        let portrait = CVPixelBufferGetHeight(source) > CVPixelBufferGetWidth(source)
+        guard portrait == (requestedDirection.orientation == .portrait) else { return nil }
         guard #available(iOS 16, *), connection.isVideoOrientationSupported,
-              (connection.videoOrientation == .landscapeLeft) != requestedRotation else {
+              connection.videoOrientation == requestedDirection.reversed.captureOrientation else {
             rotation = nil
             return source
         }
@@ -44,7 +101,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         if let result = rotation?(source) { return result }
         // Unsupported pixel format or memory pressure: fall back to capture.
         rotation = nil
-        applyCaptureRotation()
+        sessionQueue.async { self.applyCaptureRotation() }
         onVideoDrop?("Rotation")
         return nil
     }
@@ -206,6 +263,13 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     override init() {
         super.init()
+        sessionDirection = framing.direction
+        requestedDirection = framing.direction
+        motion.onTurn = { [weak self] direction in
+            guard let self, self.framing.tracksGravity, self.framing.automatic != direction else { return }
+            self.framing.follow(direction)
+            self.updateDirection()
+        }
         setupSessionNotifications()
         sessionQueue.async {
             let devices = self.sessionLenses
@@ -536,10 +600,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
 
     private func configureConnection(_ videoDevice: AVCaptureDevice) {
         if let connection = self.videoOutput.connection(with: .video) {
+            applyCaptureRotation()
             updateVideoOutput()
-            if connection.isVideoOrientationSupported {
-                connection.videoOrientation = UserDefaults.standard.bool(forKey: "rotated180") ? .landscapeLeft : .landscapeRight
-            }
             if connection.isVideoStabilizationSupported && videoDevice.activeFormat.isVideoStabilizationModeSupported(.standard) {
                 let enabled = SettingsManager.shared.streamMode == .manual && LensSettings(videoDevice.uniqueID).stabilization
                 connection.preferredVideoStabilizationMode = enabled ? .standard : .off
@@ -808,8 +870,8 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         previousLens = old
         guard replaceVideoInput(with: next) else { restoreLens(); return }
         guard let connection = videoOutput.connection(with: .video) else { restoreLens(); return }
-        let width = SettingsManager.shared.getWidth()
-        let height = SettingsManager.shared.getHeight()
+        let settings = SettingsManager.shared
+        let (width, height) = sessionDirection.dimensions(width: settings.getWidth(), height: settings.getHeight())
         videoDataQueue.async {
             self.firstFrame = { [weak self] actual, sample in
                 guard let self, actual === connection,

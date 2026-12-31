@@ -42,7 +42,7 @@ internal class FormatRates(
 internal data class CapabilityState(
     val lens: String, val ready: Boolean, val streaming: Boolean, val size: String,
     val fps: Int, val codec: String, val hdr: Boolean, val alternate: Boolean, val recording: Boolean,
-    val maxRecordingBitrate: Int
+    val maxRecordingBitrate: Int, val portrait: Boolean = false
 )
 
 internal class CapabilityCatalog(context: Context, lenses: List<CameraLens>, sizes: List<String>) {
@@ -50,22 +50,25 @@ internal class CapabilityCatalog(context: Context, lenses: List<CameraLens>, siz
         .put("platform", "android").put("deviceName", Build.MODEL).put("model", Build.DEVICE)
         .put("osVersion", Build.VERSION.RELEASE)
         .put("appVersion", context.packageManager.getPackageInfo(context.packageName, 0).versionName)
-    private class Entry(val id: String, val info: JSONObject, val formats: List<FormatRates>)
+    private class Entry(val id: String, val info: JSONObject, val landscape: List<FormatRates>, val portrait: List<FormatRates>) {
+        fun formats(vertical: Boolean) = if (vertical) portrait else landscape
+    }
 
     // Built once on a worker after CameraX discovery, using the same encoder selection as the stream.
     private val entries = lenses.map { lens ->
         val c = lens.caps
-        val formats = sizes.mapNotNull { size ->
+        fun formats(portrait: Boolean) = sizes.mapNotNull { size ->
             // The UI has a fallback when Camera2 returns no size map. Do not
             // advertise those guesses as discovered capabilities.
             if (size !in c.durations) return@mapNotNull null
             val rates = c.rates(size)
-            val width = size.substringBefore('x').toInt()
-            val height = size.substringAfter('x').toInt()
+            val raster = if (portrait) transposeSize(size) else size
+            val width = raster.substringBefore('x').toInt()
+            val height = raster.substringAfter('x').toInt()
             if (rates.isEmpty()) null else FormatRates(size, rates,
-                rates.filter { c.encoderSupports(size, it, false) },
-                rates.filter { c.encoderSupports(size, it, true) },
-                rates.filter { c.encoderSupports(size, it, true, true) }) { fps, hevc, hdr ->
+                rates.filter { c.encoderSupports(raster, it, false) },
+                rates.filter { c.encoderSupports(raster, it, true) },
+                rates.filter { !portrait && c.encoderSupports(raster, it, true, true) }) { fps, hevc, hdr ->
                 EncoderTuning.maxRecordingBitrate(width, height, fps, hevc, hdr)
             }
         }
@@ -77,7 +80,7 @@ internal class CapabilityCatalog(context: Context, lenses: List<CameraLens>, siz
             .put("manualFocus", c.supportsManualFocus && c.maxDiopters > 0f)
             .put("autoFocus", c.supportsAutoFocus).put("torch", c.hasFlash)
             .put("whiteBalances", JSONArray(whiteBalances.filterValues { it in c.supportedWb }.keys.sorted()))
-            .put("hdr", formats.any { it.hlg.isNotEmpty() }).put("stabilization", c.ois || c.eis)
+            .put("stabilization", c.ois || c.eis)
             .put("ois", c.ois).put("eis", c.eis).put("lowLightBoost", c.boost)
             .put("manualExposure", c.iso != null || c.priority)
         if (lens.mm != null && lens.kind != LensKind.AUTO) {
@@ -93,11 +96,11 @@ internal class CapabilityCatalog(context: Context, lenses: List<CameraLens>, siz
         c.iso?.let { info.put("minISO", it.first).put("maxISO", it.last) }
         if (c.minNs > 0 && c.maxNs >= c.minNs)
             info.put("minExposureNs", c.minNs).put("maxExposureNs", c.maxNs)
-        Entry(lens.key, info, formats)
+        Entry(lens.key, info, formats(false), formats(true))
     }
 
-    fun format(lens: String, size: String): FormatRates? =
-        entries.firstOrNull { it.id == lens }?.formats?.firstOrNull { it.size == size }
+    fun format(lens: String, size: String, portrait: Boolean = false): FormatRates? =
+        entries.firstOrNull { it.id == lens }?.formats(portrait)?.firstOrNull { it.size == size }
 
     // After publication only the UI thread accesses this one-entry cache.
     private var cached: Pair<CapabilityState, CameraReply>? = null
@@ -106,10 +109,12 @@ internal class CapabilityCatalog(context: Context, lenses: List<CameraLens>, siz
         cached?.let { if (it.first == state) return it.second }
         val list = JSONArray()
         for (entry in entries) {
-            val matches = entry.formats.any { it.size == state.size &&
+            val formats = entry.formats(state.portrait)
+            val matches = formats.any { it.size == state.size &&
                 state.fps in it.available(state.codec, state.hdr, false) }
-            entry.info.put("selectable", state.ready && (!state.streaming || entry.id == state.lens || matches))
-                .put("formats", JSONArray(entry.formats.map { it.json(state) }))
+            entry.info.put("hdr", formats.any { it.hlg.isNotEmpty() })
+                .put("selectable", state.ready && (!state.streaming || entry.id == state.lens || matches))
+                .put("formats", JSONArray(formats.map { it.json(state) }))
             list.put(entry.info)
         }
         val body = root.putBitrates(state.maxRecordingBitrate).put("ready", state.ready).put("streaming", state.streaming && !state.recording).put("recording", state.recording)

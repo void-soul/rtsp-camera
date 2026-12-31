@@ -6,18 +6,12 @@
     android:background="#000000">
 
     <!-- 1. 视频预览层 -->
-    <SurfaceView
-        android:id="@+id/surfaceView"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent" />
-
     <androidx.camera.view.PreviewView
-        android:id="@+id/recordMonitor"
+        android:id="@+id/surfaceView"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:importantForAccessibility="no"
-        android:background="#000000"
-        android:visibility="gone" />
+        android:background="#000000" />
 
     <com.gld.rtsp_camera.HorizonView
         android:id="@+id/horizon"
@@ -88,7 +82,7 @@
             android:layout_marginTop="6dp" />
     </LinearLayout>
 
-    <!-- 3. 顶部单行工具栏：左侧参数 | 中间RTSP地址(可点击复制) | 右侧按钮 -->
+    <!-- 横屏单行，竖屏时参数、地址和操作分行。 -->
     <LinearLayout
         android:id="@+id/layoutTopControls"
         android:layout_width="match_parent"
@@ -103,15 +97,21 @@
         app:layout_constraintTop_toTopOf="parent">
 
         <!-- ====== 左侧：分辨率 / 码率 / 帧率 / 关键帧 / 队列 / 编码 ====== -->
-        <TextView android:id="@+id/tvResolution" style="@style/TopChip" android:text="1920x1080" />
-        <TextView android:id="@+id/tvBitrate" style="@style/TopChip" android:text="10 Mbps" />
-        <TextView android:id="@+id/tvFps" style="@style/TopChip" android:text="30 FPS" android:textColor="@color/text_accent" />
-        <TextView android:id="@+id/tvGop" style="@style/TopChip" android:text="K:60" />
-        <TextView android:id="@+id/tvQueue" android:visibility="gone" style="@style/TopChip" android:text="Q:5" />
-        <TextView android:id="@+id/tvCodec" android:visibility="gone" style="@style/TopChip" android:text="H.265" />
-
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+            <TextView android:id="@+id/tvResolution" style="@style/TopChip" android:text="1920x1080" />
+            <TextView android:id="@+id/tvBitrate" style="@style/TopChip" android:text="10 Mbps" />
+            <TextView android:id="@+id/tvFps" style="@style/TopChip" android:text="30 FPS" android:textColor="@color/text_accent" />
+            <TextView android:id="@+id/tvGop" style="@style/TopChip" android:text="K:60" />
+            <TextView android:id="@+id/tvQueue" android:visibility="gone" style="@style/TopChip" android:text="Q:5" />
+            <TextView android:id="@+id/tvCodec" android:visibility="gone" style="@style/TopChip" android:text="H.265" />
+        </LinearLayout>
         <!-- ====== 中间：RTSP 地址 (弹性空间 + 可点击复制) ====== -->
         <FrameLayout
+            android:id="@+id/cameraAddressContainer"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
@@ -208,28 +208,34 @@
         </FrameLayout>
 
         <!-- ====== 右侧：语言 / 预览 / 音频 / 闪光灯 / 翻转 / 网络 / 性能 / 帮助 ====== -->
-        <TextView android:id="@+id/tvLanguage" android:visibility="gone" style="@style/TopChip" android:text="中"
-            android:textColor="@color/text_secondary" android:layout_marginEnd="2dp" />
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+            <TextView android:id="@+id/tvLanguage" android:visibility="gone" style="@style/TopChip" android:text="中"
+                android:textColor="@color/text_secondary" android:layout_marginEnd="2dp" />
 
-        <ImageButton android:id="@+id/btnPreview" style="@style/TopIcon"
-            android:src="@drawable/ic_eye" android:contentDescription="Preview" />
-        <ImageButton android:id="@+id/btnAudio" style="@style/TopIcon"
-            android:src="@drawable/ic_mic" android:contentDescription="Audio" />
-        <ImageButton android:id="@+id/btnFlash" style="@style/TopIcon"
-            android:src="@drawable/ic_flash_off" android:contentDescription="Flash" />
-        <TextView android:id="@+id/btnFlip"
-            android:layout_width="56dp" android:layout_height="36dp"
-            android:layout_marginStart="2dp" android:gravity="center"
-            android:background="@drawable/bg_icon_button"
-            android:textColor="@color/text_primary" android:textSize="10sp"
-            android:singleLine="true" android:drawableTop="@drawable/ic_flip_camera"
-            android:text="@string/camera_label" />
-        <ImageButton android:id="@+id/btnSettings" style="@style/TopIcon"
-            android:src="@android:drawable/ic_menu_manage" android:contentDescription="@string/settings_title" />
-        <ImageButton android:id="@+id/btnPerfToggle" style="@style/TopIcon"
-            android:src="@drawable/ic_perf" android:contentDescription="Performance Monitor" />
-        <ImageButton android:id="@+id/btnHelp" android:visibility="gone" style="@style/TopIcon"
-            android:src="@drawable/ic_help" android:contentDescription="Help" />
+            <ImageButton android:id="@+id/btnPreview" style="@style/TopIcon"
+                android:src="@drawable/ic_eye" android:contentDescription="Preview" />
+            <ImageButton android:id="@+id/btnAudio" style="@style/TopIcon"
+                android:src="@drawable/ic_mic" android:contentDescription="Audio" />
+            <ImageButton android:id="@+id/btnFlash" style="@style/TopIcon"
+                android:src="@drawable/ic_flash_off" android:contentDescription="Flash" />
+            <TextView android:id="@+id/btnFlip"
+                android:layout_width="56dp" android:layout_height="36dp"
+                android:layout_marginStart="2dp" android:gravity="center"
+                android:background="@drawable/bg_icon_button"
+                android:textColor="@color/text_primary" android:textSize="10sp"
+                android:singleLine="true" android:drawableTop="@drawable/ic_flip_camera"
+                android:text="@string/camera_label" />
+            <ImageButton android:id="@+id/btnSettings" style="@style/TopIcon"
+                android:src="@android:drawable/ic_menu_manage" android:contentDescription="@string/settings_title" />
+            <ImageButton android:id="@+id/btnPerfToggle" style="@style/TopIcon"
+                android:src="@drawable/ic_perf" android:contentDescription="Performance Monitor" />
+            <ImageButton android:id="@+id/btnHelp" android:visibility="gone" style="@style/TopIcon"
+                android:src="@drawable/ic_help" android:contentDescription="Help" />
+        </LinearLayout>
     </LinearLayout>
 
     <!-- Performance Monitor HUD Overlay -->

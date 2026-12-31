@@ -12,7 +12,6 @@ import android.hardware.camera2.CameraCharacteristics
 import android.os.Build
 import android.util.Log
 import android.view.Surface
-import android.view.SurfaceView
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import android.util.Range
 import androidx.camera.camera2.interop.Camera2CameraControl
@@ -23,6 +22,7 @@ import androidx.camera.core.*
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import com.google.common.util.concurrent.ListenableFuture
@@ -92,15 +92,14 @@ internal class LensControls(initial: LensSettings = LensSettings()) {
 class CameraManager(
     private val activity: MainActivity,
     private val settingsManager: SettingsManager,
-    private val surfaceView: SurfaceView,
+    private val surfaceView: PreviewView,
     private val cameraExecutor: ExecutorService
 ) {
-    private val recordMonitor by lazy {
-        activity.findViewById<androidx.camera.view.PreviewView>(R.id.recordMonitor).apply {
-            implementationMode = androidx.camera.view.PreviewView.ImplementationMode.COMPATIBLE
-            scaleType = androidx.camera.view.PreviewView.ScaleType.FIT_CENTER
-            setOnClickListener { surfaceView.performClick() }
-        }
+    internal val orientation = CaptureOrientation(settingsManager)
+
+    init {
+        surfaceView.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        surfaceView.scaleType = PreviewView.ScaleType.FIT_CENTER
     }
 
     private var cameraProvider: ProcessCameraProvider? = null
@@ -114,6 +113,13 @@ class CameraManager(
         private set
     var actualVideoHeight = 0
         private set
+    // CameraX resolution and lens capabilities describe the sensor buffer. RTP,
+    // MP4 and the console report the dimensions of the physically rotated pixels.
+    private val outputSize get() = (if (isStreaming && actualVideoWidth > 0)
+        VideoSize(actualVideoWidth, actualVideoHeight)
+    else VideoSize(settingsManager.getWidth(), settingsManager.getHeight())).oriented(orientation.portrait)
+    internal val outputWidth get() = outputSize.width
+    internal val outputHeight get() = outputSize.height
 
     internal var lensOptions = emptyList<CameraLens>()
         private set
@@ -194,14 +200,16 @@ class CameraManager(
         val hevc = if (isStreaming) streamManager?.getActiveCodecName() == "H.265"
             else settingsManager.videoCodec == "h265"
         val hdr = settingsManager.hdr
+        if (hdr && orientation.rotation != Surface.ROTATION_90) return emptyList()
         val alternate = allowAlternate && !isStreaming && settingsManager.autoProfile && !hdr
         // The catalog is built off the UI thread. Reuse it for repeated stream polls
         // and menus, but preserve the fallback for incomplete Camera2 metadata.
-        catalog?.format(selectedLens?.key.orEmpty(), size)?.let {
+        catalog?.format(selectedLens?.key.orEmpty(), size, orientation.portrait)?.let {
             return it.available(if (hevc) "h265" else "h264", hdr, alternate)
         }
+        val encoded = settingsManager.encodedSize(size)
         return caps.rates(size).filter { fps ->
-            caps.encoderSupports(size, fps, hevc, hdr) || (alternate && caps.encoderSupports(size, fps, !hevc))
+            caps.encoderSupports(encoded, fps, hevc, hdr) || (alternate && caps.encoderSupports(encoded, fps, !hevc))
         }
     }
 
@@ -232,24 +240,37 @@ class CameraManager(
             restoreLens()
             return
         }
-        val surface = streamManager?.surfaceFor(size.width, size.height)
+        val source = VideoSize(size.width, size.height)
+        val output = source.oriented(orientation.portrait)
+        val degrees = camera?.cameraInfo?.getSensorRotationDegrees(targetRotation)
+        // A direct codec surface receives raw pixels. The SDR relay can rotate
+        // them, but it must never silently convert 10-bit HLG through RGBA8.
+        if (degrees == null || source.rotated(degrees) != output ||
+            (settingsManager.hdr && degrees != 0)) {
+            request.willNotProvideSurface()
+            bindingError(activity.getString(R.string.orientation_unsupported))
+            return
+        }
+        val surface = streamManager?.surfaceFor(output.width, output.height)
         if (surface == null) {
             request.willNotProvideSurface()
-            if (generation == binding) bindingError(activity.getString(R.string.encoder_failed))
+            if (generation == binding) bindingError(activity.getString(
+                if (source != output) R.string.orientation_unsupported else R.string.encoder_failed))
             return
         }
         actualVideoWidth = size.width
         actualVideoHeight = size.height
         // Direct SDR camera buffers at 720p / 1080p repeatedly stall the vendor
-        // codec on REDMI K80 Pro (miro). HLG and single-output 4K use direct surfaces.
-        val needsRelay = (settingsManager.previewStreamEnabled && streamManager?.recording != true) ||
+        // codec on REDMI K80 Pro (miro). Keep direct single-output UHD when aligned.
+        val needsRelay = relay != null || degrees != 0 ||
+            (settingsManager.previewStreamEnabled && streamManager?.recording != true) ||
             (!settingsManager.hdr && Build.DEVICE == "miro" && size.width <= 1920)
         if (!needsRelay) {
             provideInput(request, generation, surface, surface)
             return
         }
         val executor = ContextCompat.getMainExecutor(activity)
-        val active = relay ?: VideoRelay(surface, size.width, size.height, { streamManager?.needsMainInput == true }) {
+        val active = relay ?: VideoRelay(surface, source, output, { streamManager?.needsMainInput == true }) {
             executor.execute {
                 if (isStreaming && relay?.primary === surface)
                     bindingError(activity.getString(R.string.encoder_failed))
@@ -258,7 +279,7 @@ class CameraManager(
             relay = it
             it.setPreview(remote)
         }
-        active.attach(targetRotation) { input ->
+        active.attach(targetRotation, degrees) { input ->
             executor.execute {
                 if (generation != binding || !isStreaming || !encoderInputEnabled || relay !== active) {
                     request.willNotProvideSurface()
@@ -341,6 +362,20 @@ class CameraManager(
     private val finderWanted get() = activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
         finder.wanted(ConsoleClock.now())
 
+    /** CameraX can update both transforms in place. Rebinding here would replace
+     * the TextureView and leave a black preview until the next camera session. */
+    internal fun updatePreviewRotation() {
+        if (isStreaming) return
+        val rotation = orientation.rotation
+        for (useCase in ownedCases) {
+            when (useCase) {
+                is Preview -> useCase.targetRotation = rotation
+                is ImageAnalysis -> useCase.targetRotation = rotation
+            }
+        }
+        finder.clear(keepDemand = true)
+    }
+
     // Called on the main thread after a viewfinder read and by the foreground
     // timer. With no local screen, release the entire standby session on expiry.
     internal fun refreshFinder() {
@@ -366,8 +401,10 @@ class CameraManager(
         val analysis = ownedCases.firstOrNull { it is ImageAnalysis } as? ImageAnalysis ?: return
         val needed = wanted || (changingLens && ownedCases.size == 1)
         if (needed && activeAnalysis == null) {
-            analysis.setAnalyzer(cameraExecutor, finder.analyzer)
             activeAnalysis = analysis
+            analysis.setAnalyzer(cameraExecutor) { image ->
+                if (activeAnalysis === analysis) finder.analyzer.analyze(image) else image.close()
+            }
         } else if (!needed && activeAnalysis != null) {
             analysis.clearAnalyzer()
             activeAnalysis = null
@@ -398,7 +435,7 @@ class CameraManager(
         previewAvailable = true
         // Metadata is available even with the display preview disabled.
         if (!isStreaming && camCaps != null) callback?.onCameraBindingChanged()
-        val rotation = surfaceView.display?.rotation ?: android.view.Surface.ROTATION_0
+        val rotation = orientation.rotation
         val targetSize = android.util.Size(settingsManager.getWidth(), settingsManager.getHeight())
 
         if (!isStreaming) resetActualVideoDimensions()
@@ -435,10 +472,11 @@ class CameraManager(
                 .forLens(generation, observe = !isStreaming || !encoderInputEnabled)
                 .apply { if (settingsManager.hdr && isStreaming) setDynamicRange(DynamicRange.HLG_10_BIT) }
                 .build()
-            if (monitor) preview.setSurfaceProvider(recordMonitor.surfaceProvider)
-            else preview.setSurfaceProvider(ContextCompat.getMainExecutor(activity)) { request ->
-                request.provideSurface(surfaceView.holder.surface, ContextCompat.getMainExecutor(activity)) {}
-            }
+            // HLG needs a display SurfaceView. For SDR a TextureView also works
+            // during display rotation and avoids stalling the UHD monitor.
+            surfaceView.implementationMode = if (settingsManager.hdr && isStreaming)
+                PreviewView.ImplementationMode.PERFORMANCE else PreviewView.ImplementationMode.COMPATIBLE
+            preview.setSurfaceProvider(surfaceView.surfaceProvider)
             screenPreview = preview
         }
 
@@ -462,7 +500,7 @@ class CameraManager(
         val remote = if (reserve) {
             // With local preview off this may be the only bound use case.
             // Its capture results must still confirm a remote lens switch.
-            finder.analysis {
+            finder.analysis(rotation, outputSize.scaled(640)) {
                 configureLens(Camera2Interop.Extender(it), generation, screenPreview == null && encoderPreview == null)
             }
         } else null
@@ -480,10 +518,7 @@ class CameraManager(
                 updateFinderAnalysis(wanted)
                 val bound = provider.bindToLifecycle(activity, cameraSelector, *ownedCases)
                 previewAvailable = screenPreview != null && screenPreview in candidate
-                if (monitor && previewAvailable) {
-                    recordMonitor.visibility = android.view.View.VISIBLE
-                    Log.i("CameraManager", "UHD recording monitor bound")
-                }
+                if (monitor && previewAvailable) Log.i("CameraManager", "UHD recording monitor bound")
                 onBound(bound)
                 if (remote != null) Log.i("CameraManager",
                     "Console camera bound: encoder=${encoderPreview != null} screen=$previewAvailable remote=${remote in candidate}")
@@ -510,7 +545,6 @@ class CameraManager(
 
     private fun releaseUseCases(provider: ProcessCameraProvider) {
         if (ownedCases.isEmpty()) return
-        recordMonitor.visibility = android.view.View.GONE
         activeAnalysis?.clearAnalyzer()
         activeAnalysis = null
         provider.unbind(*ownedCases)
@@ -525,10 +559,7 @@ class CameraManager(
     }
 
     fun addRemotePreview(provide: (Int, Int) -> Surface?, failed: () -> Unit) {
-        val w = settingsManager.getWidth()
-        val h = settingsManager.getHeight()
-        val width = minOf(640, w)
-        val height = ((width * h / w) and -2).coerceIn(2, 480)
+        val (width, height) = outputSize.scaled(640)
         val surface = provide(width, height) ?: return failed()
         val output = VideoRelay.Output(surface, width, height) {
             activity.runOnUiThread { if (remote?.surface === surface) failed() }
@@ -560,7 +591,8 @@ class CameraManager(
         val s = settingsManager
         val size = if (actualVideoWidth > 0) "${actualVideoWidth}x$actualVideoHeight" else s.resolution
         val hevc = streamManager?.getActiveCodecName() == "H.265"
-        return s.fps in lens.caps.rates(size) && lens.caps.encoderSupports(size, s.fps, hevc, s.hdr)
+        return s.fps in lens.caps.rates(size) &&
+            lens.caps.encoderSupports("${outputWidth}x$outputHeight", s.fps, hevc, s.hdr)
     }
 
     internal fun selectLens(lens: CameraLens) {
@@ -786,7 +818,6 @@ class CameraManager(
 
     fun getCameraCaps(): CameraCapabilities? = camCaps
 
-    fun getActualVideoDimensions(): Pair<Int, Int> = Pair(actualVideoWidth, actualVideoHeight)
 
     fun resetActualVideoDimensions() { actualVideoWidth = 0; actualVideoHeight = 0 }
 

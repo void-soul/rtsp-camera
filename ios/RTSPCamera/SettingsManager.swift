@@ -137,11 +137,16 @@ class SettingsManager {
         caps.resolvedResolutions
     }
 
-    /// Build the display labels for the RES dropdown (e.g. "4K 16:9 (3840x2160)").
-    func resolutionDisplayLabel(for entry: ResolutionEntry) -> String {
-        "\(entry.label) (\(entry.width)x\(entry.height))"
+    /// Only the label changes. The persisted key always identifies a native camera format.
+    func resolutionDisplayLabel(for entry: ResolutionEntry, direction: CaptureDirection, expanded: Bool) -> String {
+        let ratio = direction.orientation == .portrait
+            ? entry.aspectRatio.split(separator: ":").reversed().joined(separator: ":") : entry.aspectRatio
+        let label = entry.label.replacingOccurrences(of: entry.aspectRatio, with: ratio)
+        guard expanded else { return label }
+        let size = direction.dimensions(width: entry.width, height: entry.height)
+        return "\(label) (\(size.width)x\(size.height))"
     }
-    
+
     func getWidth() -> Int {
         let parts = resolution.split(separator: "x")
         if parts.count == 2, let width = Int(parts[0]) {

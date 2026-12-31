@@ -12,7 +12,6 @@ import android.util.Log
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
-import android.view.SurfaceView
 import android.view.WindowManager
 import android.widget.*
 import androidx.appcompat.app.AlertDialog
@@ -27,7 +26,7 @@ class UiController(
     private val horizon by lazy { activity.findViewById<HorizonView>(R.id.horizon) }
     private val uiHandler = Handler(Looper.getMainLooper())
 
-    lateinit var surfaceView: SurfaceView
+    lateinit var surfaceView: View
     lateinit var layoutCenterStatus: View
     lateinit var tvCenterUrl: TextView
     lateinit var tvCenterClient: TextView
@@ -117,11 +116,9 @@ class UiController(
                 val fpsText = "${settingsManager.fps} FPS"
                 val gopText = "K:${settingsManager.gop}"
                 val codecText = callback?.getActiveCodec() ?: settingsManager.videoCodec.uppercase()
-                val (w, h) = cameraManager.getActualVideoDimensions()
-                val resText = if (w > 0) "${w}x${h}" else settingsManager.resolution
                 tvBitrate.text = bitrateText; tvFps.text = fpsText; tvGop.text = gopText
                 tvCodec.text = codecText
-                tvResolution.text = resText
+                updateResolutionLabel()
                 tvCenterUrl.text = tvStreamUrl.text; tvCenterClient.text = tvClientIp.text
                 // Streaming duration
                 val elapsed = (System.currentTimeMillis() - streamStartTime) / 1000
@@ -211,16 +208,19 @@ class UiController(
     fun showResolutionPopup(anchor: View) {
         val entries = activity.resources.getStringArray(R.array.resolution_entries)
         val popup = PopupMenu(activity, anchor)
-        entries.forEach {
-            val size = it.substringBefore(" ")
-            popup.menu.add(it).isEnabled = cameraManager.rates(size).isNotEmpty()
+        entries.forEachIndexed { index, entry ->
+            val size = entry.substringBefore(" ")
+            val label = if (cameraManager.orientation.portrait)
+                entry.replace(size, transposeSize(size))
+                    .replace("16:9", "9:16").replace("4:3", "3:4")
+            else entry
+            popup.menu.add(0, index, index, label).isEnabled = cameraManager.rates(size).isNotEmpty()
         }
         popup.setOnMenuItemClickListener {
-            val title = it.title ?: ""
-            val res = Regex("(\\d+x\\d+)").find(title)?.value ?: title.toString()
-            settingsManager.resolution = res
-            tvResolution.text = res
+            if (cameraManager.isStreaming) return@setOnMenuItemClickListener true
+            settingsManager.resolution = entries[it.itemId].substringBefore(" ")
             cameraManager.resetActualVideoDimensions()
+            updateResolutionLabel()
             applyCapabilityUI()
             callback?.onResolutionChanged(); true
         }
@@ -290,7 +290,7 @@ class UiController(
     private fun profile(mode: StreamMode): StreamProfile {
         val s = settingsManager
         val hevc = if (callback?.isStreaming() == true) callback?.getActiveCodec() == "H.265"
-            else cameraManager.getCameraCaps()?.encoderSupports(s.resolution, s.fps, true, s.hdr, true)
+            else cameraManager.getCameraCaps()?.encoderSupports(s.encodedSize(s.resolution), s.fps, true, s.hdr, true)
                 ?: EncoderTuning.hasHevcEncoder()
         return StreamProfile(s.getWidth(), s.getHeight(), s.fps, hevc, mode, s.hdr)
     }
@@ -423,7 +423,7 @@ class UiController(
         codecs.forEach { label ->
             val s = settingsManager
             popup.menu.add(label).isEnabled = cameraManager.getCameraCaps()
-                ?.encoderSupports(s.resolution, s.fps, label.startsWith("H.265"), s.hdr) == true
+                ?.encoderSupports(s.encodedSize(s.resolution), s.fps, label.startsWith("H.265"), s.hdr) == true
         }
         popup.setOnMenuItemClickListener { item ->
             val codecStr = if (item.title == "H.265 (HEVC)") "h265" else "h264"
@@ -555,6 +555,18 @@ class UiController(
         popup.show()
     }
 
+    internal fun selectOrientation(mode: ShootingOrientation): Boolean {
+        if (cameraManager.isStreaming || cameraManager.changingLens ||
+            cameraManager.streamManager?.finishingMovie == true) return false
+        return cameraManager.orientation.select(mode)
+    }
+
+    private fun ShootingOrientation.label() = when (this) {
+        ShootingOrientation.LANDSCAPE -> activity.tr("横屏", "Landscape")
+        ShootingOrientation.PORTRAIT -> activity.tr("竖屏", "Portrait")
+        ShootingOrientation.AUTO -> activity.tr("自动", "Auto")
+    }
+
     fun showSettings(anchor: View) {
         deactivateDial()
         val s = settingsManager
@@ -578,6 +590,13 @@ class UiController(
             }
             option(activity.getString(R.string.disk_output) + " · " +
                 (if (s.recordToDisk) "MP4" else "RTSP"), enabled = !streaming) { showOutput(anchor) }
+            val current = cameraManager.orientation.mode
+            val direction = addSubMenu(activity.tr("拍摄方向", "Capture orientation") + " · " + current.label())
+            direction.item.isEnabled = !streaming && !cameraManager.changingLens &&
+                cameraManager.streamManager?.finishingMovie != true
+            for (mode in ShootingOrientation.entries) {
+                direction.option(mode.label(), selected = current == mode) { selectOrientation(mode) }
+            }
             addModes(this)
             val shutter = when {
                 s.shutter > 0 -> "1/${s.shutter}"
@@ -630,7 +649,8 @@ class UiController(
                 applyImage()
             }
             image.option("10-bit HDR · HLG", s.hdr, !streaming &&
-                (s.hdr || caps?.encoderSupports(s.resolution, s.fps, true, true) == true)) {
+                (s.hdr || (cameraManager.orientation.rotation == android.view.Surface.ROTATION_90 &&
+                    caps?.encoderSupports(s.resolution, s.fps, true, true) == true))) {
                 s.hdr = !s.hdr
                 if (s.hdr) s.videoCodec = "h265"
                 applyAutoProfile()
@@ -947,9 +967,27 @@ class UiController(
 
     // ==================== UI state ====================
 
+    fun layoutCameraControls() {
+        val narrow = activity.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
+        val bar = layoutTopControls as LinearLayout
+        bar.orientation = if (narrow) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        bar.gravity = Gravity.CENTER
+        val address = bar.findViewById<View>(R.id.cameraAddressContainer)
+        val gap = if (narrow) (5 * activity.resources.displayMetrics.density).toInt() else 0
+        address.layoutParams = (address.layoutParams as LinearLayout.LayoutParams).apply {
+            width = if (narrow) LinearLayout.LayoutParams.MATCH_PARENT else 0
+            weight = if (narrow) 0f else 1f
+            topMargin = gap
+            bottomMargin = gap
+        }
+    }
+
+    fun updateResolutionLabel() {
+        tvResolution.text = "${cameraManager.outputWidth}x${cameraManager.outputHeight}"
+    }
+
     fun refreshSettingsUI() {
-        val (w, h) = cameraManager.getActualVideoDimensions()
-        tvResolution.text = if (w > 0 && callback?.isStreaming() == true) "${w}x${h}" else settingsManager.resolution
+        updateResolutionLabel()
         tvBitrate.text = bitrateLabel()
         updateStabilizationLabel()
         tvFps.text = "${settingsManager.fps} FPS"
@@ -1050,18 +1088,21 @@ class UiController(
             val oldFps = s.fps
             val oldHdr = s.hdr
             if (s.hdr && !caps.encoderSupports(s.resolution, s.fps, true, true)) s.hdr = false
-            if (cameraManager.rates().isEmpty()) {
+            // A temporary turn must not overwrite the saved sensor format because
+            // an encoder cannot handle its transposed dimensions or frame rate.
+            val preserveFormat = cameraManager.orientation.portrait && s.fps in caps.rates(s.resolution)
+            if (!preserveFormat && cameraManager.rates().isEmpty()) {
                 val fallback = listOf("1920x1080", "1280x720", "640x480")
                     .firstOrNull { cameraManager.rates(it).isNotEmpty() }
                 if (fallback != null) s.resolution = fallback
             }
-            val fps = CapturePolicy.fallback(cameraManager.rates(), s.fps)
+            val fps = if (preserveFormat) s.fps else CapturePolicy.fallback(cameraManager.rates(), s.fps)
             if (fps != null && fps != s.fps) s.fps = fps
             if (oldSize != s.resolution || oldFps != s.fps || oldHdr != s.hdr) {
                 Toast.makeText(activity, activity.getString(R.string.camera_adjusted, s.resolution, s.fps) +
                     (if (s.hdr) " HLG" else " SDR"), Toast.LENGTH_LONG).show()
             }
-            tvResolution.text = s.resolution
+            updateResolutionLabel()
             tvFps.text = "${s.fps} FPS"
             applyAutoProfile()
         }

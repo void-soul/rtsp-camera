@@ -93,6 +93,18 @@ class DirectorTest {
         assertTrue(finder.isCurrent(ConsoleClock.now()))
     }
 
+    @Test fun rotationDiscardsOldFramesWithoutWakingOrExtendingPreview() {
+        val finder = DirectorFinder()
+        finder.clear(keepDemand = true)
+        assertFalse(finder.wanted(ConsoleClock.now()))
+        finder.read(small = false)
+        val before = ConsoleClock.now()
+        finder.clear(keepDemand = true)
+        assertFalse(finder.isCurrent(before - 1))
+        assertTrue(finder.due(ConsoleClock.now()))
+        assertFalse(finder.wanted(before + 1200))
+    }
+
     @Test fun warmupOnlyRequestsNearDeadlineUntilFirstEligibleKey() {
         val sync = StartKeyframes(1000.0, 60)
         assertFalse(sync.request(900_000, false))

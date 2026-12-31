@@ -400,7 +400,10 @@ class ConsoleActivity : AppCompatActivity() {
             maxLines = 1
         }
         val recordBadge = text(tr("连接中","Connecting"),12,true)
-        val view = ImageView(this@ConsoleActivity)
+        val view = ImageView(this@ConsoleActivity).apply {
+            // The JPEG is already upright. Fit its own aspect ratio into the tile.
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
         val placeholder = text(client.ip,14).apply { setTextColor(Color.LTGRAY) }
         // Keep the camera screen's shutter, scrims and white label / gold value controls.
         private val rec = ImageButton(this@ConsoleActivity).apply {
@@ -490,7 +493,7 @@ class ConsoleActivity : AppCompatActivity() {
             client.nextStatus = 0.0
             view.setImageDrawable(null)
             view.visibility = if (client.preview == 0) View.GONE else View.VISIBLE
-            preview.text = when (client.preview) { 1 -> "320×180"; 2 -> "640×360"; else -> tr("关闭","Off") }
+            preview.text = when (client.preview) { 1 -> "320 px"; 2 -> "640 px"; else -> tr("关闭","Off") }
             placeholder.textSize = 14f
             placeholder.setTextColor(Color.LTGRAY)
             placeholder.text = if (!client.online) client.ip else if (client.preview == 0) tr("纯控制","Controls only")
@@ -498,7 +501,8 @@ class ConsoleActivity : AppCompatActivity() {
         }
 
         private fun viewOptions() {
-            val choices = arrayOf(tr("关闭取景","Off"),"320 × 180","640 × 360",tr("移除机位","Remove camera"))
+            val choices = arrayOf(tr("关闭取景","Off"),tr("低 · 320 px","Low · 320 px"),
+                tr("高 · 640 px","High · 640 px"),tr("移除机位","Remove camera"))
             AlertDialog.Builder(this@ConsoleActivity).setSingleChoiceItems(choices,choice) { dialog,n ->
                 dialog.dismiss()
                 if (n == 3) {
@@ -640,6 +644,7 @@ class ConsoleActivity : AppCompatActivity() {
         fun render(d: JSONObject, s: JSONObject, format: JSONObject) {
             val c = client
             formatSnapshot = format
+            panel?.onStreamStatus(client, format)
             val movieRate = format.optInt("recordingBitrate", format.optInt("bitrate", 1))
             val displayRate = if (format.optString("output") == "file") movieRate else format.optInt("bitrate")
             val rtsp = format.optString("output") == "rtsp"
@@ -714,8 +719,16 @@ class ConsoleActivity : AppCompatActivity() {
             status.text = listOf(powerLabel(),heatLabel,space)
                 .joinToString("    ")+"  ›"
             status.setTextColor(if (hot || (battery ?: 100) <= 15) gold else Color.WHITE)
-            val resolution = format.optString("resolution").replace("3840x2160","4K")
-                .replace("1920x1080","1080p").replace("1280x720","720p")
+            val width = format.optInt("outputWidth")
+            val height = format.optInt("outputHeight")
+            val dimensions = if (width > 0 && height > 0) "${width}×${height}"
+                else format.optString("resolution").replace('x', '×')
+            val resolution = when (dimensions) {
+                "3840×2160" -> "4K"
+                "1920×1080" -> "1080p"
+                "1280×720" -> "720p"
+                else -> dimensions
+            }
             val label = if (running) {
                 String.format(Locale.US,"%.1f fps   %.1f Mb/s",d.optDouble("actualFps",0.0),d.optDouble("mbps",0.0)) +
                     if (rtsp) "" else "   Δ"+d.optLong("gaps")
@@ -748,7 +761,7 @@ class ConsoleActivity : AppCompatActivity() {
                     if (rtsp) "RTSP" else s.optString("folder")+"   "+s.optString("segment"),
                     if (bytes >= 0 && s.has("totalBytes")) tr("录制空间（可用 / 总计）  ","Recording space (free / total)  ") +
                         String.format(Locale.US,"%.1f / %.1f GB",bytes/1e9,s.optLong("totalBytes")/1e9) else "",
-                    label+"   GOP "+format.optInt("gop"),
+                    if (running) dimensions + "   " + label + "   GOP " + format.optInt("gop") else label,
                     if (rtsp) "" else tr("帧数 / 估算缺帧","Frames / estimated lost")+"  "+d.optLong("frames")+" / "+d.optLong("gaps"),
                     if (rtsp) "" else tr("最大帧间隔","Largest frame gap")+String.format(Locale.US,"  %.2f ms",d.optDouble("maxGapMs",0.0)),
                     if (!rtsp && d.has("startAt") && d.has("firstAt")) tr("首帧与预约时间差","First frame vs target")+

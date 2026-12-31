@@ -13,6 +13,7 @@ import androidx.camera.core.ImageAnalysis
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import kotlin.math.roundToInt
 
 internal class CameraAdvertisement(context: Context) : NsdManager.RegistrationListener {
@@ -91,6 +92,51 @@ internal class TakeStats(val plan: TakePlan? = null, private val fps: Int = 60) 
 internal fun useAnalysisForFinder(encoderBound: Boolean, recording: Boolean, uhd60: Boolean) =
     !encoderBound || (recording && !uhd60)
 
+/** Sample one Y/U/V plane directly into the final, upright NV21 thumbnail. */
+internal class FinderPlane(private val data: ByteBuffer, private val rowStride: Int, private val pixelStride: Int) {
+    fun copyTo(nv21: ByteArray, index: Int, input: VideoSize, output: VideoSize,
+               left: Int, top: Int, rotation: Int) {
+        val step = if (index == 0) 1 else 2
+        val offset = if (index == 0) 0 else output.width * output.height + (2 - index)
+        val width = input.width / step
+        val height = input.height / step
+        var start = data.position() + top / step * rowStride + left / step * pixelStride
+        val dx: Int
+        val dy: Int
+        when (rotation) {
+            90 -> {
+                start += (height - 1) * rowStride
+                dx = -rowStride
+                dy = pixelStride
+            }
+            180 -> {
+                start += (height - 1) * rowStride + (width - 1) * pixelStride
+                dx = -pixelStride
+                dy = -rowStride
+            }
+            270 -> {
+                start += (width - 1) * pixelStride
+                dx = rowStride
+                dy = -pixelStride
+            }
+            else -> {
+                dx = pixelStride
+                dy = rowStride
+            }
+        }
+        val w = output.width / step
+        val h = output.height / step
+        val sourceWidth = if (rotation % 180 == 0) width else height
+        val sourceHeight = if (rotation % 180 == 0) height else width
+        for (y in 0 until h) {
+            val base = start + y * sourceHeight / h * dy
+            for (x in 0 until w) {
+                nv21[offset + y * output.width + x * step] = data[base + x * sourceWidth / w * dx]
+            }
+        }
+    }
+}
+
 // Keep at most the newest viewfinder sample. Reading the cache never rebinds CameraX.
 internal class DirectorFinder {
     private data class Frame(val stamp: Double, val jpeg: String)
@@ -105,10 +151,11 @@ internal class DirectorFinder {
     private val interval get() = if (hot) 500 else if (low) 190 else 63
     @Volatile private var suspendedUntil = 0.0
     fun suspendPreview() { suspendedUntil = ConsoleClock.now() + 15_000 }
-    // Discard cached and in-flight frames when the camera leaves the foreground.
-    @Synchronized fun clear() {
+    // A new orientation invalidates the old frames, but existing viewers still
+    // want the next one. Leaving the foreground also expires their requests.
+    @Synchronized fun clear(keepDemand: Boolean = false) {
         since = ConsoleClock.now()
-        requested = Double.NEGATIVE_INFINITY
+        if (!keepDemand) requested = Double.NEGATIVE_INFINITY
         latest = Frame(0.0, "")
     }
 
@@ -123,12 +170,10 @@ internal class DirectorFinder {
 
     fun decoded(image: android.media.Image, stamp: Double) {
         val planes = image.planes
-        val crop = image.cropRect
-        val jpeg = compress(crop.width(), crop.height()) { i ->
+        // Both RTSP mounts and MP4 carry upright pixels already.
+        val jpeg = compress(image.cropRect, 0) { i ->
             val p = planes[i]
-            val sub = if (i == 0) 1 else 2
-            val offset = crop.top / sub * p.rowStride + crop.left / sub * p.pixelStride
-            Plane(p.buffer, p.rowStride, p.pixelStride, offset)
+            FinderPlane(p.buffer, p.rowStride, p.pixelStride)
         }
         publish(stamp, jpeg)
     }
@@ -150,17 +195,18 @@ internal class DirectorFinder {
         return CameraReply("200 OK",JSONObject().put("stamp",frame.stamp)
             .put("jpeg", if (fresh) frame.jpeg else "").toString())
     }
-    fun analysis(configure: (ImageAnalysis.Builder) -> Unit): ImageAnalysis =
-        ImageAnalysis.Builder().also(configure).setTargetResolution(Size(640,360))
+    fun analysis(rotation: Int, size: VideoSize, configure: (ImageAnalysis.Builder) -> Unit): ImageAnalysis =
+        ImageAnalysis.Builder().also(configure).setTargetRotation(rotation)
+            .setTargetResolution(Size(size.width, size.height))
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
 
     val analyzer = ImageAnalysis.Analyzer { image ->
         try {
             val now = ConsoleClock.now()
             if (due(now)) {
-                val jpeg = compress(image.width, image.height) { i ->
+                val jpeg = compress(image.cropRect, image.imageInfo.rotationDegrees) { i ->
                     val p = image.planes[i]
-                    Plane(p.buffer, p.rowStride, p.pixelStride)
+                    FinderPlane(p.buffer, p.rowStride, p.pixelStride)
                 }
                 publish(now, jpeg)
             }
@@ -169,23 +215,13 @@ internal class DirectorFinder {
         } finally { image.close() }
     }
 
-    private class Plane(val buffer: java.nio.ByteBuffer, val rowStride: Int, val pixelStride: Int, val offset: Int = 0)
-
-    private inline fun compress(width: Int, height: Int, read: (Int) -> Plane): String {
-        val w = minOf(if (low || hot) 320 else 640, width) and -2
-        val h = (height * w / width) and -2
+    private inline fun compress(crop: Rect, rotation: Int, read: (Int) -> FinderPlane): String {
+        val input = VideoSize(crop.width(), crop.height())
+        val output = input.rotated(rotation).scaled(if (low || hot) 320 else 640)
+        val (w, h) = output
         val nv21 = ByteArray(w*h*3/2)
         for (index in 0..2) {
-            val plane = read(index)
-            val step = if (index==0) 1 else 2
-            val offset = if (index==0) 0 else w*h + (2-index)
-            val planeData = plane.buffer
-            for (y in 0 until h/step) {
-                val base = planeData.position() + plane.offset + (y*height/h)*plane.rowStride
-                for (x in 0 until w/step) {
-                    nv21[offset+y*w+x*step] = planeData[base+(x*width/w)*plane.pixelStride]
-                }
-            }
+            read(index).copyTo(nv21, index, input, output, crop.left, crop.top, rotation)
         }
         val bytes = ByteArrayOutputStream()
         check(YuvImage(nv21,ImageFormat.NV21,w,h,null).compressToJpeg(Rect(0,0,w,h),48,bytes))

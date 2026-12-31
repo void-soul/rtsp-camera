@@ -82,5 +82,32 @@ ffmpeg -hide_banner -loglevel error -i "$OUT/pull1.mkv" -frames:v 1 -y "$OUT/str
 sleep 3
 pull 2
 
+# A live session must retain its original geometry, even when it has no viewers.
+control GET stream | jq -e '.orientation == "landscape" and .outputWidth > .outputHeight' >/dev/null \
+  || fail "Unexpected default orientation"
+if control PUT camera '{"orientation":"portrait"}' >/dev/null; then
+  fail "Direction changed without stopping the stream"
+fi
+control PUT stream '{"streaming":false}' >/dev/null || fail "Could not stop landscape session"
+wait_for_state() {
+  for _ in $(seq 1 30); do
+    if control GET "$1" | jq -e "$2" >/dev/null; then return 0; fi
+    sleep 1
+  done
+  fail "Timed out waiting for $1: $2"
+}
+wait_for_state camera '.ready and (.streaming | not)'
+control PUT camera '{"orientation":"portrait"}' >/dev/null || fail "Cannot select portrait"
+wait_for_state camera '.ready and .effectiveOrientation == "portrait"'
+control PUT stream '{"streaming":true}' >/dev/null || fail "Could not start portrait session"
+wait_for_state stream '.streaming and .outputWidth < .outputHeight'
+pull 3
+expected=$(control GET stream | jq -r '[.outputWidth,.outputHeight] | join("x")')
+actual=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$OUT/pull3.mkv")
+[ "$actual" = "$expected" ] || fail "Portrait RTSP is $actual, API reported $expected"
+ffmpeg -hide_banner -loglevel error -i "$OUT/pull3.mkv" -frames:v 1 -y "$OUT/portrait-frame.png" \
+  || fail "Cannot decode portrait stream"
+adb exec-out screencap -p > "$OUT/screen-portrait.png" 2>/dev/null || true
+
 adb logcat -d > "$OUT/logcat.txt" || true
 echo "Smoke test passed"

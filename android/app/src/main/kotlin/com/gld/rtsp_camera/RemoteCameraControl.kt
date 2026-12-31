@@ -26,6 +26,7 @@ internal sealed class CameraCommand {
     data class Zoom(val ratio: Double) : CameraCommand()
     data class Focus(val position: Double?) : CameraCommand()
     data class WhiteBalance(val preset: String) : CameraCommand()
+    data class Orientation(val mode: ShootingOrientation) : CameraCommand()
     data class Rotated180(val enabled: Boolean) : CameraCommand()
 
     fun inRange(minZoom: Float, maxZoom: Float) = when (this) {
@@ -53,6 +54,7 @@ internal sealed class CameraCommand {
                     "zoom" -> number?.let { Zoom(it) }
                     "focus" -> if (text == "auto") Focus(null) else number?.let { Focus(it) }
                     "whiteBalance" -> text?.let { WhiteBalance(it) }
+                    "orientation" -> ShootingOrientation.parse(text)?.let { Orientation(it) }
                     "rotated180" -> (value as? Boolean)?.let { Rotated180(it) }
                     else -> null
                 }
@@ -107,6 +109,7 @@ internal class RemoteCameraControl(
             }
             val state = JSONObject().put("cameraID", SyncService.cameraID)
                 .put("ready", ready).put("streaming", camera.isStreaming && camera.streamManager?.recording != true)
+                .put("orientation", camera.orientation.mode.key).put("effectiveOrientation", camera.orientation.effective.key)
                 .put("switching", camera.changingLens).put("lens", lens?.key ?: "").put("lenses", lenses)
             if (ready) {
                 val physical = camera.activePhysical ?: lens.takeUnless { it.kind == LensKind.AUTO }
@@ -152,6 +155,10 @@ internal class RemoteCameraControl(
                 if (mode !in caps.supportedWb) return CameraReply.unsupported
                 camera.setWhiteBalance(mode)
                 camera.applyCamera2Options()
+            }
+            is CameraCommand.Orientation -> {
+                if (!ui.selectOrientation(command.mode)) return CameraReply.busy
+                return CameraReply.accepted
             }
             is CameraCommand.Rotated180 -> return CameraReply.unsupported
         }

@@ -35,6 +35,7 @@ private fun List<JSONObject>.common(key: String) =
 private data class PanelState(val camera: JSONObject, val director: JSONObject,
                               val stream: JSONObject, val recording: JSONObject) {
     fun field(key: String): Any? = when (key) {
+        "orientation", "effectiveOrientation" -> stream.opt(key) ?: camera.opt(key)
         "shutter" -> {
             val raw = director.optString("shutter")
             when {
@@ -130,6 +131,21 @@ internal class ConsolePanel(
         revision++
         root.removeCallbacks(reload)
         super.onStop()
+    }
+
+    // Auto can change while this panel is open. Reuse the tile's regular poll
+    // and refresh only when the displayed direction or its lock changes.
+    fun onStreamStatus(client: ConsoleClient, latest: JSONObject) {
+        if (!isShowing || touching || !latest.has("orientation")) return
+        val index = clients.indexOf(client)
+        val state = states.getOrNull(index) ?: return
+        val previous = state.stream
+        if (previous.optString("orientation") != latest.optString("orientation") ||
+            previous.optString("effectiveOrientation") != latest.optString("effectiveOrientation") ||
+            previous.orientationLocked() != latest.orientationLocked()) {
+            states = states.toMutableList().apply { this[index] = state.copy(stream = latest) }
+            if (page == 2) render()
+        }
     }
 
     // Read the intersection from all cameras on their own action queues. A late
@@ -297,8 +313,10 @@ internal class ConsolePanel(
     private val cameras get() = states.map { it.camera }
     private val directors get() = states.map { it.director }
     private val formats get() = states.map { it.stream }
-    private val busy get() = formats.any { it.optBoolean("starting") || it.optBoolean("stopping") || it.optBoolean("recording") }
-    private val idle get() = !busy && formats.none { it.optBoolean("streaming") }
+    private fun JSONObject.recordingOrSwitching() = optBoolean("starting") || optBoolean("stopping") || optBoolean("recording")
+    private fun JSONObject.orientationLocked() = recordingOrSwitching() || optBoolean("streaming")
+    private val busy get() = formats.any { it.recordingOrSwitching() }
+    private val idle get() = formats.none { it.orientationLocked() }
 
     private fun lens() {
         val cam = cameras.singleOrNull() ?: return
@@ -395,7 +413,29 @@ internal class ConsolePanel(
         dial(title,"stream",key,ConsoleScale(1,maximum),options)
     }
 
+    private fun captureOrientation() {
+        val modes = ShootingOrientation.entries.map { it.key }
+        if (cameras.any { it.optString("orientation") !in modes }) return
+        fun name(value: Any) = when (ShootingOrientation.parse(value.toString())) {
+            ShootingOrientation.LANDSCAPE -> tr("横屏", "Landscape")
+            ShootingOrientation.PORTRAIT -> tr("竖屏", "Portrait")
+            ShootingOrientation.AUTO -> tr("自动", "Auto")
+            null -> unknown
+        }
+        val selected = current("orientation")
+        val mode = selected?.let(::name) ?: unknown
+        val effective = current("effectiveOrientation")
+        subtitle(tr("拍摄方向", "Capture orientation"),
+            if (selected == "auto") mode + " · " + (effective?.let(::name) ?: unknown) else mode)
+        if (idle) {
+            strip(modes, selected, ::name) { send("camera", "orientation", it) }
+        } else if (!busy) {
+            hint(tr("停止推流或录制后可更改方向", "Stop streaming or recording to change orientation."))
+        }
+    }
+
     private fun video() {
+        captureOrientation()
         if (busy) {
             hint(tr("录制或保存中，停止后可调整视频参数","Stop recording and finish saving to change video settings"))
             return
@@ -408,7 +448,12 @@ internal class ConsolePanel(
             val names = sizes.mapIndexed { index, rows ->
                 rows.filter { formats[index].optInt("fps") in it.items("fps") }.map { it.getString("resolution") }
             }.reduce { a,b -> a.filter { it in b } }
-            choices(tr("分辨率","Resolution"),"stream","resolution",names) { it.toString().replace('x','×') }
+            // Keep the landscape format ID on the wire, including in portrait mode.
+            val portrait = current("effectiveOrientation") == "portrait"
+            choices(tr("分辨率","Resolution"),"stream","resolution",names) {
+                val size = it.toString()
+                (if (portrait) transposeSize(size) else size).replace('x','×')
+            }
         }
         choices(tr("帧率","Frame rate"),"stream","fps",rates) { "$it fps" }
         dial("GOP","stream","gop",ConsoleScale(1,120),listOf(1,5,10,15,30,60,120))

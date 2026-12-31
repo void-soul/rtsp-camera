@@ -23,6 +23,7 @@ A cross-platform native RTSP camera streaming app that turns your phone into a h
 | Feature | Android | iOS |
 |---------|---------|-----|
 | Resolution | 4K / 1080p / 720p | 4K / 1080p / 720p |
+| Capture orientation | Landscape (default), Auto, Portrait | Landscape (default), Auto, Portrait |
 | Frame rate | Normal camera and encoder rates for the selected size | Up to device max |
 | Manual zoom | Lens-dependent range | Lens-dependent range |
 | Exposure bias | −3 to +3 EV | −3 to +3 EV |
@@ -126,15 +127,27 @@ xcodebuild -project ios/RTSPCamera.xcodeproj \
 2. Tap the start button — the RTSP URL appears in the top bar
 3. Open the displayed URL in your player. The iOS default is `rtsp://<phone-ip>:9527/live`.
 
+### Capture orientation
+
+Before starting, choose **Settings → Capture orientation** on Android or **More → Capture orientation** on iOS. In the multi-camera console, open **Settings → Video** for one camera or **Adjust all → Video** for a group. Each camera saves its own setting.
+
+- **Landscape** is the default. **Portrait** swaps the output width and height. For example, 1080p portrait produces 1080 × 1920 pixels.
+- **Auto** follows the camera phone's orientation while idle. Brief movements and laying the phone flat leave the last stable orientation in effect. Check the preview before starting.
+- Starting the RTSP server or recording an MP4 locks the direction until you stop. The lock stays in effect while the server waits for players. With Auto selected, the camera resumes following the phone after you stop.
+
+The main stream, RTSP preview and MP4 encode the selected orientation into the pixels. The local viewfinder and console thumbnails preserve image proportions. Use the decoded frame dimensions in players and fit the image to the available space. The [HTTP API](API.md#拍摄方向) reports the actual output dimensions separately from the format ID.
+
+Hardware limits vary by device, resolution, frame rate and codec. On Android, use SDR for portrait and for Auto when the phone is in reverse landscape. HLG requires the standard landscape orientation.
+
 ### iOS preview stream and horizon level
 
 On iOS 17.4 or later, starting the server also makes `rtsp://<phone-ip>:9527/preview` available. Use **Network Settings** before starting to change either path or turn the preview stream off. While streaming, open the same panel to copy the two URLs and check whether the preview player is connected. Both paths use the same network interface and RTSP port.
 
-The original stream keeps its configured encoder and audio settings. The preview is video only, preserves the aspect ratio at up to 640 pixels wide, and targets 15 fps and 1 Mbps. It uses H.264 for SDR and HEVC Main 10 for HLG. The second hardware encoder starts on preview PLAY and is released on disconnect. Each path negotiates TCP or UDP separately. UDP video uses ports 50000–50001 for the original stream and 50004–50005 for the preview.
+The original stream keeps its configured encoder and audio settings. The preview is video only, preserves the aspect ratio with a long edge of up to 640 pixels, and targets 15 fps and 1 Mbps. It uses H.264 for SDR and HEVC Main 10 for HLG. The second hardware encoder starts on preview PLAY and is released on disconnect. Each path negotiates TCP or UDP separately. UDP video uses ports 50000–50001 for the original stream and 50004–50005 for the preview.
 
 If iOS reports serious heat, the camera is under high pressure, memory is low, or capture is persistently slow, the app closes the preview first. The preview path returns 503 until conditions have been stable for 15 seconds. Reconnect the preview player after recovery. Critical heat stops both streams.
 
-The **Horizon level** switch in **More → Display** controls the phone display only. The line turns green within 0.5° of level and hides when pointing nearly straight up or down. Hiding the local viewfinder also stops motion sampling. Neither stream includes the overlay.
+The **Horizon level** switch in **More → Display** controls the phone display only. The line turns green within 0.5° of level and hides when pointing nearly straight up or down. Auto orientation can still use motion readings while the local viewfinder is hidden. Neither stream includes the overlay.
 
 ### Android controls and diagnostics
 
@@ -146,7 +159,7 @@ The **Horizon level** switch in **More → Display** controls the phone display 
 | Image → HDR / Low light | HLG requires compatible camera output and a hardware HEVC Main 10 encoder. Low-light boost requires camera support, automatic exposure and SDR at 30 FPS or below. The level guide is a phone overlay only. |
 | Adaptive bitrate | More than 5% loss reduces the target by 25%, down to 20% of the setting. 15 seconds of clean reports raise it by 10%. Reports are read over UDP and TCP. |
 | Network | Select the listening interface or all IPv4 addresses, port and paths. Open the address list during streaming to copy a full URL. |
-| Optional preview stream | Android 10+ SDR. Enable before starting and use `/live` and `/preview` on the same RTSP port. A GPU relay shares one camera input. Preview PLAY starts a video-only H.264 hardware encoder up to 640 pixels wide, 15 FPS and 1 Mbps. Disconnect releases it. Heat, memory pressure or sustained slow capture suspend preview first. The local preview switch is independent. |
+| Optional preview stream | Android 10+ SDR. Enable before starting and use `/live` and `/preview` on the same RTSP port. A GPU relay shares one camera input. Preview PLAY starts a video-only H.264 hardware encoder with a long edge of up to 640 pixels, 15 FPS and 1 Mbps. Disconnect releases it. Heat, memory pressure and sustained slow capture suspend preview first. The local preview switch is independent. |
 | Thermal protection (Android 10+) | At severe heat with the frame rate below 90%, the target drops to 75% after 10 seconds and 50% after 45 seconds. Every 30 stable seconds restores 25 points. Streaming stops at the emergency level, where Android closes the camera. |
 | HUD | Performance shows battery temperature in °C from the latest Android battery broadcast alongside the system thermal state. The temperature may lag the battery sensor or show as unavailable. Thermal protection uses the system state and frame rate. Drop Q/TX counts queue discards and write failures separately. Gap estimates missing frames from encoder timestamps. P marks an active preview player. A heat cap is a percentage of the configured bitrate, independent of network adaptation. RTP is the video RTP rate. TX is capture to local socket write. Loss is shown once a receiver report arrives. |
 | Warnings | Heat, low frame rate, low memory, battery saver, and battery at or below 20% while not charging. |

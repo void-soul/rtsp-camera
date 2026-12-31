@@ -1,5 +1,22 @@
 import SwiftUI
 
+private extension Dictionary where Key == String, Value == Any {
+    var outputDimensions: String {
+        guard let width = self["outputWidth"] as? Int, width > 0,
+              let height = self["outputHeight"] as? Int, height > 0 else {
+            return string("resolution").replacingOccurrences(of: "x", with: "×")
+        }
+        return "\(width)×\(height)"
+    }
+    var displaySize: String { outputDimensions.replacingOccurrences(of: "3840×2160", with: "4K") }
+}
+
+// The API always expects landscape format IDs. Only transpose their labels.
+private func sizeLabel(_ format: String, portrait: Bool) -> String {
+    let parts = format.split(separator: "x")
+    return portrait ? parts.reversed().joined(separator: "×") : parts.joined(separator: "×")
+}
+
 struct CameraRolePicker: View {
     @AppStorage("cameraRole") private var role = ""
     var body: some View {
@@ -340,7 +357,7 @@ private struct CameraTile: View {
         if !peer.rtsp && s.flag("recording") {
             return String(format: "%.1f fps   %.1f Mb/s   Δ%.0f", d.number("actualFps"), d.number("mbps"), d.number("gaps"))
         }
-        return f.string("resolution").replacingOccurrences(of: "3840x2160", with: "4K")
+        return f.displaySize
             + String(format: "   %.0f fps   %.0f Mb/s", f.number("fps"), peer.rtsp ? f.number("bitrate") : movieRate)
     }
     private var space: String {
@@ -356,7 +373,9 @@ private struct CameraTile: View {
             ZStack {
                 Color.black
                 if !noPreview, let image = peer.frame {
+                    // The JPEG carries the final orientation and its own aspect ratio.
                     Image(uiImage: image).resizable().scaledToFit()
+                        .frame(width: size.size.width, height: size.size.height)
                 }
                 Color.clear.contentShape(Rectangle()).onTapGesture { model.expanded = expanded ? nil : peer.id }
                     .gesture(DragGesture(minimumDistance: 36).onEnded { value in
@@ -472,7 +491,8 @@ private struct CameraTile: View {
         Menu {
             ForEach(0..<3) { i in
                 Button { peer.quality = i } label: {
-                    let names = [consoleText("关闭取景", "Off"), "320 × 180", "640 × 360"]
+                    let names = [consoleText("关闭取景", "Off"), consoleText("低 · 320 px", "Low · 320 px"),
+                                 consoleText("高 · 640 px", "High · 640 px")]
                     if peer.quality == i { Label(names[i], systemImage: "checkmark") } else { Text(names[i]) }
                 }.disabled(model.controlOnly)
             }
@@ -518,7 +538,8 @@ private struct CameraTile: View {
             ParamMenu(title: "RES", options: formats.filter {
                 ($0["fps"] as? [Int] ?? []).contains(f["fps"] as? Int ?? 0)
             }.map { $0.string("resolution") }, selection: .constant(size),
-                      buttonLabel: { $0 == "3840x2160" ? "4K" : $0 }) { value in
+                      optionLabel: { sizeLabel($0, portrait: f.string("effectiveOrientation") == "portrait") },
+                      buttonLabel: { _ in f.displaySize }) { value in
                 model.run([peer], path: "stream", payload: ["resolution": value])
             }
             VerticalDivider()
@@ -553,8 +574,7 @@ private struct LensStrip: View {
     }
     private var buttons: some View {
         HStack(spacing: 0) {
-            ControlButton(label: consoleText("参数", "Settings"), value: peer.format.string("resolution")
-                .replacingOccurrences(of: "3840x2160", with: "4K"), action: settings)
+            ControlButton(label: consoleText("参数", "Settings"), value: peer.format.displaySize, action: settings)
             VerticalDivider()
             ControlButton(label: L.tr("h_zoom"), value: camera["zoom"] == nil ? "—" :
                             String(format: "%.2f×", camera.number("zoom"))) {
@@ -664,7 +684,7 @@ private struct CameraDetails: View {
                 }.onAppear { alias = peer.alias }
             }
             if !peer.problem.isEmpty { Text(peer.problem).foregroundColor(.orange) }
-            Text("\(peer.format.string("resolution"))   \(peer.format["fps"] as? Int ?? 0) fps   GOP \(peer.format["gop"] as? Int ?? 0)")
+            Text("\(peer.format.outputDimensions)   \(peer.format["fps"] as? Int ?? 0) fps   GOP \(peer.format["gop"] as? Int ?? 0)")
             if peer.problem.isEmpty {
                 Label(peer.lensTitle, systemImage: "camera.aperture")
                 Label(peer.powerLabel, systemImage: peer.powerIcon)
@@ -981,6 +1001,24 @@ private struct CameraAdjustments: View {
         }
     }
 
+    @ViewBuilder private var captureOrientation: some View {
+        let modes = CaptureOrientation.allCases.map(\.rawValue)
+        if peers.allSatisfy({ modes.contains($0.lens.string("orientation")) }) {
+            choose(L.tr("capture_orientation"), "camera", "orientation", modes,
+                   labels: CaptureOrientation.allCases.map(\.title)).disabled(running)
+            if peers.allSatisfy({ $0.lens.string("orientation") == "auto" }) {
+                let directions = Set(peers.map { $0.lens.string("effectiveOrientation") })
+                let active = directions.count == 1 ? directions.first ?? "" : ""
+                let direction = CaptureOrientation(rawValue: active)?.title ?? mixed
+                Text(consoleText("当前方向  ", "Current orientation  ") + direction)
+                    .foregroundColor(.secondary).font(.footnote)
+            }
+            if running {
+                Text(consoleText("停止推流或录制后可更改方向", "Stop streaming or recording to change orientation."))
+                    .foregroundColor(.secondary).font(.footnote)
+            }
+        }
+    }
     private func formats(_ p: ConsolePeer) -> [ConsoleJSON] { p.format["formats"] as? [ConsoleJSON] ?? [] }
     @ViewBuilder private var format: some View {
         let sizes = common { p in
@@ -990,7 +1028,10 @@ private struct CameraAdjustments: View {
         let rates = common { p in
             formats(p).first { $0.string("resolution") == p.format.string("resolution") }?["fps"] as? [Int] ?? []
         }
-        choose(consoleText("分辨率", "Resolution"), "stream", "resolution", sizes).disabled(running)
+        let portrait = peers.allSatisfy { $0.lens.string("effectiveOrientation") == "portrait" }
+        captureOrientation
+        choose(consoleText("分辨率", "Resolution"), "stream", "resolution", sizes,
+               labels: sizes.map { sizeLabel($0, portrait: portrait) }).disabled(running)
         choose(consoleText("帧率", "Frame rate"), "stream", "fps", rates)
         dial("GOP", "stream", "gop", 1...120, presets: [1, 5, 10, 15, 30, 60, 120])
         bitrate(local: !peer.rtsp)

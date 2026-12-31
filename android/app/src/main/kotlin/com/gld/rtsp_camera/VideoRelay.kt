@@ -15,28 +15,49 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
 
-/**
- * SurfaceTexture includes the camera's sensor transform. Unlike SurfaceView,
- * an EGL encoder window doesn't compensate for the landscape display rotation.
- * Compose the missing quarter-turn in normalized UVs, keeping the producer's
- * crop, vertical flip and any mirroring. Leave already-aligned buffers alone.
- */
-internal fun alignCameraTexture(matrix: FloatArray, targetRotation: Int) {
-    if (targetRotation != Surface.ROTATION_90 && targetRotation != Surface.ROTATION_270) return
-    if (abs(matrix[0]) >= abs(matrix[1])) return
+internal data class VideoSize(val width: Int, val height: Int) {
+    fun rotated(degrees: Int) = if (degrees % 180 == 0) this else VideoSize(height, width)
 
-    // Column-major M * (v, 1-u) or M * (1-v, u). Only the UV rows are sampled.
+    fun oriented(portrait: Boolean) =
+        if ((width < height) == portrait) this else VideoSize(height, width)
+
+    /** Limit the long edge in either orientation. Both dimensions must be even for YUV 4:2:0. */
+    fun scaled(limit: Int): VideoSize {
+        val edge = maxOf(width, height)
+        val size = minOf(edge, limit)
+        return VideoSize((width * size / edge) and -2, (height * size / edge) and -2)
+    }
+}
+
+/**
+ * A camera SurfaceTexture normally includes the sensor's quarter-turn into the
+ * phone's natural portrait orientation. In that case only undo the target display
+ * rotation. For raw buffers, use CameraX's full sensor-to-target rotation.
+ * Compose in normalized UVs so producer crop, vertical flip and mirror survive.
+ */
+internal fun alignCameraTexture(matrix: FloatArray, targetRotation: Int, sensorDegrees: Int) {
+    val degrees = if (abs(matrix[0]) < abs(matrix[1])) (360 - targetRotation * 90) % 360 else sensorDegrees
+    if (degrees == 0) return
+    // Column-major M * rotation about (0.5, 0.5). Only the UV rows are sampled.
     for (row in 0..1) {
         val x = matrix[row]
         val y = matrix[4 + row]
-        if (targetRotation == Surface.ROTATION_90) {
-            matrix[row] = -y
-            matrix[4 + row] = x
-            matrix[12 + row] += y
-        } else {
-            matrix[row] = y
-            matrix[4 + row] = -x
-            matrix[12 + row] += x
+        when (degrees) {
+            90 -> {
+                matrix[row] = y
+                matrix[4 + row] = -x
+                matrix[12 + row] += x
+            }
+            180 -> {
+                matrix[row] = -x
+                matrix[4 + row] = -y
+                matrix[12 + row] += x + y
+            }
+            270 -> {
+                matrix[row] = -y
+                matrix[4 + row] = x
+                matrix[12 + row] += y
+            }
         }
     }
 }
@@ -47,7 +68,7 @@ internal fun alignCameraTexture(matrix: FloatArray, targetRotation: Int) {
  * resources live on one thread. SurfaceTexture coalesces frames under backpressure.
  */
 internal class VideoRelay(
-    val primary: Surface, private val width: Int, private val height: Int,
+    val primary: Surface, private val inputSize: VideoSize, private val outputSize: VideoSize,
     private val needsMainInput: () -> Boolean, private val onError: () -> Unit
 ) {
     private val thread = HandlerThread("CameraRelay", android.os.Process.THREAD_PRIORITY_DISPLAY).apply { start() }
@@ -62,6 +83,7 @@ internal class VideoRelay(
     private var program = 0
     private var transform = 0
     private var targetRotation = Surface.ROTATION_0
+    private var sensorDegrees = 0
     private val matrix = FloatArray(16)
     private val quad = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder()).asFloatBuffer()
         .apply { put(floatArrayOf(-1f,-1f, 1f,-1f, -1f,1f, 1f,1f)).rewind() }
@@ -72,10 +94,11 @@ internal class VideoRelay(
 
     class Output(val surface: Surface, val width: Int, val height: Int, val onError: () -> Unit)
 
-    fun attach(rotation: Int, ready: (Surface?) -> Unit) {
+    fun attach(rotation: Int, sensorRotation: Int, ready: (Surface?) -> Unit) {
         worker.post {
             try {
                 targetRotation = rotation
+                sensorDegrees = sensorRotation
                 if (input == null && !closed && !failed) create()
             } catch (e: Exception) {
                 Log.e("VideoRelay", "Cannot initialize video outputs", e)
@@ -131,7 +154,7 @@ internal class VideoRelay(
         glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
         val source = SurfaceTexture(names[0])
         texture = source
-        source.setDefaultBufferSize(width,height)
+        source.setDefaultBufferSize(inputSize.width, inputSize.height)
         input = Surface(source)
         source.setOnFrameAvailableListener({ frame ->
             if (!closed && !failed) try {
@@ -178,11 +201,11 @@ internal class VideoRelay(
         val sub = secondary?.takeIf { time + 2_000_000L >= nextPreview }
         if (!main && sub == null) return
         frame.getTransformMatrix(matrix)
-        alignCameraTexture(matrix, targetRotation)
+        alignCameraTexture(matrix, targetRotation, sensorDegrees)
         glUniformMatrix4fv(transform, 1, false, matrix, 0)
         // After warmup only a main PLAY or a recording needs a full-size encode.
         // Removing the preview must not restart it during the rebind grace period.
-        if (main) draw(output, width, height, time)
+        if (main) draw(output, outputSize.width, outputSize.height, time)
         if (sub == null) return
         nextPreview = time + 1_000_000_000L / 15
         try {

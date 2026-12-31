@@ -6,6 +6,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.BatteryManager
 import android.os.Bundle
 import android.util.Log
@@ -118,6 +123,20 @@ class MainActivity : AppCompatActivity() {
         initViews()
         eventHandlers.setupCallbacks()
         eventHandlers.setupListeners()
+        val orientation = cameraManager.orientation
+        settingsManager.portraitOutput = orientation.portrait
+        orientation.onChange = { changed ->
+            updateOrientationSensor()
+            if (changed) {
+                settingsManager.portraitOutput = orientation.portrait
+                requestedOrientation = orientation.screenOrientation
+                cameraManager.updatePreviewRotation()
+                uiController.updateResolutionLabel()
+                uiController.applyAutoProfile()
+            }
+        }
+        requestedOrientation = orientation.screenOrientation
+        uiController.layoutCameraControls()
         uiController.setFullScreen()
         requestPermissions()
     }
@@ -127,8 +146,45 @@ class MainActivity : AppCompatActivity() {
         out.putString(STATE_LANGUAGE, currentLanguage ?: settingsManager.language)
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::uiController.isInitialized) {
+            uiController.layoutCameraControls()
+            uiController.setFullScreen()
+        }
+    }
+
+    private val sensors by lazy { getSystemService(SensorManager::class.java) }
+    private var resumed = false
+    private var sampling = false
+    private val gravityListener = object : SensorEventListener {
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+        override fun onSensorChanged(event: SensorEvent) {
+            if (sampling && !cameraManager.changingLens)
+                cameraManager.orientation.sample(event.values[0], event.values[1], event.timestamp)
+        }
+    }
+
+    // Fixed mounts and running sessions do not need orientation sensor updates.
+    private fun updateOrientationSensor() {
+        val orientation = cameraManager.orientation
+        val needed = resumed && orientation.followsGravity
+        if (needed == sampling) return
+        orientation.resetSample()
+        if (needed) {
+            val sensor = sensors.getDefaultSensor(Sensor.TYPE_GRAVITY)
+                ?: sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
+            sampling = sensors.registerListener(gravityListener, sensor, SensorManager.SENSOR_DELAY_UI)
+        } else {
+            sensors.unregisterListener(gravityListener)
+            sampling = false
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        resumed = true
+        updateOrientationSensor()
         if (currentLanguage != settingsManager.language) {
             currentLanguage = settingsManager.language
         }
@@ -192,7 +248,7 @@ class MainActivity : AppCompatActivity() {
             if (hasWindowFocus() && SyncService.takeStartNotice()) {
                 Toast.makeText(this@MainActivity, tr(
                     "同网设备可取景、查看温度和容量、控制推流和录制。请使用可信网络。",
-                    "Devices on this LAN can view camera and storage status, stream and record. Use a trusted network."
+                    "Use a trusted LAN. Devices can view status and video, stream and record."
                 ), Toast.LENGTH_LONG).show()
             }
             if (isOnScreen && !streamManager.isStreaming()) cameraManager.refreshFinder()
@@ -209,6 +265,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        resumed = false
+        updateOrientationSensor()
         cameraManager.flushControls()
         stopPerfMonitor()
         uiController.monitorSpace(false)
@@ -271,7 +329,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.btnRtspUrlLayout).setOnClickListener {
             if (settingsManager.recordToDisk) uiController.showOutput(it) else uiController.showAddresses()
         }
-        uiController.tvResolution.text = settingsManager.resolution
+        uiController.updateResolutionLabel()
         uiController.updatePreviewState()
         uiController.updateRtspAddress()
         uiController.updateTransportLabel(null)

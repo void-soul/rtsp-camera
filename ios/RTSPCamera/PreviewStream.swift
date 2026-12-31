@@ -62,8 +62,7 @@ final class PreviewPipeline {
     private func process(_ source: CVPixelBuffer, pts: Int64) -> Bool {
         if transfer == nil {
             let w = CVPixelBufferGetWidth(source), h = CVPixelBufferGetHeight(source)
-            let width = min(w, 640)
-            let height = max(2, Int((Double(h * width) / Double(w * 2)).rounded()) * 2)
+            let (width, height) = PreviewStream.dimensions(width: w, height: h)
             let format = hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
                              : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             let attributes: [CFString: Any] = [
@@ -79,8 +78,11 @@ final class PreviewPipeline {
         var destination: CVPixelBuffer?
         let status = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, limit, &destination)
         if status == kCVReturnWouldExceedAllocationThreshold { return true }
-        guard status == kCVReturnSuccess, let destination,
-              VTPixelTransferSessionTransferImage(transfer, from: source, to: destination) == noErr else { return false }
+        guard status == kCVReturnSuccess, let destination else { return false }
+        // Never stretch a queued frame from another format to fit this PLAY.
+        guard CVPixelBufferGetWidth(source) * CVPixelBufferGetHeight(destination) ==
+              CVPixelBufferGetHeight(source) * CVPixelBufferGetWidth(destination) else { return true }
+        guard VTPixelTransferSessionTransferImage(transfer, from: source, to: destination) == noErr else { return false }
         encoder.encode(pixelBuffer: destination, timestampUs: pts)
         return true
     }
@@ -99,6 +101,14 @@ final class PreviewPipeline {
 /// Control and telemetry run on main. The camera queue only takes a snapshot
 /// of the current input closure and never waits for a player or encoder.
 final class PreviewStream {
+    // Both supported aspect ratios (16:9, 4:3) produce exact, even NV12
+    // dimensions at 640 pixels on the long edge, in either orientation.
+    static func dimensions(width: Int, height: Int) -> (width: Int, height: Int) {
+        let edge = max(width, height)
+        let target = min(640, edge)
+        return (width * target / edge, height * target / edge)
+    }
+
     private let lock = NSLock()
     private var input: ((CVPixelBuffer, Int64) -> Void)?
     private var teardown: (() -> Void)?

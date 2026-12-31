@@ -12,6 +12,18 @@ struct CameraPreviewView: UIViewRepresentable {
     final class PreviewView: UIView {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard let connection = previewLayer.connection, connection.isVideoOrientationSupported else { return }
+            let orientation = connection.videoOrientation
+            let portrait = orientation == .portrait || orientation == .portraitUpsideDown
+            // If the OS keeps the window in the other orientation, show the
+            // full image instead of zooming into a narrow strip of it.
+            let fill = portrait == (bounds.height > bounds.width)
+            let gravity: AVLayerVideoGravity = fill ? .resizeAspectFill : .resizeAspect
+            if previewLayer.videoGravity != gravity { previewLayer.videoGravity = gravity }
+        }
     }
 
     func makeUIView(context: Context) -> PreviewView {
@@ -25,9 +37,10 @@ struct CameraPreviewView: UIViewRepresentable {
     func updateUIView(_ view: PreviewView, context: Context) {
         guard let connection = view.previewLayer.connection else { return }
         if connection.isEnabled != enabled { connection.isEnabled = enabled }
-        if connection.isVideoOrientationSupported,
-           connection.videoOrientation != .landscapeRight {
-            connection.videoOrientation = .landscapeRight
+        let direction = camera.framing.direction.captureOrientation
+        if connection.isVideoOrientationSupported, connection.videoOrientation != direction {
+            connection.videoOrientation = direction
+            view.setNeedsLayout()
         }
     }
 }
@@ -269,9 +282,11 @@ struct ContentView: View {
     private var resolutionOptions: [ResolutionEntry] {
         cameraManager.cameraCaps.resolvedResolutions
     }
-    private var resolutionDisplayOptions: [String] {
-        let s = SettingsManager.shared
-        return resolutionOptions.map { s.resolutionDisplayLabel(for: $0) }
+
+    private func resolutionLabel(_ key: String, expanded: Bool) -> String {
+        guard let entry = resolutionOptions.first(where: { $0.resolutionKey == key }) else { return key }
+        return SettingsManager.shared.resolutionDisplayLabel(for: entry, direction: cameraManager.framing.direction,
+                                                            expanded: expanded)
     }
 
     // Only offer presets the selected lens can apply.
@@ -304,11 +319,26 @@ struct ContentView: View {
     private let performanceWidth: CGFloat = 220
 
     var body: some View {
+        GeometryReader { bounds in
+            cameraView(portrait: bounds.size.height > bounds.size.width)
+        }
+        .onAppear {
+            CameraInterface.update(cameraManager.framing)
+            cameraManager.setCameraForeground(scenePhase == .active)
+        }
+        .onChange(of: cameraManager.framing.mode) { _ in CameraInterface.update(cameraManager.framing) }
+        .onChange(of: cameraManager.framing.automatic) { _ in CameraInterface.update(cameraManager.framing) }
+        .onDisappear {
+            cameraManager.setCameraForeground(false)
+            CameraInterface.update()
+        }
+    }
+
+    private func cameraView(portrait: Bool) -> some View {
         ZStack {
             // Keep the preview attached so toggling visibility does not rebuild
             // the capture graph and interrupt the encoder's frame delivery.
             CameraPreviewView(camera: cameraManager, enabled: visiblePreview)
-                .rotationEffect(.degrees(cameraManager.rotated180 ? 180 : 0))
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
             if !visiblePreview { Color.black.ignoresSafeArea() }
@@ -319,10 +349,10 @@ struct ContentView: View {
                 cameraStatusView
             } else if !visiblePreview {
                 centerStatusView
-                    .padding(.leading, showsPerformance ? performanceWidth + 16 : 0)
-                    .padding(.trailing, showsPerformance ? 96 : 0)
+                    .padding(.leading, showsPerformance && !portrait ? performanceWidth + 16 : 0)
+                    .padding(.trailing, showsPerformance || portrait ? 88 : 0)
             } else if horizonEnabled && scenePhase == .active {
-                HorizonLevel()
+                HorizonLevel(sensor: cameraManager.motion, portrait: portrait)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
@@ -330,12 +360,12 @@ struct ContentView: View {
             // Layer 3-6: UI overlay
             if isUiVisible {
                 VStack(spacing: 0) {
-                    topBar
+                    topBar(portrait: portrait)
                     Spacer()
                     if activeControl != nil {
                         rulerSlider
                     }
-                    bottomBar
+                    bottomBar(portrait: portrait)
                 }
                 .id(uiLangId)
             }
@@ -371,7 +401,7 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity)
                 }
             }
-            .padding(.top, 52)
+            .padding(.top, portrait ? 92 : 52)
             .padding(.horizontal, 8)
             .allowsHitTesting(false)
         }
@@ -389,7 +419,7 @@ struct ContentView: View {
         }
         .overlay {
             if showNetworkDialog {
-                networkDialogOverlay
+                networkDialogOverlay(portrait: portrait)
             }
         }
         .overlay {
@@ -476,6 +506,7 @@ struct ContentView: View {
             get: { streamManager.movieResult != nil }, set: { if !$0 { streamManager.movieResult = nil } }
         )) { Button("OK") { streamManager.movieResult = nil } }
         .onChange(of: scenePhase) { phase in
+            cameraManager.setCameraForeground(phase == .active)
             if phase == .active {
                 isUiVisible = true
                 startCameraService()
@@ -668,26 +699,14 @@ struct ContentView: View {
 
     // MARK: - Top Bar
 
-    private var topBar: some View {
+    private var parameterBar: some View {
         HStack(spacing: 0) {
-            // Left: inline parameter labels
             ParamMenu(title: "RES",
                       options: resolutionOptions.map { $0.resolutionKey },
                       selection: $resolution,
                       disabled: streamManager.recording || cameraManager.hdr || streamManager.isClientConnected || streamManager.previewPlaying || streamManager.isStopping || cameraManager.changingLens,
-                      optionLabel: { key in
-                          let s = SettingsManager.shared
-                          if let entry = resolutionOptions.first(where: { $0.resolutionKey == key }) {
-                              return s.resolutionDisplayLabel(for: entry)
-                          }
-                          return key
-                      },
-                      buttonLabel: { key in
-                          if let entry = resolutionOptions.first(where: { $0.resolutionKey == key }) {
-                              return entry.label
-                          }
-                          return key
-                      }) { val in
+                      optionLabel: { resolutionLabel($0, expanded: true) },
+                      buttonLabel: { resolutionLabel($0, expanded: false) }) { val in
                 SettingsManager.shared.resolution = val
                 streamManager.applyCaptureSettings()
                 syncRecommendation()
@@ -734,9 +753,13 @@ struct ContentView: View {
                 useManualSettings()
                 SettingsManager.shared.videoCodec = val.lowercased()
             })
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.7)
+    }
 
-            Spacer(minLength: 8)
-
+    private var cameraActions: some View {
+        HStack(spacing: 0) {
             if recordToDisk {
                 Menu { outputChoices } label: { movieBadge }
                     .disabled(streamManager.isServerRunning || streamManager.isStopping)
@@ -769,6 +792,23 @@ struct ContentView: View {
                 moreMenu
             }
             .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    private func topBar(portrait: Bool) -> some View {
+        Group {
+            if portrait {
+                VStack(spacing: 6) {
+                    cameraActions
+                    parameterBar
+                }
+            } else {
+                HStack(spacing: 8) {
+                    parameterBar
+                    Spacer(minLength: 0)
+                    cameraActions
+                }
+            }
         }
         .padding(.horizontal, 10)
         .padding(.top, 6)
@@ -888,6 +928,20 @@ struct ContentView: View {
                 Label(L.tr("disk_output") + (recordToDisk ? " · MP4" : " · RTSP"), systemImage: "arrow.up.forward.app")
             }.disabled(streamManager.isServerRunning || streamManager.isStopping)
             Menu {
+                Picker(L.tr("capture_orientation"), selection: Binding(
+                    get: { cameraManager.framing.mode }, set: cameraManager.setOrientation
+                )) {
+                    ForEach(CaptureOrientation.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+            } label: {
+                let framing = cameraManager.framing
+                let title = framing.mode == .auto ? framing.mode.title + " · " + framing.direction.orientation.title : framing.mode.title
+                Label(L.tr("capture_orientation") + " · " + title, systemImage: "rectangle.portrait.rotate")
+            }
+            .disabled(streamManager.isServerRunning || streamManager.isStopping || cameraManager.changingLens)
+            Menu {
                 Toggle(L.tr("h_horizon"), isOn: $horizonEnabled)
                 Toggle(L.tr("rotate_180"), isOn: Binding(
                     get: { cameraManager.rotated180 }, set: cameraManager.setRotated180))
@@ -946,7 +1000,7 @@ struct ContentView: View {
 
     // MARK: - Bottom Bar
 
-    private var bottomBar: some View {
+    private var lensControls: some View {
         HStack(spacing: 0) {
             ControlButton(label: L.tr("h_zoom"), value: String(format: "%.1fx", cameraManager.zoomFactor),
                           isActive: activeControl == "zoom") {
@@ -964,6 +1018,11 @@ struct ContentView: View {
             }
             .disabled(!cameraManager.cameraCaps.manualFocus)
             whiteBalanceMenu
+        }
+    }
+
+    private var captureControls: some View {
+        HStack(spacing: 0) {
             ControlButton(label: L.tr("bar_stabilize"),
                           value: L.tr(cameraManager.isOISEnabled && cameraManager.cameraCaps.stabilization ? "control_on" : "control_off")) {
                 let enable = !cameraManager.isOISEnabled
@@ -982,7 +1041,23 @@ struct ContentView: View {
             }
             .accessibilityHint(L.tr("d_rate"))
         }
-        .frame(height: 48)
+    }
+
+    private func bottomBar(portrait: Bool) -> some View {
+        Group {
+            if portrait {
+                VStack(spacing: 0) {
+                    lensControls
+                    captureControls
+                }
+            } else {
+                HStack(spacing: 0) {
+                    lensControls
+                    captureControls
+                }
+            }
+        }
+        .frame(height: portrait ? 92 : 48)
         .padding(.horizontal, 8)
         .padding(.top, 22)
         .padding(.bottom, 8)
@@ -1112,6 +1187,7 @@ struct ContentView: View {
                         helpItem(L.tr("h_flash"),          L.tr("d_flash"))
                         helpItem(L.tr("h_flip"),           L.tr("d_flip"))
                         helpItem(L.tr("h_preview_off"),    L.tr("d_preview_off"))
+                        helpItem(L.tr("capture_orientation"), L.tr("d_orientation"))
                         helpItem(L.tr("h_horizon"),        L.tr("d_horizon"))
                         helpItem(L.tr("h_perf"),           L.tr("d_perf"))
                         helpItem(L.tr("h_network"),        L.tr("d_network"))
@@ -1446,7 +1522,14 @@ struct ContentView: View {
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var networkDialogOverlay: some View {
+    private var streamFields: some View {
+        VStack(alignment: .leading, spacing: 10) { networkFields }
+            .textFieldStyle(.roundedBorder)
+            .textInputAutocapitalization(.never)
+            .disableAutocorrection(true)
+    }
+
+    private func networkDialogOverlay(portrait: Bool) -> some View {
         let running = streamManager.isServerRunning
         return ZStack {
             Color.black.opacity(0.4)
@@ -1463,18 +1546,24 @@ struct ContentView: View {
                             .foregroundColor(streamManager.previewPaused ? .orange : .secondary)
                     }
                 }
-                HStack(alignment: .top, spacing: 14) {
-                    if !running {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 10) { networkFields }
-                                .textFieldStyle(.roundedBorder)
-                                .textInputAutocapitalization(.never)
-                                .disableAutocorrection(true)
+                if portrait {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            if !running {
+                                streamFields
+                                Divider()
+                            }
+                            networkLinks
                         }
-                        .frame(maxWidth: 290)
-                        Divider()
                     }
-                    ScrollView { networkLinks }
+                } else {
+                    HStack(alignment: .top, spacing: 14) {
+                        if !running {
+                            ScrollView { streamFields }.frame(maxWidth: 290)
+                            Divider()
+                        }
+                        ScrollView { networkLinks }
+                    }
                 }
                 HStack {
                     if !running {
@@ -1499,7 +1588,7 @@ struct ContentView: View {
                 }
             }
             .padding(16)
-            .frame(maxWidth: running ? 500 : 744, maxHeight: 350)
+            .frame(maxWidth: running ? 500 : 744, maxHeight: portrait ? 620 : 350)
             .background(Color(white: 0.09), in: RoundedRectangle(cornerRadius: 14))
             .padding(8)
         }

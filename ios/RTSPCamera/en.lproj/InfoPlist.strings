@@ -1,1 +1,2 @@
 "NSLocalNetworkUsageDescription" = "Discover and stream cameras. In camera mode, anyone on this local network can preview video, control streaming and recording, and see battery, thermal state and storage capacity.";
+"NSMotionUsageDescription" = "Use gravity to detect capture orientation and show a horizon level in the camera preview.";

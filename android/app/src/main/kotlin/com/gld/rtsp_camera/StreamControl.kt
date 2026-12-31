@@ -136,7 +136,8 @@ internal class StreamControl(
             }
             "hdr" -> {
                 if (stream.isStreaming()) return CameraReply.busy
-                if (v !is Boolean || (v && !caps.encoderSupports(s.resolution,s.fps,true,true,true))) return CameraReply.unsupported
+                if (v !is Boolean || (v && (camera.orientation.rotation != android.view.Surface.ROTATION_90 ||
+                        !caps.encoderSupports(s.resolution,s.fps,true,true,true)))) return CameraReply.unsupported
                 if (v) s.videoCodec = "h265"
                 s.hdr = v
                 camera.bindCameraUseCases()
@@ -190,10 +191,6 @@ internal class StreamControl(
         return if (stream.recording) CameraReply.accepted else CameraReply.busy
     }
 
-    private fun recordingLimit(size: String, fps: Int, hevc: Boolean) =
-        EncoderTuning.maxRecordingBitrate(size.substringBefore('x').toInt(), size.substringAfter('x').toInt(),
-            fps, hevc, s.hdr)
-
     // CameraX may negotiate another size and the encoder may fall back to AVC.
     // Both endpoints must report the same limit for the actual format.
     private fun currentFormat(active: Boolean): CapabilityState {
@@ -203,7 +200,7 @@ internal class StreamControl(
         val size = if (active && camera.actualVideoWidth > 0)
             "${camera.actualVideoWidth}x${camera.actualVideoHeight}" else s.resolution
         return CapabilityState(camera.selectedLens?.key.orEmpty(), controlsReady, active, size, s.fps, codec,
-            s.hdr, !active && s.autoProfile, stream.recording, recordingLimit(size, s.fps, codec == "h265"))
+            s.hdr, !active && s.autoProfile, stream.recording, s.recordingLimit(size, s.fps, codec == "h265"), camera.orientation.portrait)
     }
 
     fun capabilities(): CameraReply {
@@ -226,6 +223,8 @@ internal class StreamControl(
                 .put("recording", stream.recording && !stream.isStarting()).put("output", if (s.recordToDisk) "file" else "rtsp")
                 .put("starting", stream.isStarting()).put("stopping", stream.finishingMovie)
                 .put("resolution", current.size).put("fps", current.fps)
+                .put("orientation", camera.orientation.mode.key).put("effectiveOrientation", camera.orientation.effective.key)
+                .put("outputWidth", camera.outputWidth).put("outputHeight", camera.outputHeight)
                 .put("bitrate", minOf(s.bitrate, current.maxRecordingBitrate))
                 .put("recordingBitrate", minOf(s.recordingBitrate, current.maxRecordingBitrate))
                 .putBitrates(current.maxRecordingBitrate)
@@ -259,9 +258,9 @@ internal class StreamControl(
             return CameraReply.unsupported
         if (patch.recordingBitrate != null || patch.bitrate != null) {
             val hevc = if (!patch.manual && s.autoProfile && (sizeChanged || fpsChanged))
-                camera.getCameraCaps()?.encoderSupports(size, fps, true, s.hdr, true) == true
+                camera.getCameraCaps()?.encoderSupports(s.encodedSize(size), fps, true, s.hdr, true) == true
             else s.videoCodec == "h265"
-            val limit = recordingLimit(size, fps, hevc)
+            val limit = s.recordingLimit(size, fps, hevc)
             if ((patch.recordingBitrate ?: 0) > limit || (patch.bitrate ?: 0) > minOf(limit, 60))
                 return CameraReply.unsupported
         }

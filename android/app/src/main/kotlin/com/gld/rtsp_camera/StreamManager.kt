@@ -13,6 +13,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import android.view.Surface
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 
@@ -273,8 +274,15 @@ class StreamManager(
             reportError(activity.getString(R.string.overheated))
             return
         }
-        if (cameraManager.getCameraCaps() == null || settingsManager.fps !in cameraManager.rates()) {
-            reportError(activity.getString(R.string.format_invalid))
+        val orientation = cameraManager.orientation
+        if (settingsManager.hdr && orientation.rotation != Surface.ROTATION_90) {
+            reportError(activity.getString(R.string.orientation_unsupported))
+            return
+        }
+        val caps = cameraManager.getCameraCaps()
+        if (caps == null || settingsManager.fps !in cameraManager.rates()) {
+            val rotated = orientation.portrait && caps != null && settingsManager.fps in caps.rates(settingsManager.resolution)
+            reportError(activity.getString(if (rotated) R.string.orientation_unsupported else R.string.format_invalid))
             return
         }
         val bindAddress = if (local) null else settingsManager.bindAddress.ifEmpty { null }
@@ -282,6 +290,15 @@ class StreamManager(
             reportError(activity.getString(R.string.bind_missing, bindAddress))
             return
         }
+        val audioPermission = androidx.core.content.ContextCompat.checkSelfPermission(
+            activity,
+            android.Manifest.permission.RECORD_AUDIO
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (local && settingsManager.audioEnabled && !audioPermission) {
+            reportError(activity.getString(R.string.audio_failed))
+            return
+        }
+        orientation.lock()
         videoProvider.resetStats()
         videoProvider.setConsumerActive(false) // nothing to queue until a client plays
         lastLossPercent = -1.0
@@ -291,21 +308,8 @@ class StreamManager(
         activeCodec = settingsManager.videoCodec
         videoProvider.prepare()
         videoProvider.keyframeRequester = { requestEncoderSyncFrame() }
-        val audioPermission = androidx.core.content.ContextCompat.checkSelfPermission(
-            activity,
-            android.Manifest.permission.RECORD_AUDIO
-        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
         audioActive = settingsManager.audioEnabled && audioPermission
-
-        if (local) {
-            if (settingsManager.audioEnabled && !audioPermission) {
-                cameraManager.isStreaming = false
-                videoProvider.trimPool()
-                reportError(activity.getString(R.string.audio_failed))
-                return
-            }
-            prepareMovie(plan)
-        }
+        if (local) prepareMovie(plan)
         cameraManager.encoderInputEnabled = true
         callback?.onStarting()
         // Bound startup even if a driver never requests a surface or binding never completes.
@@ -381,7 +385,7 @@ class StreamManager(
     }
 
     /** Only pause once CameraX has finished with the last producer for this surface. */
-    fun onInputDetached(surface: android.view.Surface) {
+    fun onInputDetached(surface: Surface) {
         val encoder = videoEncoder ?: return
         if (!cameraManager.encoderInputEnabled && encoder.getInputSurface() === surface) {
             encoder.setInputPaused(true)
@@ -390,7 +394,7 @@ class StreamManager(
 
     /** CameraX can select a different size from the preference. Create the codec only
      * once we have its actual SurfaceRequest, before publishing anything to RTSP. */
-    fun surfaceFor(width: Int, height: Int): android.view.Surface? {
+    fun surfaceFor(width: Int, height: Int): Surface? {
         if (!isStreaming() || !cameraManager.encoderInputEnabled) return null
         val current = videoEncoder
         if (current != null && width == encoderWidth && height == encoderHeight) {
@@ -599,6 +603,7 @@ class StreamManager(
         preview = null
         cameraManager.isStreaming = false
         cameraManager.encoderInputEnabled = false
+        cameraManager.orientation.unlock()
         handler.removeCallbacks(startTimeout)
         handler.removeCallbacks(ticker)
         lastLossPercent = -1.0
