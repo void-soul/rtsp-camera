@@ -13,6 +13,33 @@ import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
+
+/**
+ * SurfaceTexture includes the camera's sensor transform. Unlike SurfaceView,
+ * an EGL encoder window doesn't compensate for the landscape display rotation.
+ * Compose the missing quarter-turn in normalized UVs, keeping the producer's
+ * crop, vertical flip and any mirroring. Leave already-aligned buffers alone.
+ */
+internal fun alignCameraTexture(matrix: FloatArray, targetRotation: Int) {
+    if (targetRotation != Surface.ROTATION_90 && targetRotation != Surface.ROTATION_270) return
+    if (abs(matrix[0]) >= abs(matrix[1])) return
+
+    // Column-major M * (v, 1-u) or M * (1-v, u). Only the UV rows are sampled.
+    for (row in 0..1) {
+        val x = matrix[row]
+        val y = matrix[4 + row]
+        if (targetRotation == Surface.ROTATION_90) {
+            matrix[row] = -y
+            matrix[4 + row] = x
+            matrix[12 + row] += y
+        } else {
+            matrix[row] = y
+            matrix[4 + row] = -x
+            matrix[12 + row] += x
+        }
+    }
+}
 
 /**
  * One SDR camera input, two independently timed codec outputs. CameraX never needs to
@@ -34,6 +61,7 @@ internal class VideoRelay(
     private var texture: SurfaceTexture? = null
     private var program = 0
     private var transform = 0
+    private var targetRotation = Surface.ROTATION_0
     private val matrix = FloatArray(16)
     private val quad = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder()).asFloatBuffer()
         .apply { put(floatArrayOf(-1f,-1f, 1f,-1f, -1f,1f, 1f,1f)).rewind() }
@@ -44,9 +72,10 @@ internal class VideoRelay(
 
     class Output(val surface: Surface, val width: Int, val height: Int, val onError: () -> Unit)
 
-    fun attach(ready: (Surface?) -> Unit) {
+    fun attach(rotation: Int, ready: (Surface?) -> Unit) {
         worker.post {
             try {
+                targetRotation = rotation
                 if (input == null && !closed && !failed) create()
             } catch (e: Exception) {
                 Log.e("VideoRelay", "Cannot initialize video outputs", e)
@@ -149,6 +178,7 @@ internal class VideoRelay(
         val sub = secondary?.takeIf { time + 2_000_000L >= nextPreview }
         if (!main && sub == null) return
         frame.getTransformMatrix(matrix)
+        alignCameraTexture(matrix, targetRotation)
         glUniformMatrix4fv(transform, 1, false, matrix, 0)
         // After warmup only a main PLAY or a recording needs a full-size encode.
         // Removing the preview must not restart it during the rebind grace period.

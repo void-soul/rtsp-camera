@@ -205,7 +205,7 @@ class CameraManager(
         if (surface in users) retired.add(surface) else surface.release()
     }
 
-    private fun attachEncoder(request: SurfaceRequest, generation: Long) {
+    private fun attachEncoder(request: SurfaceRequest, generation: Long, targetRotation: Int) {
         if (generation != binding || !isStreaming || !encoderInputEnabled) {
             request.willNotProvideSurface()
             return
@@ -243,7 +243,7 @@ class CameraManager(
             relay = it
             it.setPreview(remote)
         }
-        active.attach { input ->
+        active.attach(targetRotation) { input ->
             executor.execute {
                 if (generation != binding || !isStreaming || !encoderInputEnabled || relay !== active) {
                     request.willNotProvideSurface()
@@ -411,7 +411,7 @@ class CameraManager(
                 .apply { if (settingsManager.hdr) setDynamicRange(DynamicRange.HLG_10_BIT) }
                 .build()
             encPreview.setSurfaceProvider(ContextCompat.getMainExecutor(activity)) { request ->
-                attachEncoder(request, generation)
+                attachEncoder(request, generation, rotation)
             }
             encoderPreview = encPreview
         }
