@@ -26,16 +26,12 @@ class ProductionApiTest {
             assertNull(CameraCommand.Recording.parse(bad.toByteArray()))
     }
 
-    @Test fun resumeLargePartAndRejectInvalidRanges() {
-        val total = 6_000_000_000L
-        val q = request("GET /v1/files/abc", "Range: bytes=4294967296-\r\n")
-        assertEquals(MovieRange(4294967296,total-1), MovieRange.resolve(q.validators,total))
-        assertEquals(MovieRange(8,9),MovieRange.resolve(listOf("bytes=-2"),10))
-        assertEquals(MovieRange(0,9),MovieRange.resolve(listOf("bytes=0-15"),10))
-        assertEquals(MovieRange(0,9),MovieRange.resolve(emptyList(),10))
-        for (bad in listOf("bytes=0-1,2-3","bytes=-","bytes=0-+1","bytes=1-0","bytes=-0","bytes=10-","bytes=9223372036854775808-"))
-            assertNull(bad, MovieRange.resolve(listOf(bad),10))
-        assertNull(MovieRange.resolve(listOf("bytes=0-1","bytes=2-3"),10))
+    @Test fun retiredFileRoutesDoNotAcceptRangeHeaders() {
+        for (route in listOf("GET /v1/files", "GET /v1/files/abc")) {
+            val q = request(route, "Range: bytes=0-1023\r\n")
+            assertTrue(q.validators.isEmpty())
+            assertNull(q.cameraCommand())
+        }
     }
 
     @Test fun reverseLandscapeDoesNotAdvertiseHdr() {

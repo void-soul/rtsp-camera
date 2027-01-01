@@ -2,7 +2,7 @@ import Foundation
 
 /// One change per request. A lens change restores its own saved controls asynchronously.
 enum CameraCommand: Equatable {
-    case recording(Bool?), segment(MovieSegment), stopTake(String), preflight
+    case recording(Bool?), segment(MovieSegment), startTake(String), stopTake(String), preflight
     case director(Data?), viewfinder(Bool)
     case stream(StreamUpdate?)
     case orientation(CaptureOrientation)
@@ -31,6 +31,13 @@ enum CameraCommand: Equatable {
     static func parseRecording(_ data: Data) -> CameraCommand? {
         guard let text = String(data: data, encoding: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if let raw = json["matchName"] as? String {
+            // A valid component contains no colons. Count separators to reject repeated keys.
+            guard json.count == 2, text.unicodeScalars.filter({ $0 == ":" }).count == 2,
+                  let value = json["recording"] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID(),
+                  value.boolValue, let name = RecordingNames.parse(raw) else { return nil }
+            return .startTake(name)
+        }
         if let id = json["takeID"] as? String {
             guard json.count == 2, text.filter({ $0 == "," }).count == 1,
                   id.range(of: #"\A[A-Za-z0-9_-]{1,40}\z"#, options: .regularExpression) != nil,
@@ -276,7 +283,7 @@ extension StreamManager {
         return status
     }
 
-    private func controlRecording(_ enabled: Bool?, foreground: Bool) -> CameraReply {
+    private func controlRecording(_ enabled: Bool?, foreground: Bool, match: String? = nil) -> CameraReply {
         let folder = MovieFolder.current
         let ready = foreground && movieFolderReady && captureFormatReady && ProcessInfo.processInfo.thermalState != .critical &&
             !isServerRunning && !isStopping && !cameraManager.changingLens && cameraManager.isRunning &&
@@ -284,6 +291,7 @@ extension StreamManager {
         guard let enabled else {
             var status: [String: Any] = [
                 "cameraID": SyncService.shared.cameraID, "ready": ready, "recording": recording && !movieName.isEmpty,
+                "cameraName": RecordingNames.cameraName, "matchName": matchName ?? "",
                 "starting": recording && movieName.isEmpty, "stopping": finishingMovie,
                 "destination": folder.bookmark == nil ? "phone" : "folder", "folder": folder.name,
                 "takeID": takeStats.takeID, "segment": MovieSegment.current.rawValue, "part": moviePart,
@@ -304,10 +312,11 @@ extension StreamManager {
             stopServer()
             return .accepted
         }
+        if recording, let match, match != matchName { return .busy }
         if recording { return movieName.isEmpty ? .accepted : ok }
         guard ready else { return .busy }
         UserDefaults.standard.set(true, forKey: "recordToDisk")
-        startServer(local: true)
+        startServer(local: true, match: match)
         return recording ? .accepted : .busy
     }
 
@@ -421,6 +430,9 @@ extension StreamManager {
             guard let data = try? JSONSerialization.data(withJSONObject: preflight()) else { return .busy }
             return CameraReply(code: "200 OK", body: data)
         }
+        if case .startTake(let match) = command {
+            return controlRecording(true, foreground: foreground, match: match)
+        }
         if case .stopTake(let id) = command {
             guard id == takeStats.takeID else { return .busy }
             return controlRecording(false, foreground: foreground)
@@ -473,6 +485,7 @@ extension StreamManager {
             }
             var state: [String: Any] = [
                 "cameraID": SyncService.shared.cameraID, "streaming": isServerRunning && !recording,
+                "cameraName": RecordingNames.cameraName,
                 "ready": ready, "switching": camera.changingLens, "lenses": lenses,
                 "orientation": camera.framing.mode.rawValue, "effectiveOrientation": camera.framing.direction.orientation.rawValue,
                 "lens": camera.activeLensID, "rotated180": camera.rotated180
@@ -501,7 +514,7 @@ extension StreamManager {
             return .unsupported
         }
         switch command {
-        case .capabilities, .snapshot, .stream, .recording, .stopTake, .preflight, .segment, .director, .viewfinder: return .busy
+        case .capabilities, .snapshot, .stream, .recording, .startTake, .stopTake, .preflight, .segment, .director, .viewfinder: return .busy
         case .lens(let id):
             guard let lens = camera.lenses.first(where: { $0.uniqueID == id }), selectable(lens) else {
                 return .unsupported

@@ -603,6 +603,10 @@ class UiController(
         }
         with(popup.menu) {
             (activity as? MainActivity)?.shootingTools?.menu(addSubMenu(activity.tr("拍摄工具","Shooting tools")),cameraManager)
+            val nameTitle = activity.tr("相机名称", "Camera name")
+            option(nameTitle + " · " + s.cameraName, enabled = !streaming && cameraManager.streamManager?.finishingMovie != true) {
+                activity.editRecordingName(nameTitle, s.cameraName, SyncService.cameraID) { s.cameraName = it }
+            }
             option(activity.tr("多机控制台","Multi-camera console"), enabled = !streaming && cameraManager.streamManager?.finishingMovie != true) {
                 if (callback?.isStreaming() != true) activity.switchRole(true)
             }

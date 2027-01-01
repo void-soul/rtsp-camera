@@ -1,7 +1,54 @@
 import AVFoundation
-import CryptoKit
 import Darwin
 import Foundation
+
+enum RecordingNames {
+    static var cameraName: String {
+        get { UserDefaults.standard.string(forKey: "cameraName") ?? SyncService.shared.cameraID }
+        set { UserDefaults.standard.set(parse(newValue), forKey: "cameraName") }
+    }
+
+    static func parse(_ raw: String) -> String? {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+        let invalid = CharacterSet(charactersIn: "/\\:*?\"<>|\u{FFFD}")
+        guard (1...40).contains(name.unicodeScalars.count), !name.hasPrefix("."), !name.hasSuffix("."),
+              !name.unicodeScalars.contains(where: { $0.value < 32 || (127...159).contains($0.value) }),
+              name.rangeOfCharacter(from: invalid) == nil,
+              name.range(of: #"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])\s*(\.|$)"#,
+                         options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
+        return name
+    }
+
+    // Keep the security scope on the selected root. Never follow a substituted match symlink.
+    static func directory(in root: URL, match: String) throws -> URL {
+        guard parse(match) == match else { throw CocoaError(.fileWriteInvalidFileName) }
+        let url = root.appendingPathComponent(match, isDirectory: true)
+        let path = (root.path as NSString).appendingPathComponent(match)
+        var info = stat()
+        if lstat(path, &info) != 0 && errno == ENOENT {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        }
+        guard lstat(path, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        return url
+    }
+
+    static func nextFile(in directory: URL, camera: String, part: Int) throws -> URL {
+        guard parse(camera) == camera else { throw CocoaError(.fileWriteInvalidFileName) }
+        var number = part
+        var info = stat()
+        while true {
+            let suffix = number == 1 ? "" : "_\(number)"
+            let url = directory.appendingPathComponent(camera + suffix + ".mp4", isDirectory: false)
+            if lstat(url.path, &info) != 0 {
+                guard errno == ENOENT else { throw CocoaError(.fileReadNoPermission) }
+                return url
+            }
+            number += 1
+        }
+    }
+}
 
 enum MovieSegment: String, CaseIterable {
     case off, seconds10 = "10s", minutes10 = "10min", minutes30 = "30min", minutes60 = "60min"
@@ -105,176 +152,6 @@ struct MovieFolder {
     }
 }
 
-// Only successfully closed, validated segments enter this catalog. Never
-// enumerate a user's directory or accept a path supplied by a controller.
-final class MovieLibrary {
-    private struct Entry: Codable {
-        let id: String
-        let takeID: String
-        let part: Int
-        let name: String
-        let bytes: Int64
-        let durationMs: Int64
-        let bookmark: Data?
-        let inode: UInt64
-        let seconds: Int64
-        let nanos: Int64
-        var sha256 = ""
-
-        var json: [String: Any] {
-            ["id": id, "takeID": takeID, "part": part, "name": name, "bytes": bytes,
-             "durationMs": durationMs, "sha256": sha256]
-        }
-
-        func matches(_ info: stat) -> Bool {
-            info.st_size == bytes && info.st_ino == inode &&
-                info.st_mtimespec.tv_sec == seconds && info.st_mtimespec.tv_nsec == nanos
-        }
-    }
-
-    typealias OpenFile = (FileHandle, Int64, () -> Void)
-    static let shared = MovieLibrary(directory: FileManager.default.urls(for: .applicationSupportDirectory,
-                                                                        in: .userDomainMask)[0])
-    static func list() -> [[String: Any]] { shared.snapshot() }
-    static func open(_ id: String) -> OpenFile? { shared.file(id) }
-
-    private let index: URL
-    private let localDirectory: URL?
-    private let lock = NSLock()
-    private let work = DispatchQueue(label: "camera.files.hash", qos: .utility)
-    private let persistence = NSLock()
-    private var entries: [Entry] = []
-    private var hashing = false
-    private var recording = false
-
-    init(directory: URL, localDirectory: URL? = nil) {
-        self.localDirectory = localDirectory
-        index = directory.appendingPathComponent("recorded-segments.json")
-        if let data = try? Data(contentsOf: index),
-           let stored = try? JSONDecoder().decode([Entry].self, from: data) { entries = stored }
-    }
-
-    func setRecording(_ active: Bool) {
-        lock.lock()
-        recording = active
-        lock.unlock()
-    }
-
-    // Writer and digest queues can update independently. Never hold the
-    // recording-state lock during file I/O or JSON encoding.
-    private func save() {
-        persistence.lock(); defer { persistence.unlock() }
-        lock.lock()
-        let copy = entries
-        lock.unlock()
-        do {
-            try FileManager.default.createDirectory(at: index.deletingLastPathComponent(),
-                                                    withIntermediateDirectories: true)
-            try JSONEncoder().encode(copy).write(to: index, options: .atomic)
-        } catch {
-            // A catalog error must never turn a valid video into a failed take.
-            print("[MovieLibrary] Index unavailable: \(error.localizedDescription)")
-        }
-    }
-
-    private static func descriptor(_ url: URL) -> (FileHandle, stat)? {
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-        guard fd >= 0 else { return nil }
-        var info = stat()
-        guard fstat(fd, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
-            Darwin.close(fd)
-            return nil
-        }
-        return (FileHandle(fileDescriptor: fd, closeOnDealloc: true), info)
-    }
-
-    // Called on the movie writer queue, with the destination scope still open.
-    func add(_ url: URL, folder: MovieFolder, takeID: String, part: Int, bytes: Int64, duration: Double) {
-        guard url.pathExtension == "mp4", bytes > 0, duration.isFinite, duration > 0,
-              let (handle, info) = Self.descriptor(url) else { return }
-        defer { try? handle.close() }
-        guard info.st_size == bytes else { return }
-        let entry = Entry(id: UUID().uuidString, takeID: takeID, part: part, name: url.lastPathComponent,
-                          bytes: bytes, durationMs: Int64((duration * 1000).rounded()), bookmark: folder.bookmark,
-                          inode: info.st_ino, seconds: Int64(info.st_mtimespec.tv_sec),
-                          nanos: Int64(info.st_mtimespec.tv_nsec))
-        lock.lock()
-        entries.insert(entry, at: 0)
-        lock.unlock()
-        save()
-    }
-
-    func snapshot() -> [[String: Any]] {
-        lock.lock()
-        let copy = entries
-        let pending = !recording && !hashing ? copy.filter { $0.sha256.isEmpty } : []
-        if !pending.isEmpty { hashing = true }
-        lock.unlock()
-        if !pending.isEmpty {
-            work.async {
-                for entry in pending {
-                    if !self.canHash { break }
-                    self.digest(entry.id)
-                }
-                self.lock.lock()
-                self.hashing = false
-                self.lock.unlock()
-            }
-        }
-        return copy.map(\.json)
-    }
-
-    private var canHash: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return !recording
-    }
-
-    private func digest(_ id: String) {
-        guard let (handle, bytes, release) = file(id) else { return }
-        defer { release() }
-        var hash = SHA256(), remaining = bytes
-        while remaining > 0 {
-            guard canHash, let data = try? handle.read(upToCount: Int(min(remaining, 256 * 1024))),
-                  !data.isEmpty else { return }
-            hash.update(data: data)
-            remaining -= Int64(data.count)
-        }
-        let hex = hash.finalize().map { String(format: "%02x", $0) }.joined()
-        var info = stat()
-        guard fstat(handle.fileDescriptor, &info) == 0 else { return }
-        lock.lock()
-        guard !recording, let position = entries.firstIndex(where: { $0.id == id }),
-              entries[position].matches(info) else { lock.unlock(); return }
-        entries[position].sha256 = hex
-        lock.unlock()
-        save()
-    }
-
-    func file(_ id: String) -> OpenFile? {
-        guard UUID(uuidString: id) != nil else { return nil }
-        lock.lock()
-        let item = entries.first { $0.id.caseInsensitiveCompare(id) == .orderedSame }
-        lock.unlock()
-        guard let item, !item.name.contains("/"), item.name.hasSuffix(".mp4") else { return nil }
-        let folder = MovieFolder(bookmark: item.bookmark, name: "", localDirectory: localDirectory)
-        guard let directory = try? folder.open() else { return nil }
-        let release = { if item.bookmark != nil { directory.stopAccessingSecurityScopedResource() } }
-        guard let (handle, info) = Self.descriptor(directory.appendingPathComponent(item.name)) else {
-            release()
-            return nil
-        }
-        guard item.matches(info) else {
-            try? handle.close()
-            release()
-            return nil
-        }
-        return (handle, item.bytes, {
-            try? handle.close()
-            release()
-        })
-    }
-}
-
 // The capture route delivers linear PCM. Cut at the first sample on or
 // after the next IDR, retaining both sides even when callbacks arrive out of order.
 enum MovieAudio {
@@ -354,7 +231,8 @@ final class MovieRecorder {
     private var pendingAudio = [Packet]()
     private var receivedAudio = false
     private var wroteAudio = false
-    private let library: MovieLibrary?
+    private let cameraName: String
+    private let matchName: String?
     private let audio: Bool
     private let folder: MovieFolder
     private var directory: URL?
@@ -399,13 +277,15 @@ final class MovieRecorder {
     private let onFailure: (String) -> Void
 
     init(folder: MovieFolder, audio: Bool, segment: MovieSegment,
-         stats: TakeStats = TakeStats(), library: MovieLibrary? = nil,
+         stats: TakeStats = TakeStats(),
+         cameraName: String = RecordingNames.cameraName, matchName: String? = nil,
          onStart: @escaping (String) -> Void, onFailure: @escaping (String) -> Void) {
         self.folder = folder
         self.audio = audio
         self.segment = segment
         self.stats = stats
-        self.library = library
+        self.cameraName = cameraName
+        self.matchName = matchName
         self.onStart = onStart
         self.onFailure = onFailure
         let date = DateFormatter()
@@ -502,10 +382,16 @@ final class MovieRecorder {
         if directory == nil { directory = try folder.open() }
         guard let directory, let format = sample.formatDescription else { throw CocoaError(.fileWriteUnknown) }
         part += 1
-        let take = stats.plan.map {
-            "\($0.sessionID)_\(SyncService.shared.cameraID)_\(Int64(((stamp + $0.offsetMs) * 1000).rounded()))_"
-        } ?? ""
-        let url = directory.appendingPathComponent("\(take)\(prefix)_\(part).mp4")
+        let url: URL
+        if let matchName {
+            let parent = try RecordingNames.directory(in: directory, match: matchName)
+            url = try RecordingNames.nextFile(in: parent, camera: cameraName, part: part)
+        } else {
+            let take = stats.plan.map {
+                "\($0.sessionID)_\(SyncService.shared.cameraID)_\(Int64(((stamp + $0.offsetMs) * 1000).rounded()))_"
+            } ?? ""
+            url = directory.appendingPathComponent("\(take)\(prefix)_\(part).mp4")
+        }
         let file = try AVAssetWriter(outputURL: url, fileType: .mp4)
         file.movieFragmentInterval = CMTime(seconds: 2, preferredTimescale: 600)
         let video = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: format)
@@ -582,8 +468,6 @@ final class MovieRecorder {
         guard seconds.isFinite && seconds > 0, !asset.tracks(withMediaType: .video).isEmpty else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        library?.add(file.outputURL, folder: folder, takeID: stats.takeID, part: part,
-                     bytes: Int64(size), duration: seconds)
         savedBytes += Int64(size)
         savedDuration += seconds
     }

@@ -108,7 +108,7 @@ struct ConsoleClient {
         return state
     }
 
-    func calibrate(_ identity: String, recording: Bool) async throws -> ConsoleClock {
+    func calibrate(_ identity: String, recording: Bool, named: Bool = false) async throws -> ConsoleClock {
         _ = try await verify(identity)
         var probes: [ConsoleClock.Probe] = []
         let start = ConsoleClock.now
@@ -120,7 +120,9 @@ struct ConsoleClient {
         }
         if recording {
             let format = try await request("stream")
-            guard try await request("recording")["ready"] as? Bool == true,
+            let state = try await request("recording")
+            if named && state["matchName"] == nil { throw ConsoleError.http(422) }
+            guard state["ready"] as? Bool == true,
                   format["output"] as? String == "file" else { throw ConsoleError.unavailable }
             if format["main"] != nil {
                 let check = try await request("preflight")

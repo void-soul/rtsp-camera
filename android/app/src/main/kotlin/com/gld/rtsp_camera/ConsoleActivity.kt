@@ -90,6 +90,7 @@ class ConsoleActivity : AppCompatActivity() {
     private var expanded: Tile? = null
     @Volatile private var visible = false
     private var working = false
+    private var matchName = ""
     private var controlsOnly = false
     private lateinit var viewMode: TextView
     private var discovery: NsdManager.DiscoveryListener? = null
@@ -198,7 +199,18 @@ class ConsoleActivity : AppCompatActivity() {
         footer = row().apply { setBackgroundResource(R.drawable.bg_scrim_bottom) }
         footer.add(button(tr("统一参数","Adjust all"),icon = R.drawable.ic_adjust) { parameters(peers.values.toList()) })
         footer.add(button(tr("同步校时","Sync"),icon = R.drawable.ic_console_sync) { sync(false) })
-        footer.add(Space(this),1f)
+        val matchTitle = tr("比赛名称", "Match name")
+        lateinit var matchButton: TextView
+        matchButton = button(matchTitle) {
+            editRecordingName(matchTitle, matchName, tr("留空使用默认文件名", "Leave blank for default names")) {
+                matchName = it
+                matchButton.text = it.ifEmpty { matchTitle }
+            }
+        }.apply {
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        footer.add(matchButton, 2f)
         pageButton = button("",true) { page = (page+1) % ((peers.size+1)/2); layoutTiles() }
         footer.add(pageButton)
         footer.add(Space(this),1f)
@@ -395,7 +407,7 @@ class ConsoleActivity : AppCompatActivity() {
             return if (lens == null || !client.online) displayName() else displayName()+"  ·  "+lens
         }
         fun displayName() = prefs.getString("alias."+client.identity,"").orEmpty()
-            .ifBlank { client.identity.ifEmpty { client.ip } }
+            .ifBlank { client.last.optString("cameraName").ifBlank { client.identity.ifEmpty { client.ip } } }
         val root = row(true)
         val name = text(client.ip,13,true).apply {
             ellipsize = android.text.TextUtils.TruncateAt.END
@@ -781,7 +793,7 @@ class ConsoleActivity : AppCompatActivity() {
                     if (rtsp) "" else d.optString("sessionID"), if (rtsp) "" else s.optString("file"), error
                 )
                 AlertDialog.Builder(this@ConsoleActivity).setTitle(c.identity+" · "+c.ip)
-                    .setNeutralButton(tr("修改机位名称","Rename camera")) { _,_ ->
+                    .setNeutralButton(tr("控制台别名","Console alias")) { _,_ ->
                         val field = EditText(this@ConsoleActivity).apply {
                             isSingleLine = true
                             filters = arrayOf(android.text.InputFilter.LengthFilter(20))
@@ -789,8 +801,8 @@ class ConsoleActivity : AppCompatActivity() {
                             setText(prefs.getString("alias."+c.identity,""))
                             selectAll()
                         }
-                        AlertDialog.Builder(this@ConsoleActivity).setTitle(tr("机位名称","Camera name"))
-                            .setMessage(tr("只在本控制台显示，清空可恢复机位编号。","Local to this console. Clear to restore the camera ID."))
+                        AlertDialog.Builder(this@ConsoleActivity).setTitle(tr("控制台别名","Console alias"))
+                            .setMessage(tr("只在本控制台显示，清空可恢复相机名称。","Local to this console. Clear to show the camera name."))
                             .setView(field)
                             .setNegativeButton(android.R.string.cancel,null)
                             .setPositiveButton(android.R.string.ok) { _,_ ->
@@ -828,12 +840,14 @@ class ConsoleActivity : AppCompatActivity() {
         "HTTP 403" -> tr("相机拒绝请求，请检查相机版本","Request denied. Check the camera app version.")
         "Output changed" -> tr("输出方式已改变，请重新确认","Output changed. Check camera.")
         "MP4 not ready" -> tr("请检查 MP4 录制设置","Check MP4 settings")
+        "Match name unsupported" -> tr("该机位不支持比赛名称，请更新相机", "Update camera to support match names")
         "Camera ID changed" -> tr("相机已更换，请移除后重加","Camera changed · remove and re-add")
         "RTT > 100 ms", "Clock jitter" -> tr("校时误差过大","Clock jitter")
         else -> tr("未确认，请检查连接","Unconfirmed · check connection")
     }
 
     private fun send(tiles: List<Tile>, route: String, key: String, value: Any) {
+        val match = matchName.takeIf { it.isNotEmpty() && key == "recording" && value == true }
         tiles.forEach { tile ->
             val c = tile.client
             val take = c.last.optString("takeID")
@@ -847,6 +861,7 @@ class ConsoleActivity : AppCompatActivity() {
                     val stopping = key == "recording" && value == false
                     val needsFile = c.last.optBoolean("recording")
                     val payload = JSONObject().put(key,value)
+                    if (match != null) payload.put("matchName", match)
                     if (stopping && take.isNotEmpty()) payload.put("takeID",take)
                     c.request(route,payload)
                     if (key == "recording") tile.saveFailed = false
@@ -903,6 +918,7 @@ class ConsoleActivity : AppCompatActivity() {
 
     private fun sync(record: Boolean) {
         if (working || peers.isEmpty()) return
+        val match = matchName.takeIf { it.isNotEmpty() }
         val clients = peers.values.map { it.client }
         working = true
         updateControls()
@@ -915,6 +931,7 @@ class ConsoleActivity : AppCompatActivity() {
                     c.calibrate()
                     if (record) {
                         val s = c.request("recording")
+                        check(match == null || s.has("matchName")) { "Match name unsupported" }
                         val format = c.request("stream")
                         if (format.has("main")) {
                             val status = c.request("preflight")
@@ -938,7 +955,8 @@ class ConsoleActivity : AppCompatActivity() {
                     try {
                         val sync = checkNotNull(c.calibration)
                         c.request("director",JSONObject().put("startAt",start).put("sessionID","M"+utc)
-                            .put("offsetMs",utc-anchor+sync.offset).put("uncertaintyMs",sync.uncertainty))
+                            .put("offsetMs",utc-anchor+sync.offset).put("uncertaintyMs",sync.uncertainty)
+                            .apply { if (match != null) put("matchName", match) })
                         runOnUiThread { peers[c.ip]?.saveFailed = false }
                         c.nextStatus = 0.0
                     } catch (e: Exception) { failures.add(c.ip+" "+explain(e)) }

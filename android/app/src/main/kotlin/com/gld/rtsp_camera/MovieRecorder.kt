@@ -106,7 +106,8 @@ internal class MovieInterleaver(private val write: (MovieSample) -> Unit) {
 /** All I/O, even closing a removed volume, stays off the codec and UI threads. */
 internal class MovieRecorder(
     private val context: Context, private val tree: String, private val audio: Boolean,
-    private val segment: MovieSegment, private val stats: TakeStats, private val takeID: String,
+    private val segment: MovieSegment, private val stats: TakeStats,
+    private val cameraName: String, private val matchName: String?,
     private val thumbnails: KeyframeFinder?,
     private val started: (String) -> Unit, private val failed: (Int) -> Unit
 ) {
@@ -176,14 +177,16 @@ internal class MovieRecorder(
                 if (pts/1000.0 < it.deadline) return
                 "%s_%s_%d_".format(Locale.US, it.id,SyncService.cameraID,pts + (it.offset * 1000).toLong())
             }.orEmpty()
-            val name = take + prefix + "_" + (++part) + ".mp4"
-            val file = MovieFile(context, tree, name)
+            part++
+            val name = if (matchName == null) take + prefix + "_" + part + ".mp4"
+                else RecordingNames.filename(cameraName, part)
+            val file = MovieFile(context, tree, name, matchName, cameraName, part)
             output = file
             file.open(checkNotNull(videoFormat), audioFormat)
             origin = pts
             videoPts = -1
             audioPts = -1
-            lastName = name
+            lastName = file.displayName
         }
         val delta = pts - origin
         if (delta < 0) return
@@ -207,12 +210,10 @@ internal class MovieRecorder(
         val file = output ?: return
         output = null
         val (size, duration) = file.finish(bytes)
+        lastName = file.displayName
         savedBytes += size
         durationMs += duration
         bytes = 0
-        // Index failures must not interrupt the next recording part.
-        runCatching { MovieLibrary.register(context, takeID, part, lastName, size, duration, file.savedUri) }
-            .onFailure { Log.w("MovieRecorder", "Could not index completed recording", it) }
     }
 
     @Synchronized fun finish(done: (Int, String, Long, Long) -> Unit) {
@@ -246,36 +247,67 @@ internal class MovieBudget {
     @Synchronized fun release(size: Int) { count--; bytes -= size }
 }
 
-private class MovieFile(context: Context, private val tree: String, private val name: String) {
+private class MovieFile(context: Context, private val tree: String, private val name: String,
+                        private val matchName: String?, camera: String, part: Int) {
     private val resolver = context.contentResolver
-    private val legacy = if (Build.VERSION.SDK_INT < 29 && tree.isEmpty())
-        File(checkNotNull(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES)), name) else null
+    private val legacy = if (Build.VERSION.SDK_INT < 29 && tree.isEmpty()) {
+        val root = checkNotNull(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES))
+        if (matchName == null) File(root, name) else RecordingNames.reserve(root, matchName, camera, part)
+    } else null
+    var displayName = legacy?.name ?: name
+        private set
     private var uri: Uri? = null
-    val savedUri: Uri get() = uri ?: Uri.fromFile(checkNotNull(legacy))
     private var descriptor: ParcelFileDescriptor? = null
     private var muxer: MediaMuxer? = null
     private var running = false
     private var videoTrack = -1
     private var audioTrack = -1
 
+    // A provider may resolve a name collision at creation or when publishing the MP4.
+    private fun readDisplayName(dest: Uri) {
+        if (matchName == null) return
+        runCatching {
+            resolver.query(dest, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                if (it.moveToFirst()) displayName = it.getString(0) ?: displayName
+            }
+        }.onFailure { Log.w("MovieRecorder", "Could not read the saved file name", it) }
+    }
+
+    private fun documentDirectory(root: Uri): Uri {
+        val id = DocumentsContract.getTreeDocumentId(root)
+        val dir = DocumentsContract.buildDocumentUriUsingTree(root, id)
+        val match = matchName ?: return dir
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(root, id)
+        val columns = arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_MIME_TYPE)
+        checkNotNull(resolver.query(children, columns, null, null, null)).use { cursor ->
+            while (cursor.moveToNext()) {
+                if (cursor.getString(0) != match) continue
+                check(cursor.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR)
+                return DocumentsContract.buildDocumentUriUsingTree(root, cursor.getString(1))
+            }
+        }
+        return checkNotNull(DocumentsContract.createDocument(resolver, dir, DocumentsContract.Document.MIME_TYPE_DIR, match))
+    }
+
     fun open(video: MediaFormat, audio: MediaFormat?) {
         val mp4 = MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
         val target = if (legacy != null) MediaMuxer(legacy.absolutePath, mp4) else {
             check(Build.VERSION.SDK_INT >= 26)
             val dest = if (tree.isNotEmpty()) {
-                val root = Uri.parse(tree)
-                val dir = DocumentsContract.buildDocumentUriUsingTree(root, DocumentsContract.getTreeDocumentId(root))
+                val dir = documentDirectory(Uri.parse(tree))
                 DocumentsContract.createDocument(resolver, dir, "video/mp4", name)
             } else {
                 check(Build.VERSION.SDK_INT >= 29)
                 resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, ContentValues().apply {
                     put(MediaStore.Video.Media.DISPLAY_NAME, name)
                     put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                    put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/RTSPCamera")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/RTSPCamera" + (matchName?.let { "/$it" } ?: ""))
                     put(MediaStore.Video.Media.IS_PENDING, 1)
                 })
             }
             uri = checkNotNull(dest)
+            readDisplayName(dest)
             val fd = checkNotNull(resolver.openFileDescriptor(dest, "rw"))
             descriptor = fd
             MediaMuxer(fd.fileDescriptor, mp4)
@@ -311,6 +343,7 @@ private class MovieFile(context: Context, private val tree: String, private val 
                 check(resolver.update(checkNotNull(uri), ContentValues().apply {
                     put(MediaStore.Video.Media.IS_PENDING, 0)
                 }, null, null) == 1)
+                readDisplayName(checkNotNull(uri))
             }
             return length to duration
         } finally {

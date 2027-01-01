@@ -253,8 +253,8 @@ class MainActivity : AppCompatActivity() {
             uiController.updateSyncBadge()
             if (hasWindowFocus() && SyncService.takeStartNotice()) {
                 Toast.makeText(this@MainActivity, tr(
-                    "同网设备可取景、查看温度和容量、控制推流和录制、下载已保存的录像。请使用可信网络。",
-                    "LAN devices can view status, control the camera and download recordings. Use a trusted LAN."
+                    "同网设备可取景、查看温度和容量、控制推流和录制。请使用可信网络。",
+                    "LAN devices can view the camera and its status, and control streaming and recording. Use a trusted LAN."
                 ), Toast.LENGTH_LONG).show()
             }
             if (isOnScreen && !streamManager.isStreaming()) cameraManager.refreshFinder()

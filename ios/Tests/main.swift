@@ -1266,8 +1266,9 @@ func checkMovieRecording() throws {
         let encoder = H264Encoder()
         var names = [String]()
         // Sparse source timestamps reach each boundary without waiting for wall time.
-        let recorder = MovieRecorder(folder: folder,
-                                     audio: false, segment: mode, onStart: { names.append($0) },
+        let match = codec == "h264" ? "决赛" : nil
+        let recorder = MovieRecorder(folder: folder, audio: false, segment: mode,
+                                     cameraName: "左侧球门", matchName: match, onStart: { names.append($0) },
                                      onFailure: { fatalError($0) })
         encoder.movie = recorder
         var buffer: CVPixelBuffer?
@@ -1288,9 +1289,11 @@ func checkMovieRecording() throws {
         }
         precondition(done.wait(timeout: .now() + 8) == .success)
         precondition(names.count == (mode == .off ? 1 : 3))
+        let parent = match.map { dir.appendingPathComponent($0) } ?? dir
+        if match != nil { precondition(names == ["左侧球门.mp4", "左侧球门_2.mp4", "左侧球门_3.mp4"]) }
         var frames = 0
         for name in names {
-            let asset = AVURLAsset(url: dir.appendingPathComponent(name))
+            let asset = AVURLAsset(url: parent.appendingPathComponent(name))
             let reader = try AVAssetReader(asset: asset)
             let track = asset.tracks(withMediaType: .video)[0]
             precondition(track.naturalSize == CGSize(width: CGFloat(width), height: CGFloat(height)))
@@ -1311,6 +1314,9 @@ func checkDirector() {
     let request = #"{"sessionID":"Match_12","startAt":1800000000000,"offsetMs":1799999996400,"uncertaintyMs":2}"#
     let good = Data(request.utf8)
     let plan = TakePlan.parse(good, now: 100)!
+    let named = String(request.dropLast()) + #","matchName":" 决赛 "}"#
+    precondition(TakePlan.parse(Data(named.utf8), now: 100)?.matchName == "决赛")
+    precondition(TakePlan.parse(Data(named.replacingOccurrences(of: "决赛", with: "../").utf8), now: 100) == nil)
     precondition(plan.deadline == 3600 && TakePlan.parse(good, now: 3650) == nil)
     precondition(TakePlan.parse(Data(request.replacingOccurrences(of: "Match_12", with: "../").utf8), now: 100) == nil)
     let stats = TakeStats(plan)
@@ -1413,6 +1419,14 @@ checkConsoleStop()
 
 func checkRecordingControlAndRates() {
     func parse(_ payload: String) -> CameraCommand? { CameraCommand.parseRecording(Data(payload.utf8)) }
+    precondition(parse(#"{"matchName":" 联赛, A ","recording":true}"#) == .startTake("联赛, A"))
+    precondition(parse(#"{"recording":true,"matchName":"\u51b3赛"}"#) == .startTake("决赛"))
+    precondition(parse(#"{"recording":false,"matchName":"A"}"#) == nil)
+    precondition(parse(#"{"recording":true,"matchName":"A","matchName":"B"}"#) == nil)
+    precondition(parse(#"{"recording":true,"matchName":null}"#) == nil)
+    for bad in ["", " ", "..", ".hidden", "a.", "../b", "a\\b", "a:b", "a\nb", "NUL.mp4", String(repeating: "x", count: 41)] {
+        precondition(RecordingNames.parse(bad) == nil)
+    }
     precondition(parse(#"{"takeID":"M43","recording":false}"#) == .stopTake("M43"))
     precondition(parse(#"{"recording":false,"takeID":"a-b_C"}"#) == .stopTake("a-b_C"))
     for bad in [#"{"recording":true,"takeID":"A"}"#, #"{"takeID":"A","recording":0}"#,
@@ -1467,49 +1481,26 @@ func checkMovieAudioBoundary() throws {
 }
 try checkMovieAudioBoundary()
 
-func checkMovieLibrary() throws {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: root) }
-    let url = root.appendingPathComponent("test.mp4")
-    let folder = MovieFolder(bookmark: nil, name: "test", localDirectory: root)
+func checkMatchRecording() throws {
+    let manager = FileManager.default
+    let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try manager.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? manager.removeItem(at: root) }
+    let directory = try RecordingNames.directory(in: root, match: "决赛")
+    let url = try RecordingNames.nextFile(in: directory, camera: "左侧球门", part: 1)
+    precondition(directory.lastPathComponent == "决赛" && url.lastPathComponent == "左侧球门.mp4")
     let data = Data("abc".utf8)
     try data.write(to: url)
-    let library = MovieLibrary(directory: root, localDirectory: root)
-    precondition(library.snapshot().isEmpty) // Never enumerate pre-existing files.
-    library.setRecording(true)
-    library.add(url, folder: folder, takeID: "A", part: 2, bytes: 3, duration: 1.125)
-    let entry = library.snapshot()[0]
-    precondition(entry["takeID"] as? String == "A" && entry["part"] as? Int == 2)
-    precondition(entry["durationMs"] as? Int64 == 1125 && entry["sha256"] as? String == "")
-    let id = entry["id"] as! String
-    precondition(library.file("../test.mp4") == nil && library.file(UUID().uuidString) == nil)
-    let restored = MovieLibrary(directory: root, localDirectory: root)
-    guard let (handle, size, release) = restored.file(id) else { fatalError("Missing indexed part") }
-    let bytes = try handle.read(upToCount: 3)
-    release()
-    precondition(size == 3 && bytes == data)
-    let deadline = Date().addingTimeInterval(3)
-    while restored.snapshot()[0]["sha256"] as? String == "" && Date() < deadline {
-        Thread.sleep(forTimeInterval: 0.02)
-    }
-    precondition(restored.snapshot()[0]["sha256"] as? String ==
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-    let moved = root.appendingPathComponent("moved.mp4")
-    try FileManager.default.moveItem(at: url, to: moved)
-    try FileManager.default.createSymbolicLink(at: url, withDestinationURL: moved)
-    precondition(restored.file(id) == nil)
-    try FileManager.default.removeItem(at: url)
-    try data.write(to: url)
-    precondition(restored.file(id) == nil) // Same name and length, different file.
+    let second = try RecordingNames.nextFile(in: directory, camera: "左侧球门", part: 2)
+    try data.write(to: second)
+    let repeatFile = try RecordingNames.nextFile(in: directory, camera: "左侧球门", part: 1)
+    precondition(second.lastPathComponent == "左侧球门_2.mp4" && repeatFile.lastPathComponent == "左侧球门_3.mp4")
+    let original = try Data(contentsOf: url)
+    precondition(original == data)
+    let moved = root.appendingPathComponent("moved")
+    try manager.moveItem(at: directory, to: moved)
+    try manager.createSymbolicLink(at: directory, withDestinationURL: moved)
+    precondition((try? RecordingNames.directory(in: root, match: "决赛")) == nil)
 }
-try checkMovieLibrary()
-Swift.print("Take IDs, preview control, RTP rates, split PCM, metering and recording catalog passed")
-
-precondition(MovieRange.resolve(["bytes=4294967296-"], size: 6_000_000_000) == 4_294_967_296...5_999_999_999)
-precondition(MovieRange.resolve(["bytes=-2"], size: 10) == 8...9)
-precondition(MovieRange.resolve(["bytes=2-99"], size: 10) == 2...9)
-for bad in ["bytes=1-0", "bytes=0-+2", "bytes=-0", "bytes=-", "bytes=10-", "bytes=0-2,4-5", "bytes=9223372036854775808-"] {
-    precondition(MovieRange.resolve([bad], size: 10) == nil)
-}
-precondition(MovieRange.resolve(["bytes=0-1","bytes=2-3"], size: 10) == nil)
+try checkMatchRecording()
+Swift.print("Take IDs, preview control, RTP rates, split PCM, metering and match recording passed")

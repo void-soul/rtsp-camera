@@ -18,6 +18,7 @@ class StreamManager: NSObject, ObservableObject {
     @Published private(set) var movieName = ""
     let finder = DirectorViewfinder()
     private(set) var takeStats = TakeStats()
+    private(set) var matchName: String?
 
     func endForegroundControl() {
         finder.clear()
@@ -252,7 +253,7 @@ class StreamManager: NSObject, ObservableObject {
             priming: priming))
     }
 
-    func startServer(local: Bool = false, plan: TakePlan? = nil) {
+    func startServer(local: Bool = false, plan: TakePlan? = nil, match: String? = nil) {
         guard local == recordToDisk else { return }
         guard !isServerRunning, !isStopping else { return }
         if local, let issue = movieFolderIssue {
@@ -301,9 +302,9 @@ class StreamManager: NSObject, ObservableObject {
             previousSample = 0
             previousBytes = 0
             takeStats = TakeStats(plan, fps: settings.fps, takeID: UUID().uuidString)
-            MovieLibrary.shared.setRecording(true)
+            matchName = plan?.matchName ?? match
             videoEncoder.movie = MovieRecorder(folder: .current, audio: settings.audioEnabled, segment: .current,
-                stats: takeStats, library: .shared,
+                stats: takeStats, matchName: matchName,
                 onStart: { [weak self] name in DispatchQueue.main.async {
                     guard let self, self.recording || self.finishingMovie else { return }
                     self.moviePart += 1
@@ -528,7 +529,6 @@ class StreamManager: NSObject, ObservableObject {
             if let movie = self.videoEncoder.movie {
                 self.videoEncoder.movie = nil
                 movie.finish { error, name, size, duration in
-                    MovieLibrary.shared.setRecording(false)
                     DispatchQueue.main.async {
                         self.movieError = error ?? ""
                         if error == "disk_error" {

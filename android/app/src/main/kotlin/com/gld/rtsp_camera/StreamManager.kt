@@ -232,9 +232,13 @@ class StreamManager(
         private set
     var takeID = ""
         private set
+    var matchName: String? = null
+        private set
+    internal fun startRecording(match: String?) = startOutput(true, null, match)
     internal fun startScheduled(plan: TakePlan) = startOutput(true,plan)
 
-    private fun prepareMovie(plan: TakePlan?) {
+    private fun prepareMovie(plan: TakePlan?, match: String?) {
+        matchName = match
         takeID = plan?.id ?: java.util.UUID.randomUUID().toString()
         takeStats = TakeStats(plan,settingsManager.fps)
         previousFrames = 0
@@ -251,8 +255,8 @@ class StreamManager(
         movieFinder = if (cameraManager.canDecodeFinder || cameraManager.usesUhd60Mode())
             KeyframeFinder(cameraManager.finder) { movie === writer && !cameraManager.finderAnalysisActive }
         else null
-        writer = MovieRecorder(activity.applicationContext, settingsManager.movieTree, audioActive, settingsManager.movieSegment, takeStats, takeID,
-            thumbnails = movieFinder,
+        writer = MovieRecorder(activity.applicationContext, settingsManager.movieTree, audioActive, settingsManager.movieSegment, takeStats,
+            cameraName = settingsManager.cameraName, matchName = match, thumbnails = movieFinder,
             started = { name -> handler.post {
                 if (movie !== writer && !finishingMovie) return@post
                 movieName = name
@@ -268,7 +272,6 @@ class StreamManager(
             } },
             failed = { handler.post { if (movie === writer) stopAll() } })
         moviePart = 0
-        MovieLibrary.writing = true
         movie = writer
         movieName = ""
         if (audioActive) {
@@ -292,7 +295,7 @@ class StreamManager(
         movieAudio = null
         finishingMovie = true
         writer.finish { error, name, size, duration -> handler.post {
-            MovieLibrary.writing = false
+            movieName = name
             savedMovieBytes = size
             movieDurationMs = duration
             elapsedSeconds = duration / 1000
@@ -306,7 +309,7 @@ class StreamManager(
 
     fun startAll(local: Boolean = false) = startOutput(local,null)
 
-    private fun startOutput(local: Boolean, plan: TakePlan?) {
+    private fun startOutput(local: Boolean, plan: TakePlan?, match: String? = plan?.matchName) {
         if (cameraManager.isStreaming || finishingMovie || local != settingsManager.recordToDisk) return
         if (currentHeat() == Heat.CRITICAL) {
             reportError(activity.getString(R.string.overheated))
@@ -348,7 +351,7 @@ class StreamManager(
         videoProvider.prepare()
         videoProvider.keyframeRequester = { requestEncoderSyncFrame() }
         audioActive = settingsManager.audioEnabled && audioPermission
-        if (local) prepareMovie(plan)
+        if (local) prepareMovie(plan, match)
         cameraManager.encoderInputEnabled = true
         callback?.onStarting()
         // Bound startup even if a driver never requests a surface or binding never completes.

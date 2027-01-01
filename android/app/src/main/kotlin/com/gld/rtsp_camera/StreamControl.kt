@@ -58,6 +58,8 @@ internal class StreamControl(
     private val ready get() = foreground && camera.getCameraCaps() != null &&
         !camera.changingLens && !stream.isStarting() && !stream.finishingMovie
 
+    val cameraName get() = s.cameraName
+
     // With local preview off and no viewer, the camera is intentionally unbound.
     // Accept saved controls now. onBound applies them to the next camera session.
     val controlsReady: Boolean get() = ready && (cameraOpen ||
@@ -119,6 +121,7 @@ internal class StreamControl(
             val heat = when (stream.thermalStatus()) { in 4..6 -> 3; 3 -> 2; 1,2 -> 1; else -> 0 }
             camera.finder.hot = heat >= 2
             val data = stream.takeStats.snapshot().put("cameraID",SyncService.cameraID).put("heat",heat)
+                .put("cameraName", s.cameraName).put("matchName", stream.matchName.orEmpty())
                 .put("battery",battery.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY))
                 .put("charging",battery.isCharging).put("actualFps",stream.getPushFps()).put("mbps",stream.getSentMbps())
                 .put("filter",camera.currentEffectMode).put("filters",JSONArray(caps.supportedEffects))
@@ -136,7 +139,8 @@ internal class StreamControl(
             ?: return CameraReply("400 Bad Request")
         if (values.has("startAt")) {
             val plan = TakePlan.parse(values) ?: return CameraReply.unsupported
-            if (plan.id == stream.takeStats.plan?.id) return if (stream.recording) CameraReply.accepted else CameraReply.busy
+            if (plan.id == stream.takeStats.plan?.id)
+                return if (stream.recording && plan.matchName == stream.matchName) CameraReply.accepted else CameraReply.busy
             if (!s.recordToDisk || !canRecord()) return CameraReply.busy
             stream.startScheduled(plan)
             return if (stream.recording) CameraReply.accepted else CameraReply.busy
@@ -203,6 +207,7 @@ internal class StreamControl(
         val canStart = canRecord()
         if (enabled == null) {
             val state = JSONObject().put("cameraID", SyncService.cameraID).put("ready", canStart)
+                .put("cameraName", s.cameraName).put("matchName", stream.matchName.orEmpty())
                 .put("recording", stream.recording && !stream.isStarting())
                 .put("starting", stream.recording && stream.isStarting()).put("stopping", stream.finishingMovie)
                 .put("takeID",stream.takeID).put("folderAvailable",ui.folderAvailable)
@@ -227,10 +232,11 @@ internal class StreamControl(
             stream.stopAll()
             return CameraReply.accepted
         }
+        if (stream.recording && command.matchName != null && command.matchName != stream.matchName) return CameraReply.busy
         if (stream.recording) return if (stream.isStarting()) CameraReply.accepted else ok
         if (!canStart) return CameraReply.busy
         ui.chooseOutput(true)
-        stream.startAll(local = true)
+        stream.startRecording(command.matchName)
         return if (stream.recording) CameraReply.accepted else CameraReply.busy
     }
 

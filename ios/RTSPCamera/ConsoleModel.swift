@@ -159,7 +159,11 @@ struct ConsoleLenses {
     var rtsp: Bool { format.string("output") == "rtsp" }
     var streaming: Bool { rtsp && (format.flag("streaming") || format.flag("starting")) }
     var streamReady: Bool { rtsp && problem.isEmpty && format.flag("ready") && !format.flag("stopping") && !active }
-    var name: String { alias.isEmpty ? (identity.isEmpty ? id : identity) : alias }
+    var name: String {
+        if !alias.isEmpty { return alias }
+        let camera = disk.string("cameraName")
+        return camera.isEmpty ? (identity.isEmpty ? id : identity) : camera
+    }
 
     func rename(_ value: String) {
         guard !identity.isEmpty else { return }
@@ -319,6 +323,7 @@ struct ConsoleLenses {
 }
 
 @MainActor final class ConsoleModel: ObservableObject {
+    @Published var matchName = ""
     @Published var peers = [ConsolePeer]()
     @Published var notice = ""
     var statusLine: String {
@@ -449,6 +454,7 @@ struct ConsoleLenses {
     // All cameras must pass preflight. A lost acknowledgement after dispatch is ambiguous.
     func run(_ targets: [ConsolePeer], record: Bool = false, path: String? = nil, payload: ConsoleJSON = [:]) {
         guard !busy, !targets.isEmpty, visible else { return }
+        let match = record || payload.flag("recording") ? matchName : ""
         busy = true
         let list = targets.map { ($0.client, $0.identity) }
         command = Task {
@@ -458,7 +464,7 @@ struct ConsoleLenses {
                 await withTaskGroup(of: (String, Result<ConsoleClock, Error>).self) { group in
                     for (client, id) in list {
                         group.addTask {
-                            do { return (client.ip, .success(try await client.calibrate(id, recording: record))) }
+                            do { return (client.ip, .success(try await client.calibrate(id, recording: record, named: !match.isEmpty))) }
                             catch { return (client.ip, .failure(error)) }
                         }
                     }
@@ -477,8 +483,10 @@ struct ConsoleLenses {
             await withTaskGroup(of: String?.self) { group in
                 for peer in targets {
                     let client = peer.client, id = peer.identity
-                    let body = path == nil ? peer.clock?.payload(utc: utc, anchor: anchor) : payload
-                    guard let body else { errors.append(peer.id); continue }
+                    let request = path == nil ? peer.clock?.payload(utc: utc, anchor: anchor) : payload
+                    guard var fields = request else { errors.append(peer.id); continue }
+                    if !match.isEmpty { fields["matchName"] = match }
+                    let body = fields
                     group.addTask {
                         do {
                             if path != nil { _ = try await client.verify(id) }

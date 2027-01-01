@@ -66,6 +66,40 @@ private enum Panel: Identifiable {
     }
 }
 
+struct RecordingNameEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    let hint: String
+    @State var value: String
+    let save: (String) -> Void
+
+    var body: some View {
+        let empty = value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let name = empty ? "" : RecordingNames.parse(value)
+        NavigationView {
+            Form {
+                TextField(hint, text: $value).disableAutocorrection(true)
+                if name == nil {
+                    Text(consoleText("请输入有效文件名，最多 40 个字符", "Use a valid file name of up to 40 characters"))
+                        .foregroundColor(.red)
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(consoleText("取消", "Cancel")) { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(consoleText("保存", "Save")) {
+                        if let name { save(name); dismiss() }
+                    }.disabled(name == nil)
+                }
+            }
+        }.navigationViewStyle(.stack)
+    }
+}
+
 struct ConsoleView: View {
     @Environment(\.scenePhase) private var phase
     @AppStorage("cameraRole") private var role = "console"
@@ -76,6 +110,7 @@ struct ConsoleView: View {
     @State private var leaving = false
     @State private var stoppingStream: ConsolePeer?
     @State private var checking = false
+    @State private var editingMatch = false
 
     var body: some View {
         VStack(spacing: 2) {
@@ -107,6 +142,11 @@ struct ConsoleView: View {
         .onChange(of: phase) { model.setVisible($0 == .active) }
         .onChange(of: model.page) { _ in model.updateTiles() }
         .onChange(of: model.expanded) { _ in model.updateTiles() }
+        .sheet(isPresented: $editingMatch) {
+            RecordingNameEditor(title: consoleText("比赛名称", "Match name"),
+                hint: consoleText("留空使用默认文件名", "Leave blank for default names"),
+                value: model.matchName) { model.matchName = $0 }
+        }
         .sheet(isPresented: $checking) {
             ConsolePreflight(peers: model.peers)
         }
@@ -245,6 +285,11 @@ struct ConsoleView: View {
             ControlButton(label: consoleText("同步校时", "Sync clocks"), value: syncLabel) {
                 model.run(model.peers)
             }.frame(maxWidth: 110)
+            VerticalDivider()
+            ControlButton(label: consoleText("比赛名称", "Match name"),
+                          value: model.matchName.isEmpty ? consoleText("未设置", "Not set") : model.matchName) {
+                editingMatch = true
+            }.frame(maxWidth: 130)
             Spacer(minLength: 0)
             if model.peers.count > 2 && model.expanded == nil {
                 Button { model.page = (model.page + 1) % ((model.peers.count + 1) / 2) } label: {
@@ -694,7 +739,7 @@ private struct CameraDetails: View {
             Text(peer.identity + "    " + peer.id).font(.headline.monospacedDigit())
             if !peer.identity.isEmpty {
                 HStack {
-                    TextField(consoleText("机位名称，如左侧球门", "Camera name, e.g. Left goal"), text: $alias)
+                    TextField(consoleText("控制台别名，仅本机显示", "Console alias, local only"), text: $alias)
                         .onSubmit { peer.rename(alias) }
                     Button(consoleText("保存名称", "Save name")) { peer.rename(alias); alias = peer.alias }.buttonStyle(.borderless)
                 }.onAppear { alias = peer.alias }

@@ -6,6 +6,9 @@ import androidx.preference.PreferenceManager
 
 class SettingsManager(context: Context) {
     private val prefs: SharedPreferences = PreferenceManager.getDefaultSharedPreferences(context)
+    var cameraName: String
+        get() = prefs.getString("camera_name", null) ?: SyncService.cameraID
+        set(value) = prefs.edit().putString("camera_name", RecordingNames.parse(value)).apply()
 
     init {
         if (!prefs.contains("recording_bitrate")) {

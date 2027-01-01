@@ -300,7 +300,7 @@ private final class ClockWorker {
                 self.clients[ObjectIdentifier(c)] = c
                 c.start(queue: self.queue)
                 self.queue.asyncAfter(deadline: .now()+3) { [weak self, weak c] in
-                    if let c, self?.downloading.contains(ObjectIdentifier(c)) != true { self?.close(c) }
+                    if let c { self?.close(c) }
                 }
                 self.readHTTP(c, caller, Data())
             }
@@ -309,7 +309,6 @@ private final class ClockWorker {
     }
 
     func close(_ c: NWConnection) {
-        downloading.remove(ObjectIdentifier(c))
         clients.removeValue(forKey: ObjectIdentifier(c))
         c.cancel()
     }
@@ -379,53 +378,6 @@ private final class ClockWorker {
         return "200 OK"
     }
 
-    // File I/O runs off the clock queue. At most one send per transfer is in flight.
-    private let transfers = DispatchSemaphore(value: 2)
-    private var downloading = Set<ObjectIdentifier>()
-    private func download(_ id: String, ranges: [String], to c: NWConnection) {
-        guard UUID(uuidString: id) != nil else { respond("404 Not Found", Data(), to: c); return }
-        guard transfers.wait(timeout: .now()) == .success else { respond("503 Service Unavailable", Data(), to: c); return }
-        downloading.insert(ObjectIdentifier(c))
-        DispatchQueue.global(qos: .utility).async { [self] in
-            defer {
-                transfers.signal()
-                queue.async { self.close(c) }
-            }
-            func send(_ data: Data) -> Bool {
-                let sent = DispatchSemaphore(value: 0)
-                c.send(content: data, completion: .contentProcessed { error in
-                    if error != nil { c.cancel() }
-                    sent.signal()
-                })
-                guard sent.wait(timeout: .now() + 15) == .success else { return false }
-                if case .cancelled = c.state { return false }
-                return true
-            }
-            guard let (file, size, release) = MovieLibrary.open(id) else {
-                _ = send(Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
-                return
-            }
-            defer { release() }
-            guard let part = MovieRange.resolve(ranges, size: size) else {
-                _ = send(Data("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(size)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
-                return
-            }
-            var remaining = part.upperBound - part.lowerBound + 1
-            let status = ranges.isEmpty ? "200 OK" : "206 Partial Content"
-            let range = ranges.isEmpty ? "" : "Content-Range: bytes \(part.lowerBound)-\(part.upperBound)/\(size)\r\n"
-            let head = "HTTP/1.1 \(status)\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\n\(range)Content-Length: \(remaining)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-            do {
-                try file.seek(toOffset: UInt64(part.lowerBound))
-                guard send(Data(head.utf8)) else { return }
-                while remaining > 0 {
-                    guard let chunk = try file.read(upToCount: Int(min(remaining, 131072))),
-                          !chunk.isEmpty, send(chunk) else { return }
-                    remaining -= Int64(chunk.count)
-                }
-            } catch { return }
-        }
-    }
-
     func readHTTP(_ c: NWConnection, _ caller: String, _ buffer: Data) {
         c.receive(minimumIncompleteLength: 1, maximumLength: 4096-buffer.count) { [weak self, weak c] data,_,done,error in
             guard let self, let c, self.running, self.clients[ObjectIdentifier(c)] === c else { return }
@@ -455,25 +407,7 @@ private final class ClockWorker {
                 }
                 guard payload.count == length else { self.respond("400 Bad Request",body,to:c); return }
             }
-            if line.hasPrefix("GET /v1/files/"), line.hasSuffix(" HTTP/1.1") {
-                let id = String(line.dropFirst("GET /v1/files/".count).dropLast(" HTTP/1.1".count))
-                let ranges = lines.dropFirst().filter { $0.lowercased().hasPrefix("range:") }
-                    .map { String($0.dropFirst(6)).trimmingCharacters(in: .whitespaces) }
-                self.download(id, ranges: ranges, to: c)
-                return
-            }
             switch lines.first {
-            case "GET /v1/files HTTP/1.1":
-                let cameraID = self.status.cameraID
-                DispatchQueue.global(qos: .utility).async {
-                    let info: [String: Any] = ["cameraID": cameraID, "files": MovieLibrary.list()]
-                    let result = try? JSONSerialization.data(withJSONObject: info)
-                    self.queue.async {
-                        guard self.clients[ObjectIdentifier(c)] === c else { return }
-                        self.respond(result == nil ? "500 Internal Server Error" : "200 OK", result ?? Data(), to: c)
-                    }
-                }
-                return
             case "GET /v1/preflight HTTP/1.1":
                 self.camera(.preflight, to: c)
                 return
@@ -564,22 +498,5 @@ private final class ClockWorker {
     private func respond(_ code: String, _ body: Data, to c: NWConnection) {
         let header = "HTTP/1.1 \(code)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
         reply(Data(header.utf8) + body, to: c)
-    }
-}
-
-enum MovieRange {
-    static func resolve(_ ranges: [String], size: Int64) -> ClosedRange<Int64>? {
-        guard size > 0 else { return nil }
-        if ranges.isEmpty { return 0...(size - 1) }
-        guard ranges.count == 1, ranges[0].lowercased().hasPrefix("bytes=") else { return nil }
-        let pair = ranges[0].dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
-        guard pair.count == 2, pair.allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }) else { return nil }
-        if pair[0].isEmpty {
-            guard let suffix = Int64(pair[1]), suffix > 0 else { return nil }
-            return max(0, size - suffix)...(size - 1)
-        }
-        guard let first = Int64(pair[0]), first < size,
-              let last = pair[1].isEmpty ? size - 1 : Int64(pair[1]), last >= first else { return nil }
-        return first...min(size - 1, last)
     }
 }

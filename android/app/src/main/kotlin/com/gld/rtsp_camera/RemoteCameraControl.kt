@@ -10,8 +10,12 @@ internal sealed class CameraCommand {
     object Capabilities : CameraCommand()
     object Preflight : CameraCommand()
     object Snapshot : CameraCommand()
-    data class Recording(val enabled: Boolean? = null, val segment: MovieSegment? = null, val takeID: String? = null) : CameraCommand() {
+    data class Recording(val enabled: Boolean? = null, val segment: MovieSegment? = null,
+                         val takeID: String? = null, val matchName: String? = null) : CameraCommand() {
         companion object {
+            private const val START = """"recording"\s*:\s*true"""
+            private const val MATCH = """"matchName"\s*:\s*"(?:[^"\\\x00-\x1F]|\\(?:["\\/bfnrt]|u[0-9A-Fa-f]{4}))*+""""
+            private val named = Regex("""\s*\{\s*(?:$START\s*,\s*$MATCH|$MATCH\s*,\s*$START)\s*\}\s*""")
             private val field = Regex("""\s*\{\s*"recording"\s*:\s*(true|false)\s*\}\s*""")
             private val stop = Regex("""\s*\{\s*(?:"recording"\s*:\s*false\s*,\s*"takeID"\s*:\s*"([A-Za-z0-9_-]{1,40})"|"takeID"\s*:\s*"([A-Za-z0-9_-]{1,40})"\s*,\s*"recording"\s*:\s*false)\s*\}\s*""")
             private val split = Regex("""\s*\{\s*"segment"\s*:\s*"([a-zA-Z0-9]+)"\s*\}\s*""")
@@ -19,6 +23,10 @@ internal sealed class CameraCommand {
                 val text = data.toString(Charsets.UTF_8)
                 stop.matchEntire(text)?.let { return Recording(false, takeID = it.groupValues[1] + it.groupValues[2]) }
                 field.matchEntire(text)?.let { return Recording(it.groupValues[1].toBooleanStrict()) }
+                if (named.matches(text)) {
+                    val name = runCatching { JSONObject(text).getString("matchName") }.getOrNull()
+                    return Recording(true, matchName = RecordingNames.parse(name) ?: return null)
+                }
                 val code = split.matchEntire(text)?.groupValues?.get(1) ?: return null
                 return Recording(segment = MovieSegment.parse(code) ?: return null)
             }
@@ -111,7 +119,7 @@ internal class RemoteCameraControl(
                 }
                 lenses.put(info)
             }
-            val state = JSONObject().put("cameraID", SyncService.cameraID)
+            val state = JSONObject().put("cameraID", SyncService.cameraID).put("cameraName", stream.cameraName)
                 .put("ready", ready).put("streaming", camera.isStreaming && camera.streamManager?.recording != true)
                 .put("orientation", camera.orientation.mode.key).put("effectiveOrientation", camera.orientation.effective.key)
                 .put("switching", camera.changingLens).put("lens", lens?.key ?: "").put("lenses", lenses)

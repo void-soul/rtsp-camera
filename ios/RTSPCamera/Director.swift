@@ -7,14 +7,20 @@ struct TakePlan: Equatable, Decodable {
     let startAt: Int64       // Controller UTC in milliseconds.
     let offsetMs: Double     // Controller UTC minus camera host time.
     let uncertaintyMs: Double
+    var matchName: String? = nil
     var deadline: Double { Double(startAt) - offsetMs }
 
     static func parse(_ data: Data, now: Double) -> Self? {
-        guard let spec = try? JSONDecoder().decode(Self.self, from: data),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any], json.count == 4,
+        guard var spec = try? JSONDecoder().decode(Self.self, from: data),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              json.count == (spec.matchName == nil ? 4 : 5),
               spec.sessionID.range(of: #"\A[A-Za-z0-9_-]{1,40}\z"#, options: .regularExpression) != nil,
               (0...100).contains(spec.uncertaintyMs), (100...5000).contains(spec.deadline - now),
               (1_500_000_000_000...4_000_000_000_000).contains(spec.startAt) else { return nil }
+        if let raw = spec.matchName {
+            guard let match = RecordingNames.parse(raw) else { return nil }
+            spec.matchName = match
+        }
         return spec
     }
 }
@@ -197,7 +203,9 @@ extension StreamManager {
             }
             if obj["startAt"] != nil {
                 guard let plan = TakePlan.parse(body, now: SyncClock.now * 1000) else { return .unsupported }
-                if takeStats.plan?.sessionID == plan.sessionID { return recording ? .accepted : .busy }
+                if takeStats.plan?.sessionID == plan.sessionID {
+                    return recording && plan.matchName == matchName ? .accepted : .busy
+                }
                 guard !isServerRunning, !isStopping, !camera.changingLens, camera.isRunning, captureFormatReady, recordToDisk, movieFolderReady,
                       !s.audioEnabled || AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return .busy }
                 startServer(local: true, plan: plan)
@@ -243,6 +251,8 @@ extension StreamManager {
         device.isBatteryMonitoringEnabled = true
         var state = takeStats.snapshot
         state["cameraID"] = SyncService.shared.cameraID
+        state["cameraName"] = RecordingNames.cameraName
+        state["matchName"] = matchName ?? ""
         state["heat"] = ProcessInfo.processInfo.thermalState.rawValue
         state["battery"] = Int((device.batteryLevel * 100).rounded())
         state["charging"] = device.batteryState == .charging || device.batteryState == .full

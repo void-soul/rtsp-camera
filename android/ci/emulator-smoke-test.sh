@@ -111,40 +111,29 @@ ffmpeg -hide_banner -loglevel error -i "$OUT/pull3.mkv" -frames:v 1 -y "$OUT/por
   || fail "Cannot decode portrait stream"
 adb exec-out screencap -p > "$OUT/screen-portrait.png" 2>/dev/null || true
 
-# Exercise the production file catalog and range path, not a test-only file server.
+# Verify the on-device recording directly through adb.
 control PUT stream '{"streaming":false}' >/dev/null || fail "Could not stop portrait session"
 wait_for_state camera '.ready and (.streaming | not)'
 control PUT stream '{"previewEnabled":true}' >/dev/null || fail "Cannot enable preview"
 wait_for_state preflight '.ready and (.errors | length == 0)'
-control PUT recording '{"recording":true}' >/dev/null || fail "MP4 was refused"
-wait_for_state recording '.recording and (.takeID | length > 0)'
+if control PUT recording '{"recording":true,"matchName":"../bad"}' >/dev/null; then fail "Invalid match accepted"; fi
+control PUT recording '{"recording":true,"matchName":"Cup-final"}' >/dev/null || fail "MP4 was refused"
+wait_for_state recording '.recording and (.takeID | length > 0) and .matchName == "Cup-final" and .cameraName == .cameraID'
 take=$(control GET recording | jq -er .takeID) || fail "Missing take ID"
 wait_for_state stream '.recording and (.streaming | not) and .previewEnabled and (.main.enabled | not) and .main.reason == "recording"'
 if control PUT recording '{"recording":false,"takeID":"wrong"}' >/dev/null; then fail "Wrong take stopped recording"; fi
 sleep 4
 control PUT recording "{\"recording\":false,\"takeID\":\"$take\"}" >/dev/null || fail "Cannot stop matching take"
 wait_for_state recording '(.recording or .stopping | not) and .savedBytes > 0 and .durationMs > 0 and .error == ""'
-wait_for_state files '.files | any((.sha256 | length) == 64)'
-entry=$(control GET files | jq -cer --arg take "$take" '.files[] | select(.takeID == $take and .part == 1)') || fail "Take missing from catalog"
-id=$(jq -r .id <<<"$entry")
-[[ "$id" =~ ^[a-f0-9A-F-]{36}$ ]] || fail "Invalid file ID"
-for bytes in 0-4095 4096-; do
-  timeout 40 adb shell -T "printf '%b' 'GET /v1/files/$id HTTP/1.1\r\nHost: $ip\r\nRange: bytes=$bytes\r\n\r\n' | toybox nc $ip 9124" > "$OUT/$bytes.bin" || fail "Download failed"
+saved=$(control GET recording) || fail "Missing recording status"
+jq -e --arg take "$take" '.takeID == $take and .matchName == "Cup-final" and .file == (.cameraName + ".mp4")' <<<"$saved" >/dev/null || fail "Wrong recording names"
+adb pull "/sdcard/Movies/RTSPCamera/Cup-final/$(jq -r .file <<<"$saved")" "$OUT/recording.mp4" || fail "Match file not saved"
+ffmpeg -hide_banner -loglevel error -xerror -i "$OUT/recording.mp4" -map 0:v -f null - || fail "Cannot decode local MP4"
+echo "Local MP4, match naming and take guard passed"
+for route in files files/00000000-0000-0000-0000-000000000000; do
+  response=$(timeout 6 adb shell -T "printf '%b' 'GET /v1/$route HTTP/1.1\r\nHost: $ip\r\nRange: bytes=0-1023\r\n\r\n' | toybox nc $ip 9124")
+  [[ "$response" == HTTP/1.1\ 404* ]] || fail "Expected 404 for retired route $route"
 done
-python3 - "$entry" "$OUT" <<'PY' || fail "Resume, size or digest mismatch"
-import hashlib, json, pathlib, sys
-entry, root = json.loads(sys.argv[1]), pathlib.Path(sys.argv[2])
-file = bytearray()
-for name in ("0-4095", "4096-"):
-    head, data = (root / (name + ".bin")).read_bytes().split(b"\r\n\r\n", 1)
-    assert head.startswith(b"HTTP/1.1 206 "), head
-    assert f"Content-Range: bytes {len(file)}-{len(file)+len(data)-1}/{entry['bytes']}".encode() in head
-    file.extend(data)
-assert len(file) == entry["bytes"] and hashlib.sha256(file).hexdigest() == entry["sha256"]
-(root / "recording.mp4").write_bytes(file)
-PY
-ffmpeg -hide_banner -loglevel error -xerror -i "$OUT/recording.mp4" -map 0:v -f null - || fail "Cannot decode downloaded MP4"
-echo "MP4, take guard, resume and SHA-256 passed"
 
 adb logcat -d > "$OUT/logcat.txt" || true
 echo "Smoke test passed"

@@ -232,6 +232,7 @@ struct CameraShutter: View {
 
 // MARK: - Main Content View
 struct ContentView: View {
+    @State private var editingCameraName = false
     private struct StorageCheck: Equatable {
         let bookmark: Data?
         let foreground: Bool
@@ -460,6 +461,10 @@ struct ContentView: View {
                     .padding(.bottom, 72)
                     .allowsHitTesting(false)
             }
+        }
+        .sheet(isPresented: $editingCameraName) {
+            RecordingNameEditor(title: consoleText("相机名称", "Camera name"),
+                hint: SyncService.shared.cameraID, value: RecordingNames.cameraName) { RecordingNames.cameraName = $0 }
         }
         .sheet(isPresented: $shootingTools.details) {
             ShootingStatus(stream: streamManager, tools: shootingTools)
@@ -935,6 +940,9 @@ struct ContentView: View {
     private var moreMenu: some View {
         Menu {
             ShootingMenu(tools: shootingTools, camera: cameraManager)
+            Button { editingCameraName = true } label: {
+                Label(consoleText("相机名称", "Camera name") + " · " + RecordingNames.cameraName, systemImage: "tag")
+            }.disabled(streamManager.isServerRunning || streamManager.isStopping || streamManager.finishingMovie)
             Button {
                 guard !streamManager.isServerRunning, !streamManager.isStopping, !streamManager.finishingMovie else { return }
                 streamManager.endForegroundControl()

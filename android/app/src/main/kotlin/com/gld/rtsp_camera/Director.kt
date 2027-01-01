@@ -29,18 +29,20 @@ internal class CameraAdvertisement(context: Context) : NsdManager.RegistrationLi
     override fun onUnregistrationFailed(info: NsdServiceInfo, code: Int) {}
 }
 
-internal data class TakePlan(val id: String, val startAt: Long, val offset: Double, val uncertainty: Double) {
+internal data class TakePlan(val id: String, val startAt: Long, val offset: Double, val uncertainty: Double,
+                            val matchName: String? = null) {
     val deadline get() = startAt - offset
     fun valid(now: Double) = id.matches(Regex("[A-Za-z0-9_-]{1,40}")) &&
         startAt in 1_500_000_000_000..4_000_000_000_000 && uncertainty in 0.0..100.0 && deadline-now in 100.0..5000.0
     companion object {
         fun parse(o: JSONObject): TakePlan? {
-            if (o.length()!=4) return null
+            val match = if (o.has("matchName")) RecordingNames.parse(o.opt("matchName")) ?: return null else null
+            if (o.length() != (if (match == null) 4 else 5)) return null
             val id = o.opt("sessionID") as? String ?: return null
             val start = o.opt("startAt") as? Long ?: return null
             val offset = o.opt("offsetMs") as? Number ?: return null
             val error = o.opt("uncertaintyMs") as? Number ?: return null
-            return TakePlan(id,start,offset.toDouble(),error.toDouble()).takeIf { it.valid(ConsoleClock.now()) }
+            return TakePlan(id,start,offset.toDouble(),error.toDouble(),match).takeIf { it.valid(ConsoleClock.now()) }
         }
     }
 }
