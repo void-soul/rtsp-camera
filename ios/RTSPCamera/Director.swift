@@ -264,6 +264,10 @@ extension StreamManager {
         if let lens {
             let ready = !camera.changingLens && !isStopping
             state["iso"] = Int(lens.iso)
+            if camera.exposure == .sports {
+                let seconds = lens.exposureDuration.seconds
+                if seconds.isFinite && seconds > 0 { state["exposureTimeNs"] = Int64((seconds * 1e9).rounded()) }
+            }
             state["ev"] = camera.exposureBias
             state["shutter"] = camera.exposure.label
             state["shutterDenominator"] = camera.exposure.shutterDenominator

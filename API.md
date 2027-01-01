@@ -234,6 +234,7 @@ Android 和 iOS 均可作为控制台或被控相机。首次选择后会记住�
 | GET 字段 | 含义 |
 | --- | --- |
 | `shutterDenominator`、`shutterOptions` | 当前快门分母与该机位接受的常用快门档位数组，0 表示自动。保留原 `shutter` 字段，Android 返回整数，iOS 返回显示文字。iOS「画面 → 运动」单独设置的 `≤1/1000` 表示最长曝光时间，分母为 1000，写入相同分母会切换到固定快门。 |
+| `exposureTimeNs` | 高速运动下可选，最近一次传感器曝光时间，单位纳秒。1/500 秒约为 2000000。切换模式后先等几帧，再与 `iso` 一起回读。 |
 | `minISO`、`maxISO`、`isoAdjustable` | 当前格式的整数 ISO 范围及当前能否手动调节。自动快门时不可调。iOS 需先选固定快门。 |
 | `minEV`、`maxEV`、`evAdjustable` | 可写入 `ev` 的数值范围及当前能否调节。iOS 使用 EV，Android 使用整数补偿档位。固定快门并锁定 ISO 后不可调。 |
 | `evStep` | Android 每个补偿档位对应的 EV，已知时提供。例如 `evStep` 为 1/6 时，写入 `ev: 3` 表示 +0.5 EV。与 `GET /v1/capabilities` 中已换算为 EV 的镜头范围不同，批量调参时需逐机换算。 |

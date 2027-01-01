@@ -132,6 +132,7 @@ internal class StreamControl(
                 .put("evAdjustable", adjustable && autoExposure && caps.minEv < caps.maxEv)
                 .put("isoAdjustable", adjustable && shutter != 0 && caps.iso != null && !s.sportsAutoIso)
                 .put("stabilizationSupported",caps.ois || caps.eis).put("stabilization",s.stabilization).put("hdr",s.hdr)
+            if (s.sportsAutoIso) camera.measuredExposureNs?.let { data.put("exposureTimeNs", it) }
             caps.iso?.let { data.put("minISO", it.first).put("maxISO", it.last) }
             activity.batteryTempC?.let { data.put("batteryTempC", it) }
             return CameraReply("200 OK",data.toString())

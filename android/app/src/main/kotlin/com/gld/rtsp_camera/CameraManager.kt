@@ -379,6 +379,8 @@ class CameraManager(
     internal val currentIso: Int get() = if (settingsManager.sportsAutoIso)
         reading?.iso ?: requestedIso.takeIf { it > 0 } ?: settingsManager.sensorIso else settingsManager.sensorIso
 
+    internal val measuredExposureNs get() = if (camera != null) reading?.exposureNs else null
+
     private fun stopMeter() {
         main.removeCallbacks(meter)
         metering = false
@@ -738,7 +740,6 @@ class CameraManager(
     private fun applyLensControls() {
         setZoom(zoomRatio)
         setExposure(exposureIndex)
-        if (camCaps?.hasFlash == true) setTorch(controls.torch.value)
         callback?.onCameraBindingChanged()
         applyCamera2Options()
     }
@@ -793,7 +794,7 @@ class CameraManager(
             private var lastReading = 0L
             override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
                 val now = System.nanoTime()
-                if (generation == binding && now - lastReading >= 80_000_000L) {
+                if (generation == binding && (lastReading == 0L || now - lastReading >= 80_000_000L)) {
                     lastReading = now
                     val iso = result[CaptureResult.SENSOR_SENSITIVITY]
                     val ns = result[CaptureResult.SENSOR_EXPOSURE_TIME]
@@ -845,7 +846,6 @@ class CameraManager(
         // CameraX resets these controls when the last use case is unbound.
         if (zoomRatio != 1f) setZoom(zoomRatio)
         if (exposureIndex != 0) setExposure(exposureIndex)
-        if (controls.torch.value && caps.hasFlash) setTorch(true)
         if (!caps.hasFlash) controls.torch.replace(false)
         callback?.onCameraBindingChanged()
         applyCamera2Options()
@@ -862,7 +862,6 @@ class CameraManager(
             activePhysical = active
             settingsManager.selectedLens = auto.key
             setExposure(exposureIndex)
-            if (auto.caps.hasFlash) setTorch(controls.torch.value)
             applyCamera2Options()
             callback?.onLensChanged()
         }
@@ -898,9 +897,9 @@ class CameraManager(
     }
 
     fun setTorch(on: Boolean) {
-        if (camCaps?.hasFlash == true) {
-            submit(controls.torch, on, { it.enableTorch(on) }, { it.torchState.value == TorchState.ON })
-        }
+        if (camCaps?.hasFlash != true || camera == null) return
+        controls.torch.replace(on)
+        applyCamera2Options()
     }
 
     private fun <T> submit(setting: LensRequest<T>, value: T,
@@ -948,12 +947,18 @@ class CameraManager(
             val sm = settingsManager
             val speed = sm.shutter
             updateMeter(sm.meterIso)
+            // CameraX enableTorch() can force AE back on even after the torch is turned off.
+            // Keep flash and exposure in one repeating request, including across rebinds.
+            if (caps.hasFlash) {
+                b.setCaptureRequestOption(CaptureRequest.FLASH_MODE,
+                    if (controls.torch.value) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
+            }
             if (aeLockSupported) b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, aeLocked)
             if (awbLockSupported) b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, awbLocked)
             if (sm.antiBanding in caps.antiBanding) {
                 b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, sm.antiBanding)
             }
-            val boost = sm.lowLight && caps.boost && sm.fps <= 30 && !sm.hdr && speed == 0
+            val boost = !controls.torch.value && sm.lowLight && caps.boost && sm.fps <= 30 && !sm.hdr && speed == 0
             if (boostActive != boost) {
                 boostActive = boost
                 val owner = controls
