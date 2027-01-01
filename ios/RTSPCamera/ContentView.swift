@@ -585,27 +585,15 @@ struct ContentView: View {
         cameraManager.restoreManualSettings(exposure: restoreExposure)
     }
 
-    private func canSelect(_ mode: StreamMode) -> Bool {
-        guard let exposure = mode.exposure(fps: SettingsManager.shared.fps) else { return true }
-        return (!streamManager.isServerRunning || codec == "h265") &&
-            cameraManager.exposureLimits.allows(exposure)
-    }
-
     private func selectMode(_ mode: StreamMode) {
-        guard mode != streamMode, canSelect(mode) else { return }
-        let s = SettingsManager.shared
+        guard mode != streamMode else { return }
         activeControl = nil
-        guard let exposure = mode.exposure(fps: s.fps) else {
+        if mode == .manual {
             useManualSettings()
-            return
+        } else if streamManager.selectRecommendedMode(mode) {
+            streamMode = mode
+            syncRecommendation()
         }
-        s.streamMode = mode
-        streamMode = mode
-        let reset = s.applyRecommendation(hdr: cameraManager.hdr)
-        cameraManager.setOIS(false, persist: false)
-        if cameraManager.exposure != exposure { cameraManager.setExposure(exposure, persist: false) }
-        syncRecommendation()
-        streamManager.applyEncoderSettings(resetNetwork: reset)
     }
 
     // MARK: - Camera Status (camera not running: reason, actions, log)
@@ -1096,7 +1084,7 @@ struct ContentView: View {
                     Text(modeSummary(mode))
                     if mode == streamMode { Image(systemName: "checkmark") }
                 }
-                .disabled(!canSelect(mode))
+                .disabled(!streamManager.canSelectMode(mode))
             }
             if streamManager.isServerRunning && codec != "h265" {
                 Text(L.tr("profile_stop_h264"))

@@ -291,19 +291,23 @@ class UiController(
                 isChecked = settingsManager.streamMode == mode
                 isEnabled = cameraManager.streamManager?.recording != true
                 setOnMenuItemClickListener {
-                    settingsManager.streamMode = mode
-                    if (mode != StreamMode.MANUAL) {
-                        applyAutoProfile()
-                        callback?.onGopChanged()
-                    }
-                    cameraManager.applyCamera2Options()
-                    refreshSettingsUI()
+                    selectStreamMode(mode)
                     true
                 }
             }
         }
         modes.option(activity.tr("保存与套用预设…", "Save & apply presets…")) { CapturePresets(activity).show() }
         popup.show()
+    }
+
+    internal fun selectStreamMode(mode: StreamMode) {
+        settingsManager.streamMode = mode
+        if (mode != StreamMode.MANUAL) {
+            applyAutoProfile()
+            callback?.onGopChanged()
+        }
+        cameraManager.applyCamera2Options()
+        refreshSettingsUI()
     }
 
     internal fun applyAutoProfile() {

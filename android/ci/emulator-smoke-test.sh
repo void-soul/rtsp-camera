@@ -49,7 +49,11 @@ ip=$(adb shell ip -4 addr show | awk '/inet (10\.|192\.168\.|172\.(1[6-9]|2[0-9]
 control() {
   local method=$1 route=$2 body=${3:-} response
   response=$(timeout 6 adb shell -T "printf '%b' '$method /v1/$route HTTP/1.1\r\nHost: $ip\r\nContent-Length: ${#body}\r\n\r\n$body' | toybox nc $ip 9124") || return 1
-  [[ "$response" == HTTP/1.1\ 20[02]* ]] || return 1
+  if [[ $# == 4 ]]; then
+    [[ "$response" == "HTTP/1.1 $4 "* ]] || return 1
+  else
+    [[ "$response" == HTTP/1.1\ 20[02]* ]] || return 1
+  fi
   printf '%s' "${response#*$'\r\n\r\n'}"
 }
 control GET recording | jq -e '.controlAccess == "lan" and .consolePaired and .totalBytes > 0 and .freeBytes >= 0' >/dev/null \
@@ -61,6 +65,7 @@ control GET probe | jq -e 'has("tick")' >/dev/null || fail "LAN time probe unava
 control GET preview | jq -e 'has("stamp") and has("jpeg")' >/dev/null || fail "LAN viewfinder unavailable"
 # Idempotent while already listening. Do not change the format or start a second stream.
 control PUT stream '{"streaming":true}' >/dev/null || fail "LAN stream control unavailable"
+control PUT stream '{"mode":"sports"}' 409 >/dev/null || fail "Mode write not blocked during RTSP"
 echo "LAN camera controls passed without a pairing handshake"
 
 pull() {
@@ -122,6 +127,7 @@ wait_for_state recording '.recording and (.takeID | length > 0) and .matchName =
 take=$(control GET recording | jq -er .takeID) || fail "Missing take ID"
 wait_for_state stream '.recording and (.streaming | not) and .previewEnabled and (.main.enabled | not) and .main.reason == "recording"'
 if control PUT recording '{"recording":false,"takeID":"wrong"}' >/dev/null; then fail "Wrong take stopped recording"; fi
+control PUT stream '{"mode":"manual"}' 409 >/dev/null || fail "Mode write not blocked during recording"
 sleep 4
 control PUT recording "{\"recording\":false,\"takeID\":\"$take\"}" >/dev/null || fail "Cannot stop matching take"
 wait_for_state recording '(.recording or .stopping | not) and .savedBytes > 0 and .durationMs > 0 and .error == ""'
@@ -134,6 +140,23 @@ for route in files files/00000000-0000-0000-0000-000000000000; do
   response=$(timeout 6 adb shell -T "printf '%b' 'GET /v1/$route HTTP/1.1\r\nHost: $ip\r\nRange: bytes=0-1023\r\n\r\n' | toybox nc $ip 9124")
   [[ "$response" == HTTP/1.1\ 404* ]] || fail "Expected 404 for retired route $route"
 done
+
+# Check recommendations after the media tests so a codec change cannot affect them.
+wait_for_state camera '.ready'
+wait_for_state stream '.ready and .modeWritable and (.recording or .stopping or .streaming | not)'
+control PUT stream '{"mode":"sports","fps":30}' 400 >/dev/null || fail "Mixed mode update accepted"
+for mode in endurance balanced sports; do
+  control PUT stream "{\"mode\":\"$mode\"}" >/dev/null || fail "Cannot select $mode"
+  wait_for_state stream ".ready and .mode == \"$mode\" and .adaptiveBitrate"
+done
+control PUT stream '{"mode":"sports"}' 200 >/dev/null || fail "Mode selection not idempotent"
+params='[.resolution,.fps,.codec,.bitrate,.recordingBitrate,.gop,.adaptiveBitrate,.output]'
+before=$(control GET stream | jq -ce "select(.gop == 5) | $params") || fail "Unexpected sports settings"
+image=$(control GET director | jq -ce '[.shutterDenominator,.stabilization]') || fail "No image settings"
+control PUT stream '{"mode":"manual"}' 202 >/dev/null || fail "Cannot select manual"
+wait_for_state stream ".ready and .mode == \"manual\" and $params == $before"
+wait_for_state director "[.shutterDenominator,.stabilization] == $image"
+echo "Stream mode control passed"
 
 adb logcat -d > "$OUT/logcat.txt" || true
 echo "Smoke test passed"

@@ -15,6 +15,20 @@ class StreamControlTest {
         assertTrue(parse("""{"adaptiveBitrate":true}""")!!.manual)
     }
 
+    @Test fun modeIsAnExclusiveCommand() {
+        for (mode in StreamMode.entries) {
+            val name = mode.name.lowercase()
+            val patch = parse(""" { "mode" : "$name" } """)
+            assertEquals(StreamUpdate(mode = mode), patch)
+            assertTrue(patch!!.valid())
+        }
+        for (bad in listOf("""{"mode":"auto"}""", """{"mode":"SPORTS"}""", """{"mode":true}""",
+                """{"mode":1}""", """{"mode":null}""", """{"mode":"1920x1080"}""", """{"resolution":"sports"}""",
+                """{"mode":"sports","mode":"manual"}""", """{"mode":"manual","fps":30}""",
+                """{"streaming":false,"mode":"sports"}""", """{"mode":"balanced","previewEnabled":true}""",
+                """{"modeWritable":true}""")) assertNull(bad, parse(bad))
+    }
+
     @Test fun independentRecordingRate() {
         val file = parse("""{"resolution":"3840x2160","fps":60,"recordingBitrate":100}""")!!
         assertEquals(100, file.recordingBitrate)

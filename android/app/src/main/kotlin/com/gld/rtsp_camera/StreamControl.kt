@@ -11,7 +11,7 @@ import org.json.JSONObject
 internal data class StreamUpdate(
     val streaming: Boolean? = null, val resolution: String? = null, val fps: Int? = null,
     val bitrate: Int? = null, val gop: Int? = null, val adaptiveBitrate: Boolean? = null,
-    val recordingBitrate: Int? = null, val previewEnabled: Boolean? = null
+    val recordingBitrate: Int? = null, val previewEnabled: Boolean? = null, val mode: StreamMode? = null
 ) {
     val manual get() = bitrate != null || gop != null || adaptiveBitrate != null
 
@@ -21,7 +21,7 @@ internal data class StreamUpdate(
     companion object {
         // Restrict the wire format to a flat object. JSONObject alone silently accepts
         // duplicate keys, trailing commas and numeric strings.
-        private val field = Regex("""[ \t\r\n]*"([A-Za-z]+)"[ \t\r\n]*:[ \t\r\n]*(true|false|-?(?:0|[1-9][0-9]*)|"[0-9]+x[0-9]+")[ \t\r\n]*""")
+        private val field = Regex("""[ \t\r\n]*"([A-Za-z]+)"[ \t\r\n]*:[ \t\r\n]*(true|false|-?(?:0|[1-9][0-9]*)|"([0-9]+x[0-9]+)"|"([a-z]+)")[ \t\r\n]*""")
         fun parse(data: ByteArray): StreamUpdate? {
             val body = runCatching { data.decodeToString(throwOnInvalidSequence = true) }.getOrNull()
                 ?.trim(' ', '\t', '\r', '\n') ?: return null
@@ -29,12 +29,13 @@ internal data class StreamUpdate(
             val seen = mutableSetOf<String>()
             var patch = StreamUpdate()
             for (part in body.substring(1, body.length - 1).split(',')) {
-                val (key, value) = field.matchEntire(part)?.destructured ?: return null
+                val (key, value, resolution, mode) = field.matchEntire(part)?.destructured ?: return null
                 if (!seen.add(key)) return null
                 patch = when (key) {
                     "previewEnabled" -> patch.copy(previewEnabled = value.toBooleanStrictOrNull() ?: return null)
                     "streaming" -> patch.copy(streaming = value.toBooleanStrictOrNull() ?: return null)
-                    "resolution" -> if (value.startsWith('"')) patch.copy(resolution = value.trim('"')) else return null
+                    "mode" -> patch.copy(mode = StreamMode.entries.firstOrNull { it.name.lowercase() == mode } ?: return null)
+                    "resolution" -> if (resolution.isNotEmpty()) patch.copy(resolution = resolution) else return null
                     "fps" -> patch.copy(fps = value.toIntOrNull() ?: return null)
                     "bitrate" -> patch.copy(bitrate = value.toIntOrNull() ?: return null)
                     "recordingBitrate" -> patch.copy(recordingBitrate = value.toIntOrNull() ?: return null)
@@ -43,7 +44,7 @@ internal data class StreamUpdate(
                     else -> return null
                 }
             }
-            return patch.takeIf { (it.streaming == null && it.previewEnabled == null) || seen.size == 1 }
+            return patch.takeIf { (it.streaming == null && it.previewEnabled == null && it.mode == null) || seen.size == 1 }
         }
     }
 }
@@ -279,7 +280,7 @@ internal class StreamControl(
                 .put("recordingBitrate", minOf(s.recordingBitrate, current.maxRecordingBitrate))
                 .putBitrates(current.maxRecordingBitrate)
                 .put("gop", s.gop).put("adaptiveBitrate", s.adaptiveBitrate)
-                .put("mode", s.streamMode.name.lowercase()).put("formats", formats)
+                .put("mode", s.streamMode.name.lowercase()).put("modeWritable", true).put("formats", formats)
             val diag = stream.streamDiagnostics()
             snapshot.put("rtspPort",s.rtspPort).put("mainPath",s.rtspPath).put("previewPath",s.previewPath)
                 .put("codec",current.codec).put("audioEnabled",s.audioEnabled).put("previewEnabled",s.remotePreview)
@@ -309,6 +310,15 @@ internal class StreamControl(
             ui.chooseOutput(false)
             stream.startAll()
             return if (stream.isStreaming()) CameraReply.accepted else CameraReply.busy
+        }
+
+        patch.mode?.let { mode ->
+            if (active || !controlsReady) return CameraReply.busy
+            if (mode == s.streamMode) return ok
+            ui.deactivateDial()
+            if (mode == StreamMode.MANUAL) s.saveProfileImageSettings()
+            ui.selectStreamMode(mode)
+            return CameraReply.accepted
         }
 
         val size = patch.resolution ?: s.resolution

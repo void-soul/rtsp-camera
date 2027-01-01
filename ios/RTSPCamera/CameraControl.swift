@@ -141,6 +141,7 @@ struct CameraReply {
 struct StreamUpdate: Equatable {
     var streaming: Bool?
     var previewEnabled: Bool?
+    var mode: StreamMode?
     var resolution: String?
     var fps: Int?
     var bitrate: Int?
@@ -171,6 +172,10 @@ struct StreamUpdate: Equatable {
                 if pair[0] == #""streaming""# { update.streaming = flag }
                 else if pair[0] == #""previewEnabled""# { update.previewEnabled = flag }
                 else { update.adaptiveBitrate = flag }
+            case #""mode""#:
+                guard value.first == "\"", value.last == "\"",
+                      let mode = StreamMode(rawValue: String(value.dropFirst().dropLast())) else { return nil }
+                update.mode = mode
             case #""resolution""#:
                 guard value.range(of: #"\A"[0-9]+x[0-9]+"\z"#, options: .regularExpression) != nil else { return nil }
                 update.resolution = String(value.dropFirst().dropLast())
@@ -184,7 +189,8 @@ struct StreamUpdate: Equatable {
             default: return nil
             }
         }
-        guard !seen.isEmpty, (update.streaming == nil && update.previewEnabled == nil) || seen.count == 1 else { return nil }
+        let exclusive = update.streaming != nil || update.previewEnabled != nil || update.mode != nil
+        guard !seen.isEmpty, !exclusive || seen.count == 1 else { return nil }
         return update
     }
 }
@@ -345,7 +351,7 @@ extension StreamManager {
                 "starting": starting, "stopping": isStopping, "resolution": s.resolution, "fps": s.fps,
                 "recordingBitrate": s.recordingBitrate,
                 "bitrate": s.bitrate, "gop": s.gop, "adaptiveBitrate": s.adaptiveBitrate,
-                "mode": s.streamMode.rawValue, "formats": formats
+                "mode": s.streamMode.rawValue, "modeWritable": true, "formats": formats
             ]
             status.merge(streamDiagnostics()) { _, new in new }
             status.merge(RecordingRate.fields(s.maxRecordingBitrate)) { _, new in new }
@@ -377,6 +383,23 @@ extension StreamManager {
             UserDefaults.standard.set(false, forKey: "recordToDisk")
             startServer()
             return isServerRunning ? .accepted : .busy
+        }
+
+        if let mode = patch.mode {
+            guard !isServerRunning else { return .busy }
+            guard mode != s.streamMode else { return ok }
+            if mode == .manual {
+                // Keep the current motion limit (auto ISO), not a fixed shutter with the same denominator.
+                let saved = LensSettings(capture.activeLensID)
+                let target = s.streamMode.exposure(fps: s.fps) ?? capture.exposure
+                saved.exposure = .init(mode: capture.exposureLimits.allows(target) ? target : capture.exposure)
+                saved.stabilization = capture.isOISEnabled
+                s.streamMode = .manual
+            } else {
+                guard selectRecommendedMode(mode) else { return .unsupported }
+            }
+            remoteSettingsRevision &+= 1
+            return .accepted
         }
 
         let key = patch.resolution ?? s.resolution

@@ -175,6 +175,14 @@ class SettingsManager(context: Context) {
         prefs.edit().putString(LensSettings.key(id, "controls"), settings.encode()).apply()
     }
 
+    // A remote switch to manual keeps this lens's effective exposure and stabilization.
+    internal fun saveProfileImageSettings() {
+        prefs.edit().putInt(imageKey("shutter"), shutter)
+            .putBoolean(imageKey("manual_iso"), false)
+            .putBoolean(imageKey("low_light"), lowLight)
+            .putBoolean(imageKey("stabilization"), stabilization).apply()
+    }
+
     // Old global preferences seed each lens until the user customizes it.
     // Profile and format constraints only affect the effective value.
     var shutter: Int

@@ -206,6 +206,27 @@ class StreamManager: NSObject, ObservableObject {
         }
     }
     
+    func canSelectMode(_ mode: StreamMode) -> Bool {
+        let s = SettingsManager.shared
+        guard let exposure = mode.exposure(fps: s.fps) else { return true }
+        return (!isServerRunning || s.videoCodec == "h265") && cameraManager.exposureLimits.allows(exposure)
+    }
+
+    func selectRecommendedMode(_ mode: StreamMode) -> Bool {
+        let s = SettingsManager.shared
+        guard let exposure = mode.exposure(fps: s.fps), canSelectMode(mode) else { return false }
+        let previous = s.streamMode.exposure(fps: s.fps)
+        s.streamMode = mode
+        let reset = s.applyRecommendation(hdr: cameraManager.hdr)
+        cameraManager.setOIS(false, persist: false)
+        // Preserve an AE lock for identical targets, but supersede a pending mode change.
+        if cameraManager.exposure != exposure || (previous != nil && previous != exposure) {
+            cameraManager.setExposure(exposure, persist: false)
+        }
+        applyEncoderSettings(resetNetwork: reset)
+        return true
+    }
+
     func applyCaptureSettings(resetNetwork: Bool = false) {
         let s = SettingsManager.shared
         s.fps = cameraManager.cameraCaps.validatedFPS(s.fps, for: s.resolution)

@@ -1142,6 +1142,17 @@ Swift.print("Remote camera controls and command validation passed")
 
 func checkStreamUpdates() {
     func parse(_ text: String) -> StreamUpdate? { StreamUpdate.parse(Data(text.utf8)) }
+    for mode in StreamMode.allCases {
+        let update = parse(#" { "mode" : "\#(mode.rawValue)" } "#)
+        precondition(update == StreamUpdate(mode: mode) && update?.valid == true)
+    }
+    for bad in [#"{"mode":"auto"}"#, #"{"mode":"SPORTS"}"#, #"{"mode":true}"#,
+                #"{"mode":1}"#, #"{"mode":null}"#, #"{"mode":"1920x1080"}"#, #"{"resolution":"sports"}"#,
+                #"{"mode":"sports","mode":"manual"}"#, #"{"mode":"manual","fps":30}"#,
+                #"{"streaming":false,"mode":"sports"}"#, #"{"mode":"balanced","previewEnabled":true}"#,
+                #"{"modeWritable":true}"#] {
+        precondition(parse(bad) == nil, bad)
+    }
     precondition(parse(#"{"streaming":true}"#) == StreamUpdate(streaming: true))
     precondition(parse(#"{"streaming":false}"#) == StreamUpdate(streaming: false))
     let batch = parse(#" { "gop" : 3, "fps":60, "resolution":"1920x1080", "adaptiveBitrate":false,"bitrate":25 } "#)

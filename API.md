@@ -24,7 +24,7 @@ curl --http1.1 -fsS "$base/status"
 | [GET /v1/recording](#查询录制状态) | 查询控制方式、目录、分段、录制状态、保存结果及可用容量 | 200 |
 | [PUT /v1/recording](#开始和停止录制) | 设置分段或远程启停 MP4 录制 | 200 或 202 |
 | [GET /v1/stream](#查询推流状态) | 查询推流状态、设置和可用格式 | 200 |
-| [PUT /v1/stream](#写入推流设置) | 单独启停推流或批量修改视频参数 | 200 或 202 |
+| [PUT /v1/stream](#写入推流设置) | 单独启停推流、切换配置模式或批量修改视频参数 | 200 或 202 |
 | [GET /v1/camera](ios/SYNC.md#get-v1camera) | 查询镜头、控制范围、就绪状态和当前设置 | 200 |
 | [PUT /v1/camera](ios/SYNC.md#put-v1camera) | 每次写入一项相机设置 | 202 |
 | [GET /v1/director](#控制台状态) | 查询取景参数、电量、热状态及录制性能 | 200 |
@@ -80,7 +80,7 @@ curl --http1.1 -fsS "$base/stream" | jq '{rtspPort,mainPath,previewPath,main,pre
 
 ### 拍摄预设和辅助工具
 
-相机底部点「配置」，可按当前分辨率和帧率选择长效、均衡或高速运动，也可点「保存与套用预设」复用固定参数。相机与控制台可保存、复制或粘贴同一份 JSON 预设，支持足球、室内、直播、长时间四个内置方案。示例使用 1080p60。
+相机底部点「配置」，可按当前分辨率和帧率选择长效、均衡或高速运动，也可点「保存与套用预设」复用固定参数。相机与控制台可保存、复制或粘贴同一份 JSON 预设，支持足球、室内、直播、长时间四个内置方案。示例使用 1080p60。远程选择推荐配置见[切换配置模式](#切换配置模式)。固定参数预设仍使用下方的 v1 JSON，不含 `mode`。
 
 ```json
 {"version":1,"name":"训练","resolution":"1920x1080","fps":60,"bitrate":25,"recordingBitrate":60,"gop":5,"adaptiveBitrate":true,"shutter":500,"stabilization":false}
@@ -426,6 +426,7 @@ curl --http1.1 -fsS "$base/stream"
   "gop": 5,
   "adaptiveBitrate": true,
   "mode": "manual",
+  "modeWritable": true,
   "formats": [
     {"resolution": "3840x2160", "fps": [60, 30, 24]},
     {"resolution": "1920x1080", "fps": [120, 60, 30, 24]}
@@ -437,7 +438,7 @@ curl --http1.1 -fsS "$base/stream"
 - `orientation` 和 `effectiveOrientation` 与 [GET /v1/camera](#拍摄方向) 一致。只通过 `PUT /v1/camera` 写入 `orientation`。
 - `outputWidth` 和 `outputHeight` 是按当前方向输出的主流或录像宽、高，单位为像素。自动模式待机时，手机转向可能改变这两个值。启动后请重新查询。
 - `resolution` 和 `formats[].resolution` 始终采用横屏规格，竖屏 1080 × 1920 仍使用 `"1920x1080"`。切镜头、切换 HDR 或编码后重新查询 `formats`。只选同一项下的分辨率和帧率，不要把某个分辨率的最高帧率用于所有分辨率。
-- `mode` 为 `manual`、`endurance`、`balanced` 或 `sports`，只读。只改分辨率或帧率时保留当前模式，推荐模式可能重新计算其他参数。显式设置 RTSP 码率、GOP 或自适应开关会切到手动模式，与手机界面操作一致。
+- `mode` 为 `manual`、`endurance`、`balanced` 或 `sports`。`modeWritable: true` 表示该版本支持[切换配置模式](#切换配置模式)，即使忙碌也保持为 true。缺失或为 false 时只显示当前模式，不发送模式写入。只改分辨率或帧率时保留当前模式，推荐模式可能重新计算其他参数。显式设置 RTSP 码率、GOP 或自适应开关会切到手动模式，与手机界面操作一致。
 
 - `bitrate` 始终是 RTSP 视频目标。`recordingBitrate` 为当前格式下有效的 MP4 视频目标。升级时从原码率初始化一次，此后两者分别记忆。仅修改 `recordingBitrate` 保持 `mode`、`output` 和 RTSP 参数不变，也不会开录。分辨率或编码变化导致上限降低时，回读值暂时限制到上限。换回原配置后仍可使用原目标。
 - `maxRecordingBitrate` 是当前手机和配置的可选上限，只读，单位为整数 Mbps。应用上限为 720p 等小尺寸 60、1080p 最高 30 fps 时 100 或更高帧率时 120、1440p 150、4K H.264 150、4K HEVC 200。通常还会按编码器报告的上限下调。iOS 若没有报告具体的最大平均码率，按格式限制，硬件查询失败时最多 60。Android 在未找到匹配的硬件编码器范围时最多 60。切换格式后请重新查询。
@@ -445,12 +446,27 @@ curl --http1.1 -fsS "$base/stream"
 - `bitrateOptions` 和 `recordingBitrateOptions` 是当前配置下从小到大排列的预设档位，包含实际可设置的上限。例如上限为 92 时，80 之后显示 92，不显示 100。接口也接受 1 至上限之间的其他整数，控制端可补上自定义的当前值。录制保留热保护，不受网络自适应降速影响。设置上限不保证存储持续写入速度或实测码率。
 - 多机统一设置应取所选设备档位交集，另可加入各机上限中的最小值。旧版本缺失档位数组时，按上限过滤本地预设。缺失 `maxBitrate` 时沿用 RTSP 60 Mbps。缺失 `maxRecordingBitrate` 时隐藏独立录制设置。若缺少按格式的上限表，先切格式，等待就绪后重新读取当前上限。
 
+### 切换配置模式
+
+Android 和 iOS 均通过 `PUT /v1/stream` 单独写入模式。先读 `GET /v1/stream`，确认 `modeWritable` 和 `ready` 为 true，`streaming`、`starting`、`recording`、`stopping` 均为 false，并确认 `GET /v1/camera` 已就绪。以下示例选择高速运动。
+
+```sh
+curl --http1.1 -fsS -X PUT "$base/stream" -H 'Content-Type: application/json' -d '{"mode":"sports"}'
+curl --http1.1 -fsS "$base/stream"
+```
+
+- `endurance`（长效）、`balanced`（均衡）、`sports`（高速运动）按本机分辨率、帧率、HDR 和设备能力选择推荐参数。编码、RTSP 码率、GOP、网络自适应、快门、防抖及 Android 发送队列可能变化。各机位应分别回读，不要用同名固定预设的数值覆盖。
+- `manual`（手动）保留当前视频参数，将当前模式的快门和防抖保存为该镜头的手动设置。iOS 运动模式保留自动曝光的时长上限。切换模式会在本机保存，不启停推流或录制，不切换输出，也不改写保存的 MP4 目标码率。
+- 空闲时重复选择当前模式返回 200，切换返回 202。轮询 `GET /v1/stream` 确认 `ready`、`mode` 和实际视频设置，快门、防抖用 `GET /v1/director` 确认。超时先回读，避免重复写入。
+- 未知模式、大小写错误、重复键、与其他字段混发或写入只读的 `modeWritable` 返回 400。机位未就绪、切换镜头、推流（包括无人观看）、录制及启停期间返回 409。设备不支持目标模式时返回 422，例如 iOS 当前格式不支持运动模式的曝光限制。
+
 ### 写入推流设置
 
 启停命令和参数分开发送。一次可修改多个设置，未通过校验时整批拒绝。返回 200 表示目标状态已满足，202 表示已受理。请等待状态回读匹配再继续操作。设备能力检查通过后仍可能因系统中断、端口占用、过热或编码器故障而启动失败。
 
 | 字段 | 值 | 推流中可写 |
 | --- | --- | --- |
+| `mode` | 单独发送 `"endurance"`、`"balanced"`、`"sports"` 或 `"manual"`，仅在 `modeWritable == true` 时使用 | 否，须空闲 |
 | `streaming` | 单独发送布尔值，`true` 开始、`false` 停止 | 是，停止会断开主码流和预览流客户端 |
 | `resolution` | `formats[].resolution` 字符串，如 `"1920x1080"` | 更改时先停止，在线改分辨率返回 409 |
 | `fps` | 目标分辨率对应的整数帧率 | 是，重配期间可能短暂停帧 |
@@ -607,7 +623,7 @@ curl --http1.1 -i -X PUT -H 'Content-Type: application/json' \
 
 | 状态码 | 处理方式 |
 | --- | --- |
-| 400 | 检查 JSON、字段类型和正文长度。相机写入只能有一个字段。推流启停不能和参数混发 |
+| 400 | 检查 JSON、字段类型和正文长度。相机写入只能有一个字段。推流启停、配置模式、预览流开关须各自单独发送 |
 | 404 | 检查方法、路径、大小写、HTTP 版本和 App 版本 |
 | 409 | 检查前台状态、相机和麦克风权限。相机忙时重新查询就绪状态，改分辨率前先停流。单次对时前先停用 NTP，立即采样前则要先配置 NTP |
 | 422 | 镜头、参数或分辨率与帧率组合不受支持，重新读取当前镜头的能力和范围 |
