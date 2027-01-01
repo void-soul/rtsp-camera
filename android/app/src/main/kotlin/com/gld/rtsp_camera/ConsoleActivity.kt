@@ -406,8 +406,7 @@ class ConsoleActivity : AppCompatActivity() {
             val lens = lensLabels(camera)[camera.optString("lens")]
             return if (lens == null || !client.online) displayName() else displayName()+"  ·  "+lens
         }
-        fun displayName() = prefs.getString("alias."+client.identity,"").orEmpty()
-            .ifBlank { client.last.optString("cameraName").ifBlank { client.identity.ifEmpty { client.ip } } }
+        fun displayName() = client.last.optString("cameraName").ifBlank { client.identity.ifEmpty { client.ip } }
         val root = row(true)
         val name = text(client.ip,13,true).apply {
             ellipsize = android.text.TextUtils.TruncateAt.END
@@ -779,6 +778,7 @@ class ConsoleActivity : AppCompatActivity() {
             focus.text = when (val f = lensState.optString("focus","—")) { "auto" -> "AF"; else -> f }
             status.setOnClickListener {
                 val details = listOf(
+                    c.identity+" · "+c.ip,
                     powerLabel()+"    "+heatLabel,
                     streamText(format),
                     s.optString("takeID"), recordingMeters(s),
@@ -792,24 +792,7 @@ class ConsoleActivity : AppCompatActivity() {
                         String.format(Locale.US,"  %+.2f ms",d.optDouble("firstAt")-d.optDouble("startAt")) else "",
                     if (rtsp) "" else d.optString("sessionID"), if (rtsp) "" else s.optString("file"), error
                 )
-                AlertDialog.Builder(this@ConsoleActivity).setTitle(c.identity+" · "+c.ip)
-                    .setNeutralButton(tr("控制台别名","Console alias")) { _,_ ->
-                        val field = EditText(this@ConsoleActivity).apply {
-                            isSingleLine = true
-                            filters = arrayOf(android.text.InputFilter.LengthFilter(20))
-                            hint = tr("如左侧球门","e.g. Left goal")
-                            setText(prefs.getString("alias."+c.identity,""))
-                            selectAll()
-                        }
-                        AlertDialog.Builder(this@ConsoleActivity).setTitle(tr("控制台别名","Console alias"))
-                            .setMessage(tr("只在本控制台显示，清空可恢复相机名称。","Local to this console. Clear to show the camera name."))
-                            .setView(field)
-                            .setNegativeButton(android.R.string.cancel,null)
-                            .setPositiveButton(android.R.string.ok) { _,_ ->
-                                prefs.edit().putString("alias."+c.identity,field.text.toString().trim()).apply()
-                                name.text = title()
-                            }.show()
-                    }
+                AlertDialog.Builder(this@ConsoleActivity).setTitle(displayName())
                     .setMessage(details.filter { it.isNotBlank() }.joinToString("\n")).setPositiveButton(android.R.string.ok,null).show()
             }
             val stop = active() || live()

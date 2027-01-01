@@ -72,7 +72,6 @@ struct ConsoleLenses {
     let client: ConsoleClient
     nonisolated var id: String { client.ip }
     @Published var identity: String
-    @Published var alias = ""
     @Published var director = ConsoleJSON()
     @Published var disk = ConsoleJSON()
     @Published var lens = ConsoleJSON() {
@@ -160,16 +159,10 @@ struct ConsoleLenses {
     var streaming: Bool { rtsp && (format.flag("streaming") || format.flag("starting")) }
     var streamReady: Bool { rtsp && problem.isEmpty && format.flag("ready") && !format.flag("stopping") && !active }
     var name: String {
-        if !alias.isEmpty { return alias }
         let camera = disk.string("cameraName")
         return camera.isEmpty ? (identity.isEmpty ? id : identity) : camera
     }
 
-    func rename(_ value: String) {
-        guard !identity.isEmpty else { return }
-        alias = String(value.trimmingCharacters(in: .whitespacesAndNewlines).prefix(20))
-        UserDefaults.standard.set(alias, forKey: "console.alias." + identity)
-    }
     var nextStatus = 0.0
     var changed: () -> Void = {}
     private var poll: Task<Void, Never>?
@@ -179,9 +172,7 @@ struct ConsoleLenses {
         self.client = client
         let level = UserDefaults.standard.object(forKey: "console.quality." + client.ip) as? Int
         quality = level.flatMap { (0...2).contains($0) ? $0 : nil } ?? 1
-        let saved = UserDefaults.standard.string(forKey: "console.id." + client.ip) ?? ""
-        identity = saved
-        alias = UserDefaults.standard.string(forKey: "console.alias." + saved) ?? ""
+        identity = UserDefaults.standard.string(forKey: "console.id." + client.ip) ?? ""
     }
 
     func stop() async -> StopReceipt {
@@ -275,7 +266,6 @@ struct ConsoleLenses {
                           f.string("cameraID") == d.string("cameraID") else { throw ConsoleError.identity }
                     if identity.isEmpty {
                         identity = d.string("cameraID")
-                        alias = UserDefaults.standard.string(forKey: "console.alias." + identity) ?? ""
                         UserDefaults.standard.set(identity, forKey: "console.id." + id)
                     }
                     director = d

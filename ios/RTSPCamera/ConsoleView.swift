@@ -731,19 +731,11 @@ private struct AddCamera: View {
 }
 
 private struct CameraDetails: View {
-    @State private var alias = ""
     @ObservedObject var peer: ConsolePeer
     var body: some View {
         let d = peer.director, s = peer.disk
         List {
             Text(peer.identity + "    " + peer.id).font(.headline.monospacedDigit())
-            if !peer.identity.isEmpty {
-                HStack {
-                    TextField(consoleText("控制台别名，仅本机显示", "Console alias, local only"), text: $alias)
-                        .onSubmit { peer.rename(alias) }
-                    Button(consoleText("保存名称", "Save name")) { peer.rename(alias); alias = peer.alias }.buttonStyle(.borderless)
-                }.onAppear { alias = peer.alias }
-            }
             if !peer.problem.isEmpty { Text(peer.problem).foregroundColor(.orange) }
             Text("\(peer.format.outputDimensions)   \(peer.format["fps"] as? Int ?? 0) fps   GOP \(peer.format["gop"] as? Int ?? 0)")
             if peer.problem.isEmpty {
