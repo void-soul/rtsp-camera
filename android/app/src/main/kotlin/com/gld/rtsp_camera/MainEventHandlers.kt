@@ -148,12 +148,9 @@ class MainEventHandlers(
         }
         activity.findViewById<View>(android.R.id.content).setOnClickListener { uiController.toggleUI() }
         uiController.surfaceView.setOnClickListener { uiController.toggleUI() }
-        uiController.btnFlash.setOnClickListener { uiController.callback?.onToggleFlash() }
         uiController.btnAudio.setOnClickListener { uiController.callback?.onToggleAudio() }
         uiController.btnPreview.setOnClickListener { uiController.callback?.onTogglePreview() }
         uiController.btnSettings.setOnClickListener { uiController.showSettings(it) }
-        uiController.btnPerfToggle.setOnClickListener { uiController.togglePerfMonitor() }
-        uiController.btnHelp.setOnClickListener { uiController.showHelpDialog() }
 
         activity.findViewById<View>(R.id.btnParamZoomLayout).setOnClickListener { uiController.activateDial("zoom") }
         activity.findViewById<View>(R.id.btnParamExpLayout).setOnClickListener { uiController.activateDial("ev") }
@@ -161,14 +158,9 @@ class MainEventHandlers(
 
         uiController.tvBitrate.setOnClickListener { uiController.showBitratePopup(it as View) }
         uiController.tvFps.setOnClickListener { uiController.showFpsPopup(it as View) }
-        uiController.tvGop.setOnClickListener { uiController.showGopPopup(it as View) }
-        uiController.tvQueue.setOnClickListener { uiController.showQueuePopup(it as View) }
-        uiController.tvCodec.setOnClickListener { uiController.showCodecPopup(it as View) }
-
-        activity.findViewById<View>(R.id.btnStabLayout).setOnClickListener { uiController.toggleStabilization() }
+        activity.findViewById<View>(R.id.btnProfileLayout).setOnClickListener { uiController.showProfilePopup(it) }
+        activity.findViewById<View>(R.id.btnImageLayout).setOnClickListener { uiController.showImagePopup(it) }
         activity.findViewById<View>(R.id.btnWbLayout).setOnClickListener { uiController.showWbPopup(it as View) }
-        activity.findViewById<View>(R.id.btnFilterLayout).setOnClickListener { uiController.showFilterPopup(it as View) }
-        uiController.tvLanguage.setOnClickListener { uiController.showLanguagePopup(it as View) }
         uiController.tvResolution.setOnClickListener { uiController.showResolutionPopup(it as View) }
 
         activity.findViewById<View>(R.id.btnParamFocusLayout).setOnLongClickListener { uiController.deactivateDial(); uiController.callback?.onResetAutoFocus(); true }

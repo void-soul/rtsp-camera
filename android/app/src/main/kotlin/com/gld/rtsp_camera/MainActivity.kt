@@ -204,7 +204,6 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         isOnScreen = true
-        shootingTools.resume()
         // Remote status needs the battery reading even with the local HUD hidden.
         try {
             ContextCompat.registerReceiver(this, batteryReceiver,
@@ -228,7 +227,7 @@ class MainActivity : AppCompatActivity() {
         batteryTempC = null
         super.onStop()
         isOnScreen = false
-        shootingTools.pause()
+        shootingTools.unlock()
         cameraManager.finder.clear()
         ad.stop()
         // CameraX may never produce the first format/frame with a stopped lifecycle.
@@ -299,16 +298,15 @@ class MainActivity : AppCompatActivity() {
             tvCenterUrl = findViewById(R.id.tvCenterUrl); tvCenterClient = findViewById(R.id.tvCenterClient)
             tvStreamUrl = findViewById(R.id.tvStreamUrl); tvClientIp = findViewById(R.id.tvClientIp)
             tvResolution = findViewById(R.id.tvResolution); tvBitrate = findViewById(R.id.tvBitrate)
-            tvFps = findViewById(R.id.tvFps); tvGop = findViewById(R.id.tvGop)
-            tvQueue = findViewById(R.id.tvQueue)
-            tvCodec = findViewById(R.id.tvCodec)
-            tvLanguage = findViewById(R.id.tvLanguage)
+            tvFps = findViewById(R.id.tvFps)
             tvZoomValue = findViewById(R.id.tvZoomValue); tvExpValue = findViewById(R.id.tvExpValue)
             tvFocusValue = findViewById(R.id.tvFocusValue)
-            fabAction = findViewById(R.id.fabAction); btnSettings = findViewById(R.id.btnSettings); btnHelp = findViewById(R.id.btnHelp)
-            btnFlip = findViewById(R.id.btnFlip); btnFlash = findViewById(R.id.btnFlash)
+            fabAction = findViewById(R.id.fabAction); btnSettings = findViewById(R.id.btnSettings)
+            btnFlip = findViewById(R.id.btnFlip)
             btnAudio = findViewById(R.id.btnAudio); btnPreview = findViewById(R.id.btnPreview)
-            tvWbValue = findViewById(R.id.tvWbValue); tvFilterValue = findViewById(R.id.tvFilterValue)
+            tvWbValue = findViewById(R.id.tvWbValue)
+            tvImageValue = findViewById(R.id.tvImageValue)
+            tvProfileValue = findViewById(R.id.tvProfileValue)
             layoutBottomControls = findViewById(R.id.layoutBottomControls)
             layoutTopControls = findViewById(R.id.layoutTopControls)
             rulerWheel = findViewById(R.id.rulerWheel)
@@ -319,7 +317,6 @@ class MainActivity : AppCompatActivity() {
             tvCenterTransport = findViewById(R.id.tvCenterTransport)
             tvWifi = findViewById(R.id.tvWifi)
             viewAlertBorder = findViewById(R.id.viewAlertBorder)
-            btnPerfToggle = findViewById(R.id.btnPerfToggle)
             layoutPerfMonitor = findViewById(R.id.layoutPerfMonitor)
             tvPerfNetwork = findViewById(R.id.tvPerfNetwork)
             tvPerfCpu = findViewById(R.id.tvPerfCpu)
@@ -328,7 +325,6 @@ class MainActivity : AppCompatActivity() {
             tvPerfFpsQueue = findViewById(R.id.tvPerfFpsQueue)
             tvPerfFrames = findViewById(R.id.tvPerfFrames)
             tvPerfRtp = findViewById(R.id.tvPerfRtp)
-            tvStabValue = findViewById(R.id.tvStabValue)
             tvSyncBadge = findViewById(R.id.tvSyncBadge)
             tvWarning = findViewById(R.id.tvWarning)
         }
@@ -478,7 +474,7 @@ class MainActivity : AppCompatActivity() {
 
     fun updatePerfMonitorPolling() {
         stopPerfMonitor()
-        if (settingsManager.perfMonitorEnabled) {
+        if (settingsManager.perfMonitorEnabled && uiController.isUiVisible) {
             showBatteryTemperature()
             perfMonitor = PerformanceMonitor()
             perfHandler.post(perfRunnable)

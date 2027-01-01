@@ -63,6 +63,7 @@
     <string name="notif_channel">RTSP 推流</string>
     <string name="notif_channel_desc">推流时显示推流状态</string>
     <string name="param_stab">防抖</string>
+    <string name="capture_profile">配置</string>
     <string name="auto_profile">推荐模式</string>
     <string name="adaptive_bitrate">自适应码率</string>
     <string name="bind_title">监听地址</string>

@@ -96,7 +96,7 @@
         android:paddingBottom="20dp"
         app:layout_constraintTop_toTopOf="parent">
 
-        <!-- ====== 左侧：分辨率 / 码率 / 帧率 / 关键帧 / 队列 / 编码 ====== -->
+        <!-- ====== 左侧：分辨率 / 码率 / 帧率 ====== -->
         <LinearLayout
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -105,9 +105,6 @@
             <TextView android:id="@+id/tvResolution" style="@style/TopChip" android:text="1920x1080" />
             <TextView android:id="@+id/tvBitrate" style="@style/TopChip" android:text="10 Mbps" />
             <TextView android:id="@+id/tvFps" style="@style/TopChip" android:text="30 FPS" android:textColor="@color/text_accent" />
-            <TextView android:id="@+id/tvGop" style="@style/TopChip" android:text="K:60" />
-            <TextView android:id="@+id/tvQueue" android:visibility="gone" style="@style/TopChip" android:text="Q:5" />
-            <TextView android:id="@+id/tvCodec" android:visibility="gone" style="@style/TopChip" android:text="H.265" />
         </LinearLayout>
         <!-- ====== 中间：RTSP 地址 (弹性空间 + 可点击复制) ====== -->
         <FrameLayout
@@ -207,21 +204,16 @@
             </LinearLayout>
         </FrameLayout>
 
-        <!-- ====== 右侧：语言 / 预览 / 音频 / 闪光灯 / 翻转 / 网络 / 性能 / 帮助 ====== -->
+        <!-- ====== 右侧：预览 / 音频 / 翻转 / 设置 ====== -->
         <LinearLayout
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
             android:orientation="horizontal">
-            <TextView android:id="@+id/tvLanguage" android:visibility="gone" style="@style/TopChip" android:text="中"
-                android:textColor="@color/text_secondary" android:layout_marginEnd="2dp" />
-
             <ImageButton android:id="@+id/btnPreview" style="@style/TopIcon"
                 android:src="@drawable/ic_eye" android:contentDescription="Preview" />
             <ImageButton android:id="@+id/btnAudio" style="@style/TopIcon"
                 android:src="@drawable/ic_mic" android:contentDescription="Audio" />
-            <ImageButton android:id="@+id/btnFlash" style="@style/TopIcon"
-                android:src="@drawable/ic_flash_off" android:contentDescription="Flash" />
             <TextView android:id="@+id/btnFlip"
                 android:layout_width="56dp" android:layout_height="36dp"
                 android:layout_marginStart="2dp" android:gravity="center"
@@ -230,11 +222,7 @@
                 android:singleLine="true" android:drawableTop="@drawable/ic_flip_camera"
                 android:text="@string/camera_label" />
             <ImageButton android:id="@+id/btnSettings" style="@style/TopIcon"
-                android:src="@android:drawable/ic_menu_manage" android:contentDescription="@string/settings_title" />
-            <ImageButton android:id="@+id/btnPerfToggle" style="@style/TopIcon"
-                android:src="@drawable/ic_perf" android:contentDescription="Performance Monitor" />
-            <ImageButton android:id="@+id/btnHelp" android:visibility="gone" style="@style/TopIcon"
-                android:src="@drawable/ic_help" android:contentDescription="Help" />
+                android:src="@drawable/ic_adjust" android:contentDescription="@string/settings_title" />
         </LinearLayout>
     </LinearLayout>
 
@@ -340,7 +328,7 @@
             android:layout_height="90dp"
             android:visibility="gone" />
 
-        <!-- 底部等分按钮：变焦、曝光、对焦、白平衡、滤镜、防抖 -->
+        <!-- 底部等分按钮：变焦、曝光、对焦、白平衡、画面、配置 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -354,6 +342,7 @@
                 android:id="@+id/btnParamZoomLayout"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:minHeight="48dp"
                 android:layout_weight="1"
                 android:gravity="center"
                 android:orientation="vertical"
@@ -381,6 +370,7 @@
                 android:id="@+id/btnParamExpLayout"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:minHeight="48dp"
                 android:layout_weight="1"
                 android:gravity="center"
                 android:orientation="vertical"
@@ -408,6 +398,7 @@
                 android:id="@+id/btnParamFocusLayout"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:minHeight="48dp"
                 android:layout_weight="1"
                 android:gravity="center"
                 android:orientation="vertical"
@@ -435,6 +426,7 @@
                 android:id="@+id/btnWbLayout"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:minHeight="48dp"
                 android:layout_weight="1"
                 android:gravity="center"
                 android:orientation="vertical"
@@ -459,9 +451,10 @@
             </LinearLayout>
 
             <LinearLayout
-                android:id="@+id/btnFilterLayout"
+                android:id="@+id/btnImageLayout"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:minHeight="48dp"
                 android:layout_weight="1"
                 android:gravity="center"
                 android:orientation="vertical"
@@ -469,26 +462,27 @@
                 android:clickable="true"
                 android:focusable="true">
                 <TextView
-                    android:id="@+id/tvParamFilter"
+                    android:id="@+id/tvParamImage"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="@string/param_filter"
+                    android:text="@string/image_settings"
                     android:textColor="#FFFFFF"
                     android:textSize="12sp"
                     android:fontFamily="sans-serif-medium" />
                 <TextView
-                    android:id="@+id/tvFilterValue"
+                    android:id="@+id/tvImageValue"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="None"
+                    android:text="@string/wb_auto"
                     android:textColor="@color/mi_pro_yellow"
                     android:textSize="11sp" />
             </LinearLayout>
 
             <LinearLayout
-                android:id="@+id/btnStabLayout"
+                android:id="@+id/btnProfileLayout"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:minHeight="48dp"
                 android:layout_weight="1"
                 android:gravity="center"
                 android:orientation="vertical"
@@ -496,18 +490,18 @@
                 android:clickable="true"
                 android:focusable="true">
                 <TextView
-                    android:id="@+id/tvParamStab"
+                    android:id="@+id/tvParamProfile"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="@string/param_stab"
+                    android:text="@string/capture_profile"
                     android:textColor="#FFFFFF"
                     android:textSize="12sp"
                     android:fontFamily="sans-serif-medium" />
                 <TextView
-                    android:id="@+id/tvStabValue"
+                    android:id="@+id/tvProfileValue"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="ON"
+                    android:text="@string/mode_manual"
                     android:textColor="@color/mi_pro_yellow"
                     android:textSize="11sp" />
             </LinearLayout>

@@ -2,7 +2,9 @@ package com.gld.rtsp_camera
 
 import android.app.AlertDialog
 import android.content.Context
-import android.graphics.*
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.view.*
 import android.widget.TextView
 import androidx.camera.view.PreviewView
@@ -64,17 +66,15 @@ internal fun recordingMeters(state: JSONObject) = listOfNotNull(
     state.optDouble("audioPeakDb").takeIf { it.isFinite() }?.let { String.format(Locale.US,"MIC %.1f dBFS", it) }
 ).joinToString("    ")
 
-/** Only sample when a scope is enabled. Nothing here is painted into the codec surface. */
 internal class ShootingTools(private val activity: MainActivity, private val stream: StreamManager) {
     private val preview = activity.findViewById<PreviewView>(R.id.surfaceView)
     private val container get() = preview.parent as ViewGroup
-    private val scopes = Scopes(activity)
+    private val overlay = ShootingOverlay(activity)
     private var lock: View? = null
     private var last = ""
     private val events = ArrayDeque<String>()
     private var lastDrops = 0L
     private var silent = 0
-    private var attached = false
     private var lastActive = false
 
     private fun event(value: String) {
@@ -100,61 +100,23 @@ internal class ShootingTools(private val activity: MainActivity, private val str
             }
         }
         lastActive = active
-        if (attached) scopes.invalidate()
+        if (overlay.isShown) overlay.invalidate()
     }
 
-    fun pause() {
-        unlock()
-        preview.removeCallbacks(refresh)
-        scopes.mask = null
+    fun setUiVisible(visible: Boolean) {
+        overlay.visibility = if (visible) View.VISIBLE else View.GONE
     }
 
-    private val refresh = object : Runnable {
-        override fun run() {
-            if (!attached || !activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) return
-            if ((scopes.peak || scopes.zebra || scopes.histogram) && preview.isShown && stream.thermalStatus() < 3) {
-                val data = activity.executeCommand(CameraCommand.Director(view = true, low = true))
-                val jpeg = runCatching { JSONObject(data.body).optString("jpeg") }.getOrDefault("")
-                scopes.mask = if (jpeg.isEmpty()) null else runCatching {
-                    val bytes = android.util.Base64.decode(jpeg,android.util.Base64.DEFAULT)
-                    scopes.analyze(BitmapFactory.decodeByteArray(bytes,0,bytes.size))
-                }.getOrNull()
-                scopes.invalidate()
-                preview.postDelayed(this,300)
-            } else {
-                scopes.mask = null
-                if (scopes.peak || scopes.zebra || scopes.histogram) preview.postDelayed(this,1000)
-            }
-        }
+    fun addTools(menu: Menu) = with(activity) {
+        menu.option(tr("构图参考线","Rule of thirds"), overlay.grid) { overlay.grid = !overlay.grid; update() }
+        menu.option(tr("防误触锁屏","Lock controls")) { shield(false) }
+        menu.option(tr("极暗屏幕并锁定","Dim & lock")) { shield(true) }
     }
 
-    fun resume() {
-        preview.removeCallbacks(refresh)
-        if (attached) preview.post(refresh)
-    }
-
-    fun menu(menu: Menu, camera: CameraManager) = with(activity) {
-        fun option(zh: String, en: String, selected: Boolean? = null, block: () -> Unit) {
-            menu.add(tr(zh,en)).apply {
-                if (selected != null) { isCheckable = true; isChecked = selected }
-                setOnMenuItemClickListener { block(); true }
-            }
-        }
-        option("拍摄预检与双流状态","Preflight & streams") { showStatus() }
-        option("防误触锁屏","Lock controls") { shield(false) }
-        option("极暗屏幕并锁定","Dim & lock") { shield(true) }
-        option("构图参考线","Rule of thirds",scopes.grid) { scopes.grid = !scopes.grid; update() }
-        option("峰值对焦","Focus peaking",scopes.peak) { scopes.peak = !scopes.peak; update() }
-        option("斑马纹","Zebra",scopes.zebra) { scopes.zebra = !scopes.zebra; update() }
-        option("亮度直方图","Histogram",scopes.histogram) { scopes.histogram = !scopes.histogram; update() }
-        option("音频电平和写入速度","Audio and write rate",scopes.meters) { scopes.meters = !scopes.meters; update() }
-        if (camera.aeLockSupported) option("曝光锁定","Lock exposure",camera.aeLocked) {
-            camera.aeLocked = !camera.aeLocked; camera.applyCamera2Options()
-        }
-        if (camera.awbLockSupported) option("白平衡锁定","Lock white balance",camera.awbLocked) {
-            camera.awbLocked = !camera.awbLocked; camera.applyCamera2Options()
-        }
-        option("近期拍摄事件","Recent events") {
+    fun addMonitoring(menu: Menu) = with(activity) {
+        menu.option(tr("拍摄预检与双流状态","Preflight & streams")) { showStatus() }
+        menu.option(tr("音频电平和写入速度","Audio and write rate"), overlay.meters) { overlay.meters = !overlay.meters; update() }
+        menu.option(tr("近期拍摄事件","Recent events")) {
             AlertDialog.Builder(this).setTitle(tr("近期拍摄事件","Recent events"))
                 .setMessage(events.reversed().joinToString("\n").ifEmpty { "—" }).setPositiveButton(android.R.string.ok,null).show()
         }
@@ -175,15 +137,17 @@ internal class ShootingTools(private val activity: MainActivity, private val str
     }
 
     private fun update() {
-        if (attached) container.removeView(scopes)
-        attached = scopes.grid || scopes.peak || scopes.zebra || scopes.histogram || scopes.meters
-        if (attached) container.addView(scopes, container.indexOfChild(preview)+1, ViewGroup.LayoutParams(-1,-1))
-        scopes.mask = null
-        resume()
+        if (!overlay.grid && !overlay.meters) {
+            container.removeView(overlay)
+        } else if (overlay.parent == null) {
+            container.addView(overlay, container.indexOfChild(preview) + 1, ViewGroup.LayoutParams(-1, -1))
+        } else {
+            overlay.invalidate()
+        }
     }
 
     private var previousBrightness = -1f
-    private fun unlock() {
+    fun unlock() {
         val cover = lock ?: return
         (cover.parent as? ViewGroup)?.removeView(cover)
         activity.window.attributes = activity.window.attributes.apply { screenBrightness = previousBrightness }
@@ -205,59 +169,22 @@ internal class ShootingTools(private val activity: MainActivity, private val str
         if (dim) activity.window.attributes = activity.window.attributes.apply { screenBrightness = 0.01f }
     }
 
-    private inner class Scopes(context: Context) : View(context) {
+    private inner class ShootingOverlay(context: Context) : View(context) {
         var grid = false
-        var peak = false
-        var zebra = false
-        var histogram = false
         var meters = false
-        var mask: Bitmap? = null
-        private val bins = IntArray(64)
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val dp = resources.displayMetrics.density
-        fun analyze(bitmap: Bitmap): Bitmap {
-            val w = bitmap.width
-            val h = bitmap.height
-            val px = IntArray(w*h)
-            bitmap.getPixels(px,0,w,0,0,w,h)
-            bins.fill(0)
-            val y = IntArray(px.size) {
-                val p = px[it]
-                ((Color.red(p)*54 + Color.green(p)*183 + Color.blue(p)*19) shr 8).also { l -> bins[l shr 2]++ }
-            }
-            for (i in px.indices) px[i] = when {
-                zebra && y[i] >= 242 && (i%w + i/w)%8 < 4 -> 0xb0ffb000.toInt()
-                peak && i>w && i%w>0 && kotlin.math.abs(y[i]-y[i-1])+kotlin.math.abs(y[i]-y[i-w])>105 -> Color.GREEN
-                else -> 0
-            }
-            return Bitmap.createBitmap(px,w,h,Bitmap.Config.ARGB_8888)
-        }
 
         override fun onDraw(c: Canvas) {
             val w = width.toFloat()
             val h = height.toFloat()
-            val rect = RectF(0f,0f,w,h)
-            if (preview.isShown) {
-                mask?.let { image ->
-                    val scale = minOf(w/image.width,h/image.height)
-                    rect.inset((w-image.width*scale)/2,(h-image.height*scale)/2)
-                    c.drawBitmap(image,null,rect,paint)
-                    if (histogram) {
-                        val base = h*0.72f
-                        val step = 2*dp
-                        paint.color = 0xaa000000.toInt()
-                        c.drawRect(14*dp,base-54*dp,146*dp,base,paint)
-                        paint.color = Color.WHITE
-                        val scaleY = 50*dp/(bins.maxOrNull() ?: 1).coerceAtLeast(1)
-                        bins.forEachIndexed { i, n -> c.drawRect(16*dp+i*step,base-n*scaleY,16*dp+(i+1)*step,base,paint) }
-                    }
-                }
+            if (grid && preview.isShown) {
                 paint.color = 0x99ffffff.toInt()
-                if (grid) for (i in 1..2) {
-                    val x = rect.left+rect.width()*i/3
-                    val y = rect.top+rect.height()*i/3
-                    c.drawLine(x,rect.top,x,rect.bottom,paint)
-                    c.drawLine(rect.left,y,rect.right,y,paint)
+                for (i in 1..2) {
+                    val x = w * i / 3
+                    val y = h * i / 3
+                    c.drawLine(x, 0f, x, h, paint)
+                    c.drawLine(0f, y, w, y, paint)
                 }
             }
             if (meters) {

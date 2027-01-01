@@ -53,7 +53,7 @@ enum Theme {
     static let chip = Color.white.opacity(0.15)
     static let hairline = Color.white.opacity(0.12)
     static let topScrim = LinearGradient(
-        colors: [Color.black.opacity(0.7), Color.black.opacity(0.4), .clear],
+        colors: [Color.black.opacity(0.79), Color.black.opacity(0.6), .clear],
         startPoint: .top, endPoint: .bottom)
     static let bottomScrim = LinearGradient(
         colors: [.clear, Color.black.opacity(0.5), Color.black.opacity(0.8)],
@@ -278,7 +278,7 @@ struct ContentView: View {
     @State private var codec = SettingsManager.shared.videoCodec
     @State private var audioEnabled = SettingsManager.shared.audioEnabled
     @State private var previewEnabled = SettingsManager.shared.previewEnabled
-    @AppStorage("horizonEnabled") private var horizonEnabled = true
+    @AppStorage("horizonEnabled") private var horizonEnabled = false
     @State private var perfEnabled = SettingsManager.shared.perfMonitorEnabled
 
     // Device-backed resolution list (matches Android: labels like "4K 16:9")
@@ -345,7 +345,9 @@ struct ContentView: View {
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
             if !visiblePreview { Color.black.ignoresSafeArea() }
-            ShootingOverlay(tools: shootingTools, stream: streamManager, visible: visiblePreview)
+            if isUiVisible {
+                ShootingOverlay(tools: shootingTools, stream: streamManager, visible: visiblePreview)
+            }
 
             // Layer 2: Camera status with the reason and a log when the camera is not running;
             // otherwise the stream address when the preview is turned off.
@@ -355,7 +357,7 @@ struct ContentView: View {
                 centerStatusView
                     .padding(.leading, showsPerformance && !portrait ? performanceWidth + 16 : 0)
                     .padding(.trailing, showsPerformance || portrait ? 88 : 0)
-            } else if horizonEnabled && scenePhase == .active {
+            } else if isUiVisible && horizonEnabled && scenePhase == .active {
                 HorizonLevel(sensor: cameraManager.motion, portrait: portrait)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
@@ -369,7 +371,7 @@ struct ContentView: View {
                     if activeControl != nil {
                         rulerSlider
                     }
-                    bottomBar(portrait: portrait)
+                    bottomBar
                 }
                 .id(uiLangId)
             }
@@ -389,7 +391,7 @@ struct ContentView: View {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
                     if showsPerformance { perfOverlay }
-                    SyncBadge().id(uiLangId)
+                    if isUiVisible { SyncBadge().id(uiLangId) }
                 }
                 if let file = streamManager.savedMovie {
                     Text(LocalizedMessage("disk_saved", detail: file).text)
@@ -415,7 +417,11 @@ struct ContentView: View {
                               canHDR: codec == "h265" && activeLens.map {
                                   cameraManager.supportsHDR($0, fps: Int(fps) ?? 30)
                               } == true, streaming: streamManager.isServerRunning,
-                              useManualSettings: { useManualSettings(restoreExposure: false) }) {
+                              useManualSettings: { useManualSettings(restoreExposure: false) },
+                              setStabilization: { enabled in
+                                  useManualSettings()
+                                  cameraManager.setOIS(enabled)
+                              }) {
                     showImageSettings = false
                 }
                 .id(uiLangId)
@@ -761,22 +767,6 @@ struct ContentView: View {
                 streamManager.applyCaptureSettings()
                 syncRecommendation()
             })
-            VerticalDivider()
-            ParamMenu(title: "GOP", options: gopList, selection: $gop, onSelect: { val in
-                useManualSettings()
-                SettingsManager.shared.gop = Int(val) ?? 30
-                streamManager.applyEncoderSettings(resetNetwork: false)
-            })
-            VerticalDivider()
-            ParamMenu(title: "CODEC", options: codecs.map { $0.uppercased() },
-                      selection: Binding(
-                        get: { codec.uppercased() },
-                        set: { codec = $0.lowercased() }
-                      ),
-                      disabled: streamManager.isServerRunning || cameraManager.hdr || cameraManager.changingLens, onSelect: { val in
-                useManualSettings()
-                SettingsManager.shared.videoCodec = val.lowercased()
-            })
         }
         .lineLimit(1)
         .minimumScaleFactor(0.7)
@@ -805,14 +795,13 @@ struct ContentView: View {
                 }
                 .accessibilityLabel(L.tr("h_camera_preview"))
 
-                lensMenu
-                    .accessibilityLabel(L.tr("h_flip"))
-
-                topBarButton(icon: "network", isActive: streamManager.previewPlaying) {
-                    showNetworkDialog = true
+                topBarButton(icon: audioEnabled ? "mic.fill" : "mic.slash", isActive: audioEnabled,
+                             disabled: streamManager.isServerRunning || streamManager.isStopping) {
+                    audioEnabled.toggle()
+                    SettingsManager.shared.audioEnabled = audioEnabled
                 }
-                .accessibilityLabel(L.tr("h_network"))
-
+                .accessibilityLabel(L.tr("h_audio"))
+                lensMenu.accessibilityLabel(L.tr("h_flip"))
                 moreMenu
             }
             .fixedSize(horizontal: true, vertical: false)
@@ -937,21 +926,63 @@ struct ContentView: View {
         }
     }
 
+    private var videoAndNetwork: some View {
+        Menu {
+            Button { showNetworkDialog = true } label: {
+                Label(L.tr("h_network"), systemImage: "network")
+            }
+            Picker(L.tr("h_codec"), selection: Binding(
+                get: { codec },
+                set: { selected in
+                    useManualSettings()
+                    codec = selected
+                    SettingsManager.shared.videoCodec = selected
+                }
+            )) {
+                ForEach(codecs, id: \.self) { Text($0.uppercased()).tag($0) }
+            }
+            .disabled(streamManager.isServerRunning || streamManager.isStopping || cameraManager.hdr || cameraManager.changingLens)
+            Menu {
+                Picker(L.tr("h_gop"), selection: Binding(
+                    get: { gop },
+                    set: { selected in
+                        useManualSettings()
+                        gop = selected
+                        SettingsManager.shared.gop = Int(selected) ?? 30
+                        streamManager.applyEncoderSettings(resetNetwork: false)
+                    }
+                )) {
+                    ForEach(gopList, id: \.self) { Text($0).tag($0) }
+                }
+            } label: { Text(L.tr("h_gop") + " · " + gop) }
+            .disabled(streamManager.recording || streamManager.isStopping)
+            if !recordToDisk {
+                Toggle(consoleText("自适应码率", "Adaptive bitrate"), isOn: Binding(
+                    get: { adaptive },
+                    set: { enabled in
+                        useManualSettings()
+                        adaptive = enabled
+                        SettingsManager.shared.adaptiveBitrate = enabled
+                        streamManager.applyEncoderSettings(resetNetwork: true)
+                    }
+                ))
+            }
+        } label: { Label(consoleText("视频与网络", "Video & network"), systemImage: "video") }
+    }
+
+    private var monitoringMenu: some View {
+        Menu {
+            Button(consoleText("拍摄预检与双流状态", "Preflight & streams")) { shootingTools.details = true }
+            Toggle(consoleText("音频电平和写入速度", "Audio and write rate"), isOn: $shootingTools.meters)
+            Toggle(L.tr("h_perf"), isOn: Binding(
+                get: { perfEnabled },
+                set: { perfEnabled = $0; SettingsManager.shared.perfMonitorEnabled = $0 }
+            ))
+        } label: { Label(consoleText("状态与监控", "Status & monitoring"), systemImage: "waveform.path.ecg") }
+    }
+
     private var moreMenu: some View {
         Menu {
-            ShootingMenu(tools: shootingTools, camera: cameraManager)
-            Button { editingCameraName = true } label: {
-                Label(consoleText("相机名称", "Camera name") + " · " + RecordingNames.cameraName, systemImage: "tag")
-            }.disabled(streamManager.isServerRunning || streamManager.isStopping || streamManager.finishingMovie)
-            Button {
-                guard !streamManager.isServerRunning, !streamManager.isStopping, !streamManager.finishingMovie else { return }
-                streamManager.endForegroundControl()
-                SyncService.shared.pause()
-                role = "console"
-                cameraManager.stop()
-            } label: {
-                Label(consoleText("多机控制台", "Multi-camera console"), systemImage: "rectangle.split.2x1")
-            }.disabled(streamManager.isServerRunning || streamManager.isStopping || streamManager.finishingMovie)
             Menu { outputChoices } label: {
                 Label(L.tr("disk_output") + (recordToDisk ? " · MP4" : " · RTSP"), systemImage: "arrow.up.forward.app")
             }.disabled(streamManager.isServerRunning || streamManager.isStopping)
@@ -969,28 +1000,22 @@ struct ContentView: View {
                 Label(L.tr("capture_orientation") + " · " + title, systemImage: "rectangle.portrait.rotate")
             }
             .disabled(streamManager.isServerRunning || streamManager.isStopping || cameraManager.changingLens)
+            ShootingMenu(tools: shootingTools, camera: cameraManager, horizon: $horizonEnabled)
+            monitoringMenu
+            videoAndNetwork
+            Button {
+                guard !streamManager.isServerRunning, !streamManager.isStopping, !streamManager.finishingMovie else { return }
+                streamManager.endForegroundControl()
+                SyncService.shared.pause()
+                role = "console"
+                cameraManager.stop()
+            } label: {
+                Label(consoleText("多机控制台", "Multi-camera console"), systemImage: "rectangle.split.2x1")
+            }.disabled(streamManager.isServerRunning || streamManager.isStopping || streamManager.finishingMovie)
             Menu {
-                Toggle(L.tr("h_horizon"), isOn: $horizonEnabled)
-                Toggle(L.tr("rotate_180"), isOn: Binding(
-                    get: { cameraManager.rotated180 }, set: cameraManager.setRotated180))
-                Toggle(L.tr("h_perf"), isOn: Binding(
-                    get: { perfEnabled },
-                    set: { perfEnabled = $0; SettingsManager.shared.perfMonitorEnabled = $0 }
-                ))
-            } label: { Label(L.tr("display_menu"), systemImage: "rectangle.on.rectangle") }
-            Menu {
-                Toggle(L.tr("h_audio"), isOn: Binding(
-                    get: { audioEnabled },
-                    set: { audioEnabled = $0; SettingsManager.shared.audioEnabled = $0 }
-                ))
-                .disabled(streamManager.isServerRunning)
-                Toggle(L.tr("h_flash"), isOn: Binding(
-                    get: { cameraManager.isTorchOn },
-                    set: { if $0 != cameraManager.isTorchOn { cameraManager.toggleTorch() } }
-                ))
-                .disabled(!cameraManager.cameraCaps.torch || cameraManager.changingLens)
-            } label: { Label(L.tr("devices_menu"), systemImage: "mic") }
-            Menu {
+                Button { editingCameraName = true } label: {
+                    Label(consoleText("相机名称", "Camera name") + " · " + RecordingNames.cameraName, systemImage: "tag")
+                }.disabled(streamManager.isServerRunning || streamManager.isStopping || streamManager.finishingMovie)
                 Picker(L.tr("language_menu"), selection: Binding(
                     get: { SettingsManager.shared.language }, set: setLanguage
                 )) {
@@ -998,13 +1023,10 @@ struct ContentView: View {
                     Text("中文").tag("zh")
                     Text("English").tag("en")
                 }
-            } label: { Label(L.tr("language_menu"), systemImage: "globe") }
-            Button { showCapturePresets = true } label: {
-                Label(consoleText("拍摄预设", "Capture presets"), systemImage: "slider.horizontal.3")
-            }
-            Button { showHelpDialog = true } label: {
-                Label(L.tr("help"), systemImage: "questionmark.circle")
-            }
+                Button { showHelpDialog = true } label: {
+                    Label(L.tr("help"), systemImage: "questionmark.circle")
+                }
+            } label: { Label(consoleText("通用设置", "General"), systemImage: "gearshape") }
         } label: {
             Image(systemName: "ellipsis.circle")
                 .font(.system(size: 19, weight: .medium))
@@ -1031,7 +1053,7 @@ struct ContentView: View {
 
     // MARK: - Bottom Bar
 
-    private var lensControls: some View {
+    private var bottomBar: some View {
         HStack(spacing: 0) {
             ControlButton(label: L.tr("h_zoom"), value: String(format: "%.1fx", cameraManager.zoomFactor),
                           isActive: activeControl == "zoom") {
@@ -1049,46 +1071,10 @@ struct ContentView: View {
             }
             .disabled(!cameraManager.cameraCaps.manualFocus)
             whiteBalanceMenu
-        }
-    }
-
-    private var captureControls: some View {
-        HStack(spacing: 0) {
-            ControlButton(label: L.tr("bar_stabilize"),
-                          value: L.tr(cameraManager.isOISEnabled && cameraManager.cameraCaps.stabilization ? "control_on" : "control_off")) {
-                let enable = !cameraManager.isOISEnabled
-                useManualSettings()
-                cameraManager.setOIS(enable)
-            }
-            .disabled(!cameraManager.cameraCaps.stabilization)
-            .accessibilityHint(L.tr("d_stabilize"))
             imageMenu
             recommendationMenu.disabled(streamManager.recording)
-            ControlButton(label: L.tr("bar_rate"), value: L.tr(adaptive ? "rate_adaptive" : "rate_target")) {
-                useManualSettings()
-                adaptive.toggle()
-                SettingsManager.shared.adaptiveBitrate = adaptive
-                streamManager.applyEncoderSettings(resetNetwork: true)
-            }
-            .accessibilityHint(L.tr("d_rate"))
         }
-    }
-
-    private func bottomBar(portrait: Bool) -> some View {
-        Group {
-            if portrait {
-                VStack(spacing: 0) {
-                    lensControls
-                    captureControls
-                }
-            } else {
-                HStack(spacing: 0) {
-                    lensControls
-                    captureControls
-                }
-            }
-        }
-        .frame(height: portrait ? 92 : 48)
+        .frame(height: 48)
         .padding(.horizontal, 8)
         .padding(.top, 22)
         .padding(.bottom, 8)
@@ -1114,6 +1100,11 @@ struct ContentView: View {
             }
             if streamManager.isServerRunning && codec != "h265" {
                 Text(L.tr("profile_stop_h264"))
+            }
+            Divider()
+            Button(consoleText("保存与套用预设…", "Save & apply presets…")) {
+                activeControl = nil
+                showCapturePresets = true
             }
         } label: {
             ControlLabel(label: L.tr("recommend") + " ▾", value: L.tr("profile_" + streamMode.rawValue),

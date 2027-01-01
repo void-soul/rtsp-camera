@@ -13,6 +13,7 @@ struct ImageSettings: View {
     let canHDR: Bool
     let streaming: Bool
     let useManualSettings: () -> Void
+    let setStabilization: (Bool) -> Void
     let dismiss: () -> Void
 
     private enum Tab: String, CaseIterable {
@@ -197,6 +198,21 @@ struct ImageSettings: View {
     }
 
     @ViewBuilder private var other: some View {
+        Toggle(L.tr("bar_stabilize"), isOn: Binding(
+            get: { camera.isOISEnabled && camera.cameraCaps.stabilization }, set: setStabilization
+        )).disabled(!camera.cameraCaps.stabilization)
+        if camera.aeLockSupported {
+            Toggle(consoleText("曝光锁定", "Lock exposure"), isOn: Binding(
+                get: { camera.aeLocked }, set: { camera.setCaptureLock(exposure: true, enabled: $0) }
+            ))
+        }
+        if camera.awbLockSupported {
+            Toggle(consoleText("白平衡锁定", "Lock white balance"), isOn: Binding(
+                get: { camera.awbLocked }, set: { camera.setCaptureLock(exposure: false, enabled: $0) }
+            ))
+        }
+        Toggle(L.tr("rotate_180"), isOn: Binding(get: { camera.rotated180 }, set: camera.setRotated180))
+        Divider()
         Toggle("HDR · HLG 10-bit", isOn: Binding(get: { camera.hdr }, set: camera.setHDR))
             .disabled(streaming || (!camera.hdr && !canHDR))
         if !canHDR || streaming { note("hdr_hint") }

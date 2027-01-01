@@ -58,9 +58,6 @@ func recordingMeters(_ data: ConsoleJSON) -> String {
 
 final class ShootingTools: ObservableObject {
     @Published var grid = false
-    @Published var peaking = false
-    @Published var zebra = false
-    @Published var histogram = false
     @Published var meters = false
     @Published var details = false
     @Published var locked = false
@@ -70,7 +67,6 @@ final class ShootingTools: ObservableObject {
     private var previous = ""
     private var previousDrops: Int64 = 0
     private var silent = 0
-    var analyzing: Bool { peaking || zebra || histogram }
 
     func shield(_ dark: Bool) {
         if dark {
@@ -119,24 +115,20 @@ final class ShootingTools: ObservableObject {
 struct ShootingMenu: View {
     @ObservedObject var tools: ShootingTools
     @ObservedObject var camera: CameraManager
+    @Binding var horizon: Bool
+
     var body: some View {
         Menu {
-            Button(consoleText("拍摄预检与双流状态","Preflight & streams")) { tools.details = true }
-            Button(consoleText("防误触锁屏","Lock controls")) { tools.shield(false) }
-            Button(consoleText("极暗屏幕并锁定","Dim & lock")) { tools.shield(true) }
-            Toggle(consoleText("构图参考线","Rule of thirds"),isOn:$tools.grid)
-            Toggle(consoleText("峰值对焦","Focus peaking"),isOn:$tools.peaking)
-            Toggle(consoleText("斑马纹","Zebra"),isOn:$tools.zebra)
-            Toggle(consoleText("亮度直方图","Histogram"),isOn:$tools.histogram)
-            Toggle(consoleText("音频电平和写入速度","Audio and write rate"),isOn:$tools.meters)
-            if camera.aeLockSupported {
-                Toggle(consoleText("曝光锁定","Lock exposure"),isOn:Binding(get:{camera.aeLocked},
-                    set:{camera.setCaptureLock(exposure:true,enabled:$0)}))
+            Toggle(L.tr("h_horizon"), isOn: $horizon)
+            Toggle(consoleText("构图参考线", "Rule of thirds"), isOn: $tools.grid)
+            if camera.cameraCaps.torch {
+                Toggle(L.tr("h_flash"), isOn: Binding(
+                    get: { camera.isTorchOn },
+                    set: { if $0 != camera.isTorchOn { camera.toggleTorch() } }
+                )).disabled(camera.changingLens)
             }
-            if camera.awbLockSupported {
-                Toggle(consoleText("白平衡锁定","Lock white balance"),isOn:Binding(get:{camera.awbLocked},
-                    set:{camera.setCaptureLock(exposure:false,enabled:$0)}))
-            }
+            Button(consoleText("防误触锁屏", "Lock controls")) { tools.shield(false) }
+            Button(consoleText("极暗屏幕并锁定", "Dim & lock")) { tools.shield(true) }
         } label: { Label(consoleText("拍摄工具","Shooting tools"), systemImage:"scope") }
     }
 }
@@ -188,82 +180,13 @@ struct ConsolePreflight: View {
     }
 }
 
-private struct AnalysisFrame {
-    let image: CGImage
-    let bins: [Int]
-
-    init?(_ data: Data, zebra: Bool, peak: Bool) {
-        guard let source = UIImage(data:data)?.cgImage else { return nil }
-        let w = source.width, h = source.height
-        guard w > 0, h > 0, w <= 640, h <= 640 else { return nil }
-        let layout = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-        guard let context = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:w*4,
-                                      space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:layout),
-              let p = context.data?.assumingMemoryBound(to:UInt8.self) else { return nil }
-        context.draw(source,in:CGRect(x:0,y:0,width:CGFloat(w),height:CGFloat(h)))
-        var values = [Int](repeating:0,count:w*h)
-        var counts = [Int](repeating:0,count:64)
-        for i in values.indices {
-            let k = i*4
-            let v = (Int(p[k])*54 + Int(p[k+1])*183 + Int(p[k+2])*19) >> 8
-            values[i] = v
-            counts[v >> 2] += 1
-            let bright = zebra && v >= 242 && (i%w + i/w)%8 < 4
-            let edge = peak && i >= w && i%w > 0 && abs(v-values[i-1])+abs(v-values[i-w]) > 105
-            p[k] = bright ? 176 : 0
-            p[k+1] = bright ? 122 : edge ? 255 : 0
-            p[k+2] = 0
-            p[k+3] = bright ? 176 : edge ? 255 : 0
-        }
-        guard let mask = context.makeImage() else { return nil }
-        image = mask
-        bins = counts
-    }
-}
-
 struct ShootingOverlay: View {
     @ObservedObject var tools: ShootingTools
     @ObservedObject var stream: StreamManager
     let visible: Bool
     @Environment(\.scenePhase) private var phase
-    @State private var sample: AnalysisFrame?
     var body: some View {
         ZStack {
-            if visible && tools.analyzing {
-                GeometryReader { geometry in
-                    if let sample {
-                        let portrait = sample.image.height > sample.image.width
-                        let fill = portrait == (geometry.size.height > geometry.size.width)
-                        Image(decorative:sample.image,scale:1).resizable()
-                            .aspectRatio(contentMode:fill ? .fill : .fit)
-                            .frame(width:geometry.size.width,height:geometry.size.height).clipped()
-                    }
-                }.ignoresSafeArea()
-                .task(id: phase) {
-                    guard phase == .active else { sample = nil; return }
-                    while !Task.isCancelled {
-                        if stream.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue,
-                           let reply = SyncService.shared.cameraHandler?(.viewfinder(true)),
-                           let obj = (try? JSONSerialization.jsonObject(with:reply.body)) as? ConsoleJSON,
-                           let data = Data(base64Encoded:obj.string("jpeg")), !data.isEmpty {
-                            let zebra = tools.zebra, peak = tools.peaking
-                            let next = await Task.detached(priority:.utility) { AnalysisFrame(data,zebra:zebra,peak:peak) }.value
-                            if !Task.isCancelled { sample = next }
-                        } else { sample = nil }
-                        try? await Task.sleep(nanoseconds:300_000_000)
-                    }
-                }.onDisappear { sample = nil }
-                if tools.histogram, let sample {
-                    Canvas { context, size in
-                        let scale = size.height / CGFloat(max(1,sample.bins.max() ?? 1))
-                        for (i,n) in sample.bins.enumerated() {
-                            let h = CGFloat(n)*scale
-                            context.fill(Path(CGRect(x:CGFloat(i*2),y:size.height-h,width:2,height:h)),with:.color(.white))
-                        }
-                    }.frame(width:128,height:50).background(Color.black.opacity(0.65))
-                        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.bottomLeading).padding(.bottom,100).padding(.leading,18)
-                }
-            }
             if visible && tools.grid {
                 Canvas { context, size in
                     var path = Path()

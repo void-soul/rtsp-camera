@@ -35,22 +35,17 @@ class UiController(
     lateinit var tvResolution: TextView
     lateinit var tvBitrate: TextView
     lateinit var tvFps: TextView
-    lateinit var tvGop: TextView
-    lateinit var tvQueue: TextView
-    lateinit var tvCodec: TextView
-    lateinit var tvLanguage: TextView
+    lateinit var tvImageValue: TextView
+    lateinit var tvProfileValue: TextView
     lateinit var tvZoomValue: TextView
     lateinit var tvExpValue: TextView
     lateinit var tvFocusValue: TextView
     lateinit var tvWbValue: TextView
-    lateinit var tvFilterValue: TextView
     lateinit var fabAction: ImageButton
     lateinit var btnSettings: ImageButton
     lateinit var btnFlip: TextView
-    lateinit var btnFlash: ImageButton
     lateinit var btnAudio: ImageButton
     lateinit var btnPreview: ImageButton
-    lateinit var btnHelp: ImageButton
     lateinit var layoutBottomControls: View
     lateinit var layoutTopControls: View
     lateinit var rulerWheel: RulerWheelView
@@ -62,7 +57,6 @@ class UiController(
     lateinit var tvCenterTransport: TextView
     lateinit var tvWifi: TextView
     lateinit var viewAlertBorder: View
-    lateinit var btnPerfToggle: ImageButton
     lateinit var layoutPerfMonitor: View
     lateinit var tvPerfNetwork: TextView
     lateinit var tvPerfCpu: TextView
@@ -71,7 +65,6 @@ class UiController(
     lateinit var tvPerfFpsQueue: TextView
     lateinit var tvPerfFrames: TextView
     lateinit var tvPerfRtp: TextView
-    lateinit var tvStabValue: TextView
     lateinit var tvSyncBadge: TextView
     lateinit var tvWarning: TextView
 
@@ -112,12 +105,8 @@ class UiController(
                 if (settingsManager.recordToDisk) updateRtspAddress()
                 tvWifi.text = if (settingsManager.recordToDisk) "" else StreamService.getWifiInfo(activity)
                 tvWifi.visibility = if (tvWifi.text.isNullOrBlank()) View.GONE else View.VISIBLE
-                val bitrateText = bitrateLabel()
-                val fpsText = "${settingsManager.fps} FPS"
-                val gopText = "K:${settingsManager.gop}"
-                val codecText = callback?.getActiveCodec() ?: settingsManager.videoCodec.uppercase()
-                tvBitrate.text = bitrateText; tvFps.text = fpsText; tvGop.text = gopText
-                tvCodec.text = codecText
+                tvBitrate.text = bitrateLabel()
+                tvFps.text = "${settingsManager.fps} FPS"
                 updateResolutionLabel()
                 tvCenterUrl.text = tvStreamUrl.text; tvCenterClient.text = tvClientIp.text
                 // Streaming duration
@@ -149,9 +138,15 @@ class UiController(
 
     fun showLanguagePopup(anchor: View) {
         val popup = PopupMenu(activity, anchor)
-        val items = mapOf("A" to "auto", "中" to "zh", "EN" to "en")
-        items.forEach { popup.menu.add(it.key) }
-        popup.setOnMenuItemClickListener { settingsManager.language = items[it.title]!!; uiHandler.post { activity.recreate() }; true }
+        val items = mapOf(activity.tr("跟随系统", "System default") to "auto", "中文" to "zh", "English" to "en")
+        items.forEach { (label, language) ->
+            popup.menu.option(label, settingsManager.language == language) {
+                if (settingsManager.language != language) {
+                    settingsManager.language = language
+                    uiHandler.post { activity.recreate() }
+                }
+            }
+        }
         popup.show()
     }
 
@@ -188,7 +183,7 @@ class UiController(
         activity.getString(R.string.filter_cool)  to CaptureRequest.CONTROL_EFFECT_MODE_NEGATIVE
     )
 
-    fun showFilterPopup(anchor: View) {
+    private fun showFilterPopup(anchor: View) {
         val popup = PopupMenu(activity, anchor)
         val effects = filters()
         val caps = cameraManager.getCameraCaps()
@@ -229,12 +224,7 @@ class UiController(
 
     fun showBitratePopup(anchor: View) {
         val popup = PopupMenu(activity, anchor)
-        addModes(popup.menu)
         val local = settingsManager.recordToDisk
-        val abr = if (local) null else popup.menu.add(activity.getString(R.string.adaptive_bitrate)).apply {
-            isCheckable = true
-            isChecked = settingsManager.adaptiveBitrate
-        }
         val maxRate = if (local) settingsManager.maxRecordingBitrate else settingsManager.maxBitrate
         val current = settingsManager.outputBitrate
         popup.menu.add("${if (local) "MP4" else "RTSP"} · ≤ $maxRate Mbps").isEnabled = false
@@ -245,27 +235,18 @@ class UiController(
             }
         }
         popup.setOnMenuItemClickListener { item ->
-            when (item) {
-                abr -> {
-                    leaveAutoProfile()
-                    settingsManager.adaptiveBitrate = !settingsManager.adaptiveBitrate
-                    callback?.updateEncoderBitrate()
-                }
-                else -> {
-                    val v = item.itemId
-                    val limit = if (local) settingsManager.maxRecordingBitrate else settingsManager.maxBitrate
-                    if (local != settingsManager.recordToDisk || v !in 1..limit)
-                        return@setOnMenuItemClickListener false
-                    if (local) {
-                        if (callback?.isStreaming() == true || cameraManager.streamManager?.finishingMovie == true)
-                            return@setOnMenuItemClickListener false
-                        settingsManager.recordingBitrate = v
-                    } else {
-                        leaveAutoProfile()
-                        settingsManager.bitrate = v
-                        callback?.updateEncoderBitrate()
-                    }
-                }
+            val v = item.itemId
+            val limit = if (local) settingsManager.maxRecordingBitrate else settingsManager.maxBitrate
+            if (local != settingsManager.recordToDisk || v !in 1..limit)
+                return@setOnMenuItemClickListener false
+            if (local) {
+                if (callback?.isStreaming() == true || cameraManager.streamManager?.finishingMovie == true)
+                    return@setOnMenuItemClickListener false
+                settingsManager.recordingBitrate = v
+            } else {
+                leaveAutoProfile()
+                settingsManager.bitrate = v
+                callback?.updateEncoderBitrate()
             }
             tvBitrate.text = bitrateLabel()
             true
@@ -284,8 +265,7 @@ class UiController(
         tvBitrate.text = bitrateLabel()
     }
 
-    private fun bitrateLabel() = (if (settingsManager.autoProfile) modeName(settingsManager.streamMode) + " " else "") +
-        "${settingsManager.outputBitrate} Mbps"
+    private fun bitrateLabel() = settingsManager.outputBitrate.toString() + " Mbps"
 
     private fun profile(mode: StreamMode): StreamProfile {
         val s = settingsManager
@@ -295,9 +275,11 @@ class UiController(
         return StreamProfile(s.getWidth(), s.getHeight(), s.fps, hevc, mode, s.hdr)
     }
 
-    private fun addModes(menu: android.view.Menu) {
-        if (cameraManager.streamManager?.recording == true) return
-        val modes = menu.addSubMenu(activity.getString(R.string.auto_profile))
+    fun showProfilePopup(anchor: View) {
+        deactivateDial()
+        val popup = PopupMenu(activity, anchor)
+        val modes = popup.menu
+        modes.add(activity.getString(R.string.auto_profile)).isEnabled = false
         for (mode in StreamMode.entries) {
             val label = if (mode == StreamMode.MANUAL) modeName(mode) else {
                 val p = profile(mode)
@@ -307,6 +289,7 @@ class UiController(
             modes.add(label).apply {
                 isCheckable = true
                 isChecked = settingsManager.streamMode == mode
+                isEnabled = cameraManager.streamManager?.recording != true
                 setOnMenuItemClickListener {
                     settingsManager.streamMode = mode
                     if (mode != StreamMode.MANUAL) {
@@ -319,6 +302,8 @@ class UiController(
                 }
             }
         }
+        modes.option(activity.tr("保存与套用预设…", "Save & apply presets…")) { CapturePresets(activity).show() }
+        popup.show()
     }
 
     internal fun applyAutoProfile() {
@@ -338,17 +323,14 @@ class UiController(
         }
         if (callback?.isStreaming() != true && s.videoCodec != p.codec) s.videoCodec = p.codec
         if (reset) callback?.updateEncoderBitrate()
-        tvCodec.text = callback?.getActiveCodec() ?: s.videoCodec.uppercase()
-        tvBitrate.text = bitrateLabel()
-        tvGop.text = "K:${s.gop}"
-        tvQueue.text = "Q:${s.queueCapacity}"
-        updateStabilizationLabel()
+        refreshBitrateLabel()
+        updateCaptureLabels()
     }
 
     private fun leaveAutoProfile(applyNow: Boolean = true) {
         if (!settingsManager.autoProfile) return
         settingsManager.streamMode = StreamMode.MANUAL
-        tvBitrate.text = bitrateLabel()
+        updateCaptureLabels()
         if (applyNow) {
             cameraManager.applyCamera2Options()
             applyCapabilityUI()
@@ -363,14 +345,19 @@ class UiController(
         callback?.onStabilizationChanged()
     }
 
-    private fun updateStabilizationLabel() {
-        tvStabValue.setText(if (settingsManager.stabilization) R.string.option_on else R.string.option_off)
+    private fun updateCaptureLabels() {
+        tvProfileValue.text = modeName(settingsManager.streamMode)
+        tvImageValue.text = when {
+            settingsManager.shutter > 0 -> "1/" + settingsManager.shutter
+            cameraManager.usesSportsScene -> activity.getString(R.string.auto_sports)
+            else -> activity.getString(R.string.wb_auto)
+        }
     }
 
     fun updateSyncBadge() {
         val status = SyncService.status()
         val text = SyncBadge.badge(activity, status)
-        tvSyncBadge.visibility = if (text == null) View.GONE else View.VISIBLE
+        tvSyncBadge.visibility = if (!isUiVisible || text == null) View.GONE else View.VISIBLE
         tvSyncBadge.text = text ?: ""
         tvSyncBadge.setTextColor(Color.parseColor(if (status.state == "locked" || status.state == "manual") "#30D158" else "#FFD60A"))
     }
@@ -400,7 +387,7 @@ class UiController(
         popup.show()
     }
 
-    fun showGopPopup(anchor: View) {
+    private fun showGopPopup(anchor: View) {
         val popup = PopupMenu(activity, anchor)
         popup.menu.add("1")
         for (v in 5..120 step 5) { popup.menu.add("$v") }
@@ -408,7 +395,7 @@ class UiController(
             val v = item.title.toString().toIntOrNull()
             if (v == null || v !in 1..120) return@setOnMenuItemClickListener false
             leaveAutoProfile()
-            settingsManager.gop = v; tvGop.text = "K:$v"
+            settingsManager.gop = v
             if (callback?.isStreaming() == true) {
                 callback?.onGopChanged()
             }
@@ -417,7 +404,7 @@ class UiController(
         popup.show()
     }
 
-    fun showCodecPopup(anchor: View) {
+    private fun showCodecPopup(anchor: View) {
         val popup = PopupMenu(activity, anchor)
         val codecs = listOf("H.264", "H.265 (HEVC)")
         codecs.forEach { label ->
@@ -429,7 +416,6 @@ class UiController(
             val codecStr = if (item.title == "H.265 (HEVC)") "h265" else "h264"
             leaveAutoProfile()
             settingsManager.videoCodec = codecStr
-            tvCodec.text = codecStr.uppercase()
             refreshBitrateLabel()
             callback?.onCodecChanged(codecStr)
             true
@@ -437,15 +423,20 @@ class UiController(
         popup.show()
     }
 
-    fun showQueuePopup(anchor: View) {
+    private fun showQueuePopup(anchor: View) {
         val popup = PopupMenu(activity, anchor)
-        val list = listOf(2, 3, 5, 8, 10, 15, 20, 25, 30)
-        list.forEach { popup.menu.add("$it") }
+        popup.menu.add(activity.tr("主流发送队列（帧）", "Main stream queue (frames)")).isEnabled = false
+        listOf(2, 3, 5, 8, 10, 15, 20, 25, 30).forEach { count ->
+            popup.menu.add(count.toString()).apply {
+                isCheckable = true
+                isChecked = count == settingsManager.queueCapacity
+            }
+        }
         popup.setOnMenuItemClickListener { item ->
             val v = item.title.toString().toIntOrNull()
             if (v == null || v !in 2..30) return@setOnMenuItemClickListener false
             leaveAutoProfile()
-            settingsManager.queueCapacity = v; tvQueue.text = "Q:$v"
+            settingsManager.queueCapacity = v
             callback?.onQueueCapacityChanged(v)
             true
         }
@@ -584,32 +575,120 @@ class UiController(
         ShootingOrientation.AUTO -> activity.tr("自动", "Auto")
     }
 
+    fun showImagePopup(anchor: View) {
+        deactivateDial()
+        val s = settingsManager
+        val caps = cameraManager.getCameraCaps()
+        val streaming = callback?.isStreaming() == true
+        val popup = PopupMenu(activity, anchor)
+        val image = popup.menu
+        fun applyImage() {
+            cameraManager.applyCamera2Options()
+            refreshSettingsUI()
+        }
+        val speeds = image.addSubMenu(R.string.shutter)
+        speeds.option(activity.getString(R.string.wb_auto), s.shutter == 0) {
+            leaveAutoProfile(applyNow = false)
+            s.shutter = 0
+            s.lowLight = false
+            applyImage()
+        }
+        for (v in listOf(50, 60, 100, 120, 250, 500, 1000, 2000, 4000)) {
+            val iso = if (caps?.priority == true) activity.getString(R.string.wb_auto) + " ISO" else "ISO ${caps?.iso?.let { s.sensorIso.coerceIn(it) } ?: "—"}"
+            speeds.option("1/$v s  ·  $iso", s.shutter == v, caps?.shutterAllowed(v, s.fps) == true) {
+                leaveAutoProfile(applyNow = false)
+                s.lowLight = false
+                s.shutter = v
+                applyImage()
+            }
+        }
+        if (caps?.iso != null && !caps.priority) {
+            val values = image.addSubMenu("ISO  ·  ${s.sensorIso.coerceIn(caps.iso)}")
+            values.item.isEnabled = s.shutter > 0
+            (listOf(caps.iso.first, caps.iso.last, s.sensorIso) + listOf(50, 100, 200, 400, 800, 1600, 3200, 6400))
+                .filter { it in caps.iso }.distinct().sorted().forEach { v ->
+                    values.option("ISO $v", s.sensorIso.coerceIn(caps.iso) == v) {
+                        s.sensorIso = v
+                        applyImage()
+                    }
+                }
+        }
+        val bands = image.addSubMenu(R.string.anti_flicker)
+        bands.item.isEnabled = s.shutter == 0 && caps?.antiBanding?.isNotEmpty() == true
+        listOf(activity.getString(R.string.option_off), "50 Hz", "60 Hz", activity.getString(R.string.wb_auto))
+            .forEachIndexed { i, label ->
+                bands.option(label, s.antiBanding == i, caps?.antiBanding?.contains(i) == true) {
+                    s.antiBanding = i
+                    applyImage()
+                }
+            }
+        image.option(activity.getString(R.string.low_light), s.lowLight,
+            s.fps <= 30 && !s.hdr && caps?.boost == true) {
+            val enable = !s.lowLight
+            leaveAutoProfile(applyNow = false)
+            s.shutter = 0
+            s.lowLight = enable
+            applyImage()
+        }
+        image.option("10-bit HDR · HLG", s.hdr, !streaming &&
+            (s.hdr || (cameraManager.orientation.rotation == android.view.Surface.ROTATION_90 &&
+                caps?.encoderSupports(s.resolution, s.fps, true, true) == true))) {
+            s.hdr = !s.hdr
+            if (s.hdr) s.videoCodec = "h265"
+            applyAutoProfile()
+            refreshSettingsUI()
+            cameraManager.bindCameraUseCases()
+        }
+        image.option(activity.getString(R.string.param_stab), s.stabilization, caps?.let { it.ois || it.eis } == true) {
+            toggleStabilization()
+        }
+        val filter = filters().entries.firstOrNull { it.value == cameraManager.currentEffectMode }?.key
+        image.option(activity.getString(R.string.param_filter) + " · " + filter.orEmpty()) { showFilterPopup(anchor) }
+        if (cameraManager.aeLockSupported || cameraManager.awbLockSupported) addCaptureLocks(image)
+        popup.show()
+    }
+
+    private fun addCaptureLocks(image: android.view.Menu) {
+        val locks = image.addSubMenu(activity.tr("画面锁定", "Capture locks"))
+        if (cameraManager.aeLockSupported) locks.option(activity.tr("曝光锁定", "Lock exposure"), cameraManager.aeLocked) {
+            cameraManager.aeLocked = !cameraManager.aeLocked
+            cameraManager.applyCamera2Options()
+        }
+        if (cameraManager.awbLockSupported) locks.option(activity.tr("白平衡锁定", "Lock white balance"), cameraManager.awbLocked) {
+            cameraManager.awbLocked = !cameraManager.awbLocked
+            cameraManager.applyCamera2Options()
+        }
+    }
+
+    private fun addVideoAndNetwork(menu: android.view.Menu, anchor: View, streaming: Boolean) {
+        val s = settingsManager
+        menu.option(activity.getString(R.string.pref_net_title), enabled = !streaming || !s.recordToDisk || s.previewStreamEnabled) {
+            if (streaming) showAddresses() else showNetworkDialog()
+        }
+        val codec = callback?.getActiveCodec() ?: s.videoCodec.uppercase()
+        menu.option(activity.tr("编码格式", "Codec") + " · " + codec, enabled = !streaming) { showCodecPopup(anchor) }
+        menu.option(activity.tr("关键帧间隔", "Keyframe interval") + " · " + s.gop,
+            enabled = !streaming || !s.recordToDisk) { showGopPopup(anchor) }
+        if (!s.recordToDisk) {
+            menu.option(activity.getString(R.string.adaptive_bitrate), s.adaptiveBitrate) {
+                leaveAutoProfile()
+                s.adaptiveBitrate = !s.adaptiveBitrate
+                callback?.updateEncoderBitrate()
+            }
+            menu.option(activity.getString(R.string.queue_label) + " · " + s.queueCapacity + activity.tr(" 帧", " frames")) {
+                showQueuePopup(anchor)
+            }
+        }
+    }
+
     fun showSettings(anchor: View) {
         deactivateDial()
         val s = settingsManager
         val caps = cameraManager.getCameraCaps()
         val streaming = callback?.isStreaming() == true
         val popup = PopupMenu(activity, anchor)
-        fun android.view.Menu.option(text: String, selected: Boolean? = null, enabled: Boolean = true, action: () -> Unit) {
-            add(text).apply {
-                isEnabled = enabled
-                if (selected != null) { isCheckable = true; isChecked = selected }
-                setOnMenuItemClickListener { action(); true }
-            }
-        }
-        fun applyImage() {
-            cameraManager.applyCamera2Options()
-            refreshSettingsUI()
-        }
+        val tools = (activity as? MainActivity)?.shootingTools
         with(popup.menu) {
-            (activity as? MainActivity)?.shootingTools?.menu(addSubMenu(activity.tr("拍摄工具","Shooting tools")),cameraManager)
-            val nameTitle = activity.tr("相机名称", "Camera name")
-            option(nameTitle + " · " + s.cameraName, enabled = !streaming && cameraManager.streamManager?.finishingMovie != true) {
-                activity.editRecordingName(nameTitle, s.cameraName, SyncService.cameraID) { s.cameraName = it }
-            }
-            option(activity.tr("多机控制台","Multi-camera console"), enabled = !streaming && cameraManager.streamManager?.finishingMovie != true) {
-                if (callback?.isStreaming() != true) activity.switchRole(true)
-            }
             option(activity.getString(R.string.disk_output) + " · " +
                 (if (s.recordToDisk) "MP4" else "RTSP"), enabled = !streaming) { showOutput(anchor) }
             val current = cameraManager.orientation.mode
@@ -619,78 +698,29 @@ class UiController(
             for (mode in ShootingOrientation.entries) {
                 direction.option(mode.label(), selected = current == mode) { selectOrientation(mode) }
             }
-            addModes(this)
-            val shutter = when {
-                s.shutter > 0 -> "1/${s.shutter}"
-                cameraManager.usesSportsScene -> activity.getString(R.string.auto_sports)
-                else -> activity.getString(R.string.wb_auto)
-            }
-            val image = addSubMenu(activity.getString(R.string.image_settings) + "  ·  $shutter")
-            val speeds = image.addSubMenu(R.string.shutter)
-            speeds.option(activity.getString(R.string.wb_auto), s.shutter == 0) {
-                leaveAutoProfile(applyNow = false)
-                s.shutter = 0
-                s.lowLight = false
-                applyImage()
-            }
-            for (v in listOf(50, 60, 100, 120, 250, 500, 1000, 2000, 4000)) {
-                val iso = if (caps?.priority == true) activity.getString(R.string.wb_auto) + " ISO" else "ISO ${caps?.iso?.let { s.sensorIso.coerceIn(it) } ?: "—"}"
-                speeds.option("1/$v s  ·  $iso", s.shutter == v, caps?.shutterAllowed(v, s.fps) == true) {
-                    leaveAutoProfile(applyNow = false)
-                    s.lowLight = false
-                    s.shutter = v
-                    applyImage()
-                }
-            }
-            if (caps?.iso != null && !caps.priority) {
-                val values = image.addSubMenu("ISO  ·  ${s.sensorIso.coerceIn(caps.iso)}")
-                values.item.isEnabled = s.shutter > 0
-                (listOf(caps.iso.first, caps.iso.last, s.sensorIso) + listOf(50, 100, 200, 400, 800, 1600, 3200, 6400))
-                    .filter { it in caps.iso }.distinct().sorted().forEach { v ->
-                        values.option("ISO $v", s.sensorIso.coerceIn(caps.iso) == v) {
-                            s.sensorIso = v
-                            applyImage()
-                        }
-                    }
-            }
-            val bands = image.addSubMenu(R.string.anti_flicker)
-            bands.item.isEnabled = s.shutter == 0 && caps?.antiBanding?.isNotEmpty() == true
-            listOf(activity.getString(R.string.option_off), "50 Hz", "60 Hz", activity.getString(R.string.wb_auto))
-                .forEachIndexed { i, label ->
-                    bands.option(label, s.antiBanding == i, caps?.antiBanding?.contains(i) == true) {
-                        s.antiBanding = i
-                        applyImage()
-                    }
-                }
-            image.option(activity.getString(R.string.low_light), s.lowLight,
-                s.fps <= 30 && !s.hdr && caps?.boost == true) {
-                val enable = !s.lowLight
-                leaveAutoProfile(applyNow = false)
-                s.shutter = 0
-                s.lowLight = enable
-                applyImage()
-            }
-            image.option("10-bit HDR · HLG", s.hdr, !streaming &&
-                (s.hdr || (cameraManager.orientation.rotation == android.view.Surface.ROTATION_90 &&
-                    caps?.encoderSupports(s.resolution, s.fps, true, true) == true))) {
-                s.hdr = !s.hdr
-                if (s.hdr) s.videoCodec = "h265"
-                applyAutoProfile()
-                refreshSettingsUI()
-                cameraManager.bindCameraUseCases()
-            }
-            image.option(activity.getString(R.string.horizon), s.horizon, horizon.available) {
+            val aids = addSubMenu(activity.tr("拍摄工具", "Shooting tools"))
+            aids.option(activity.getString(R.string.horizon), s.horizon, horizon.available) {
                 s.horizon = !s.horizon
                 updatePreviewState()
             }
-            option(activity.getString(R.string.pref_net_title), enabled = !streaming || !s.recordToDisk || s.previewStreamEnabled) {
-                if (streaming) showAddresses() else showNetworkDialog()
+            if (caps?.hasFlash == true) aids.option(activity.tr("补光灯", "Torch"), cameraManager.isTorchOn) {
+                callback?.onToggleFlash()
             }
-            option("Codec  ·  ${tvCodec.text}", enabled = !streaming) { showCodecPopup(anchor) }
-            option(activity.getString(R.string.queue_label) + "  ·  ${s.queueCapacity}") { showQueuePopup(anchor) }
-            option("语言 / Language", enabled = !streaming) { showLanguagePopup(anchor) }
-            option(activity.tr("拍摄预设","Capture presets")) { CapturePresets(activity).show() }
-            option(activity.getString(R.string.help_label)) { showHelpDialog() }
+            tools?.addTools(aids)
+            val monitor = addSubMenu(activity.tr("状态与监控", "Status & monitoring"))
+            tools?.addMonitoring(monitor)
+            monitor.option(activity.tr("性能监控", "Performance"), s.perfMonitorEnabled) { togglePerfMonitor() }
+            addVideoAndNetwork(addSubMenu(activity.tr("视频与网络", "Video & network")), anchor, streaming)
+            option(activity.tr("多机控制台","Multi-camera console"), enabled = !streaming && cameraManager.streamManager?.finishingMovie != true) {
+                if (callback?.isStreaming() != true) activity.switchRole(true)
+            }
+            val general = addSubMenu(activity.tr("通用设置", "General"))
+            val nameTitle = activity.tr("相机名称", "Camera name")
+            general.option(nameTitle + " · " + s.cameraName, enabled = !streaming && cameraManager.streamManager?.finishingMovie != true) {
+                activity.editRecordingName(nameTitle, s.cameraName, SyncService.cameraID) { s.cameraName = it }
+            }
+            general.option(activity.tr("语言 / Language", "Language"), enabled = !streaming) { showLanguagePopup(anchor) }
+            general.option(activity.getString(R.string.help_label)) { showHelpDialog() }
         }
         popup.show()
     }
@@ -900,31 +930,35 @@ class UiController(
             HelpItem(android.R.drawable.ic_menu_crop, "分辨率", "视频画面尺寸。仅支持设备硬件支持的分辨率，不同摄像头支持的分辨率可能不同。"),
             HelpItem(android.R.drawable.ic_menu_crop, "码率", "RTSP 和 MP4 分别记忆码率。录制前可设置 MP4 目标，设备支持时最高 200 Mbps。调整 MP4 码率保留当前模式。自适应码率仅用于推流，热保护始终有效。"),
             HelpItem(android.R.drawable.ic_media_play, "帧率(FPS)", "每秒编码帧数。越高越流畅，但发热和带宽增加。"),
-            HelpItem(android.R.drawable.ic_menu_agenda, "K(关键帧间隔)", "高速运动默认 K=5，可更快从丢包中恢复。同码率下，关键帧过密会影响细节。运动拖影优先调整快门。"),
-            HelpItem(android.R.drawable.ic_menu_agenda, "Q(帧队列容量)", "发送前暂存的视频帧数。较小值(2-3)延迟最低但易因网络抖动丢包卡顿；较大值(15-30)更平滑但积压延迟。建议网络好设小，网络差调大。"),
+            HelpItem(android.R.drawable.ic_menu_preferences, "配置", "推荐模式随分辨率和帧率调整参数。点「保存与套用预设」可复用固定参数，或在控制台对多个机位应用。"),
+            HelpItem(android.R.drawable.ic_menu_agenda, "视频与网络", "可调整编码格式、关键帧间隔和推流自适应码率。运动拖影优先调整快门。"),
+            HelpItem(android.R.drawable.ic_menu_agenda, "发送队列", "主流网络阻塞时暂存待发送帧。队列越大，能承受的短时抖动越大，积压时延迟也越高。建议沿用推荐模式。"),
+            HelpItem(android.R.drawable.ic_menu_compass, "拍摄工具", "水平仪和构图参考线只在本机取景中显示。防误触锁屏后长按解锁。"),
             HelpItem(R.drawable.ic_network, "网络设置", "可选网卡地址、端口和两路路径。SDR 下可开启按需预览流。推流时点地址可复制完整链接。"),
             HelpItem(R.drawable.ic_network, "UDP/TCP 传输", "由播放器协商使用 UDP 或 TCP。无线网络有丢包时，可在播放器中指定 TCP。"),
             HelpItem(R.drawable.ic_eye, "预览渲染", "开关预览画面，关闭可降低发热。"),
             HelpItem(R.drawable.ic_mic, "音频", "开关麦克风声音推送。"),
-            HelpItem(R.drawable.ic_flash_off, "闪光灯", "开关手电筒/闪光灯。"),
+            HelpItem(R.drawable.ic_flash_off, "闪光灯", "在拍摄工具中开关补光灯。"),
             HelpItem(R.drawable.ic_flip_camera, "摄像头切换", "切换前置/后置摄像头。推流中不可切换。"),
             HelpItem(android.R.drawable.ic_menu_sort_by_size, "变焦/曝光/对焦", "通过底部拨轮调节。不同镜头支持程度不同。"),
-            HelpItem(android.R.drawable.ic_menu_sort_by_size, "白平衡/滤镜", "通过底部按钮选择。不同镜头支持程度不同。"),
+            HelpItem(android.R.drawable.ic_menu_sort_by_size, "白平衡/滤镜", "底部可选白平衡，在画面中选择滤镜和防抖。"),
             HelpItem(android.R.drawable.ic_menu_preferences, "语言", "切换界面语言(中文/English/自动)。"),
         ) else listOf(
             HelpItem(android.R.drawable.ic_menu_crop, "Resolution", "Video size. Only hardware-supported resolutions are available; support varies by camera."),
             HelpItem(android.R.drawable.ic_menu_crop, "Bitrate", "Set MP4 separately before recording, up to 200 Mbps where supported. This keeps the current profile. Only RTSP uses network adaptation. Thermal protection applies to both."),
             HelpItem(android.R.drawable.ic_media_play, "FPS", "Frames per second. Higher = smoother but more heat & bandwidth."),
-            HelpItem(android.R.drawable.ic_menu_agenda, "K (Keyframe Interval)", "Sports uses GOP 5 for faster recovery. Frequent keyframes can reduce detail at a fixed bitrate. Use a faster shutter to reduce motion blur."),
-            HelpItem(android.R.drawable.ic_menu_agenda, "Q (Queue Capacity)", "Number of frames cached before sending. Smaller (2-3) = lowest latency but prone to stutters; larger (15-30) = smoother but aggregates latency under packet loss."),
+            HelpItem(android.R.drawable.ic_menu_preferences, "Setup", "Auto modes adapt to the resolution and frame rate. Save and apply presets to reuse fixed values on one or more cameras."),
+            HelpItem(android.R.drawable.ic_menu_agenda, "Video & network", "Choose codec, keyframe interval and adaptive bitrate. Use a faster shutter to reduce motion blur."),
+            HelpItem(android.R.drawable.ic_menu_agenda, "Send queue", "Buffers main stream frames when the network stalls. A larger queue tolerates longer stalls but may add delay under load. Auto modes choose a size for you."),
+            HelpItem(android.R.drawable.ic_menu_compass, "Shooting tools", "The level and grid appear on this phone only. Hold to unlock the controls."),
             HelpItem(R.drawable.ic_network, "Network", "Select the interface, port and paths. Enable on-demand preview for SDR. Tap an address while streaming to copy it."),
             HelpItem(R.drawable.ic_network, "UDP/TCP Transport", "The player negotiates UDP or TCP. Try TCP if Wi-Fi drops packets."),
             HelpItem(R.drawable.ic_eye, "Preview", "Toggle preview rendering. Disable to reduce heat."),
             HelpItem(R.drawable.ic_mic, "Audio", "Toggle microphone streaming."),
-            HelpItem(R.drawable.ic_flash_off, "Flash", "Toggle flashlight / torch."),
+            HelpItem(R.drawable.ic_flash_off, "Flash", "Toggle the torch in Shooting tools."),
             HelpItem(R.drawable.ic_flip_camera, "Camera Switch", "Switch front/rear camera. Not available during streaming."),
             HelpItem(android.R.drawable.ic_menu_sort_by_size, "Zoom/EV/Focus", "Adjust via bottom dial. Support varies by camera."),
-            HelpItem(android.R.drawable.ic_menu_sort_by_size, "WB/Filter", "Select via bottom buttons. Support varies by camera."),
+            HelpItem(android.R.drawable.ic_menu_sort_by_size, "WB/Filter", "Choose white balance in the bottom bar. Find filters and stabilization under Image."),
             HelpItem(android.R.drawable.ic_menu_preferences, "Language", "Switch interface language (中文/English/Auto)."),
         )
 
@@ -1033,25 +1067,16 @@ class UiController(
     fun refreshSettingsUI() {
         updateResolutionLabel()
         tvBitrate.text = bitrateLabel()
-        updateStabilizationLabel()
         tvFps.text = "${settingsManager.fps} FPS"
-        tvGop.text = "K:${settingsManager.gop}"
-        tvQueue.text = "Q:${settingsManager.queueCapacity}"
-        tvCodec.text = callback?.getActiveCodec() ?: settingsManager.videoCodec.uppercase()
-        updateLanguageLabel(); updatePreviewState(); updateTogglesUI(); applyCapabilityUI()
-    }
-
-    fun updateLanguageLabel() {
-        tvLanguage.text = when (settingsManager.language) { "zh" -> "中"; "en" -> "EN"; else -> "A" }
+        updatePreviewState(); updateTogglesUI(); applyCapabilityUI()
     }
 
     private fun exposureLabel() = cameraManager.exposureIndex.let { if (it > 0) "+$it" else "$it" }
 
     fun updateCameraControls() {
-        updateStabilizationLabel()
+        updateCaptureLabels()
         tvZoomValue.text = "%.2fx".format(cameraManager.zoomRatio)
         tvWbValue.text = whiteBalances().entries.firstOrNull { it.value == cameraManager.currentWbMode }?.key
-        tvFilterValue.text = filters().entries.firstOrNull { it.value == cameraManager.currentEffectMode }?.key
         val focus = cameraManager.currentFocusDistance
         tvFocusValue.text = if (!cameraManager.isManualFocus) "AF" else if (focus <= 0f) "∞" else "%.2fm".format(1f / focus)
         tvExpValue.text = exposureLabel()
@@ -1099,8 +1124,6 @@ class UiController(
         updateLensLabel()
         updateCameraControls()
         val caps = cameraManager.getCameraCaps()
-        btnFlash.isEnabled = caps?.hasFlash == true
-        btnFlash.alpha = if (btnFlash.isEnabled) 1.0f else 0.3f
 
         // EV Button
         val evLayout = activity.findViewById<View>(R.id.btnParamExpLayout)
@@ -1159,7 +1182,7 @@ class UiController(
     fun updatePreviewState() {
         val visible = settingsManager.previewEnabled && cameraManager.previewAvailable
         surfaceView.visibility = if (visible) View.VISIBLE else View.GONE
-        horizon.visibility = if (visible && settingsManager.horizon) View.VISIBLE else View.GONE
+        horizon.visibility = if (visible && isUiVisible && settingsManager.horizon) View.VISIBLE else View.GONE
         horizon.sample(activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
         layoutCenterStatus.visibility = if (!visible) View.VISIBLE else View.GONE
     }
@@ -1169,29 +1192,24 @@ class UiController(
     fun updateTogglesUI() {
         val activeColor = Color.parseColor("#FFD700"); val inactiveColor = Color.parseColor("#B3FFFFFF")
         val disabledAlpha = 0.35f
+        btnAudio.contentDescription = activity.tr("麦克风", "Microphone")
+        btnPreview.contentDescription = activity.tr("本机预览", "Local preview")
         btnAudio.setImageResource(if (settingsManager.audioEnabled) R.drawable.ic_mic else R.drawable.ic_mic_off)
         btnAudio.setColorFilter(if (settingsManager.audioEnabled) activeColor else inactiveColor)
         btnPreview.setImageResource(if (settingsManager.previewEnabled) R.drawable.ic_eye else R.drawable.ic_eye_off)
         btnPreview.setColorFilter(if (settingsManager.previewEnabled) activeColor else inactiveColor)
-        btnFlash.setImageResource(if (cameraManager.isTorchOn) R.drawable.ic_flash_on else R.drawable.ic_flash_off)
-        btnFlash.setColorFilter(if (cameraManager.isTorchOn) activeColor else inactiveColor)
+        btnSettings.setColorFilter(if (cameraManager.isTorchOn) activeColor else inactiveColor)
         val isStreaming = callback?.isStreaming() == true
         btnSettings.alpha = 1f
         btnSettings.isEnabled = true
         btnAudio.isEnabled = !isStreaming
         btnAudio.alpha = if (isStreaming) disabledAlpha else 1f
         updateLensLabel()
-        tvLanguage.alpha = if (isStreaming) disabledAlpha else 1f
-        tvLanguage.isEnabled = !isStreaming
-        tvCodec.alpha = if (isStreaming) disabledAlpha else 1f
-        tvCodec.isEnabled = !isStreaming
         tvResolution.alpha = if (isStreaming) disabledAlpha else 1f
         tvResolution.isEnabled = !isStreaming
         tvFps.alpha = if (isStreaming && settingsManager.recordToDisk) disabledAlpha else 1f
         tvBitrate.alpha = tvFps.alpha
-        tvGop.alpha = tvFps.alpha
         tvWbValue.setTextColor(if (cameraManager.currentWbMode != CaptureRequest.CONTROL_AWB_MODE_AUTO) activeColor else Color.parseColor("#FFD700"))
-        tvFilterValue.setTextColor(if (cameraManager.currentEffectMode != CaptureRequest.CONTROL_EFFECT_MODE_OFF) activeColor else Color.parseColor("#FFD700"))
         updatePerfMonitorUI()
     }
 
@@ -1202,12 +1220,8 @@ class UiController(
     }
 
     fun updatePerfMonitorUI() {
-        if (::layoutPerfMonitor.isInitialized && ::btnPerfToggle.isInitialized) {
-            val enabled = settingsManager.perfMonitorEnabled
-            layoutPerfMonitor.visibility = if (enabled) View.VISIBLE else View.GONE
-            val activeColor = Color.parseColor("#FFD700")
-            val inactiveColor = Color.parseColor("#B3FFFFFF")
-            btnPerfToggle.setColorFilter(if (enabled) activeColor else inactiveColor)
+        if (::layoutPerfMonitor.isInitialized) {
+            layoutPerfMonitor.visibility = if (settingsManager.perfMonitorEnabled && isUiVisible) View.VISIBLE else View.GONE
         }
     }
 
@@ -1358,7 +1372,7 @@ class UiController(
             if (streaming) R.string.disk_stop else R.string.disk_start
         } else if (streaming) R.string.action_stop_stream else R.string.action_start_stream)
         updateLensLabel()
-        tvResolution.isEnabled = !streaming; tvBitrate.isEnabled = !streaming || !settingsManager.recordToDisk; tvFps.isEnabled = !streaming || !settingsManager.recordToDisk; tvGop.isEnabled = tvFps.isEnabled
+        tvResolution.isEnabled = !streaming; tvBitrate.isEnabled = !streaming || !settingsManager.recordToDisk; tvFps.isEnabled = !streaming || !settingsManager.recordToDisk
         updateTogglesUI()
     }
 
@@ -1367,9 +1381,14 @@ class UiController(
         isUiVisible = !isUiVisible
         val v = if (isUiVisible) View.VISIBLE else View.GONE
         layoutBottomControls.visibility = v; layoutTopControls.visibility = v; fabAction.visibility = v
-        if (!settingsManager.previewEnabled) layoutCenterStatus.visibility = View.VISIBLE
-        else layoutCenterStatus.visibility = View.GONE
-        if (!isUiVisible && activeDialType == null) rulerWheel.visibility = View.GONE
+        updatePreviewState()
+        updatePerfMonitorUI()
+        updateSyncBadge()
+        (activity as? MainActivity)?.let {
+            it.shootingTools.setUiVisible(isUiVisible)
+            if (settingsManager.perfMonitorEnabled) it.updatePerfMonitorPolling()
+        }
+        if (!isUiVisible) rulerWheel.visibility = View.GONE
     }
 
     fun setFullScreen() {
@@ -1379,5 +1398,13 @@ class UiController(
         controller.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P)
             activity.window.attributes.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+    }
+}
+
+internal fun android.view.Menu.option(text: String, selected: Boolean? = null, enabled: Boolean = true, action: () -> Unit) {
+    add(text).apply {
+        isEnabled = enabled
+        if (selected != null) { isCheckable = true; isChecked = selected }
+        setOnMenuItemClickListener { action(); true }
     }
 }
