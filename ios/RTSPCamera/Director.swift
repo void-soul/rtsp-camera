@@ -232,6 +232,7 @@ extension StreamManager {
                 camera.setExposureBias(Float(x))
             case "stabilization":
                 guard let toggle, !toggle || lens.activeFormat.isVideoStabilizationModeSupported(.standard) else { return .unsupported }
+                if s.streamMode == .sports { camera.setExposure(.fixed(500), iso: lens.iso) }
                 s.streamMode = .manual
                 camera.setOIS(toggle)
             case "hdr":

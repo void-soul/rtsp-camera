@@ -203,7 +203,7 @@ enum L {
         "profile_sports":   ["en": "Sports", "zh": "高速运动"],
         "profile_keep":     ["en": "Keep current settings", "zh": "保留当前设置"],
         "profile_stop_h264":["en": "Stop H.264 streaming to use auto modes.", "zh": "请先停止 H.264 推流，再选择推荐模式。"],
-        "d_recommend": ["en": "Choose a mode for automatic targets or save a preset to reuse fixed settings. Endurance lowers bitrate. Balanced uses the standard targets. Sports uses GOP 5 and caps exposure at 1/500 s through 60 fps or 1/1000 s above 60 fps. All three use H.265, adaptive bitrate and thermal protection with stabilization off. Manual keeps the current values.", "zh": "推荐模式随拍摄规格调整参数。预设可保存和复用一组固定值。长效降低码率，均衡使用标准码率。高速运动使用 GOP 5，60 帧及以下最长曝光 1/500 秒，更高帧率为 1/1000 秒。三档均使用 H.265、自适应码率和热保护，关闭防抖。切到手动或调整受管参数会保留当前设置。"],
+        "d_recommend": ["en": "Choose a mode for automatic targets or save a preset to reuse fixed settings. Endurance lowers bitrate. Balanced uses the standard targets. Sports uses GOP 5, a fixed 1/500 s shutter and automatic ISO. All three use H.265, adaptive bitrate and thermal protection with stabilization off. Manual keeps the current values.", "zh": "推荐模式随拍摄规格调整参数。预设可保存和复用一组固定值。长效降低码率，均衡使用标准码率。高速运动使用 GOP 5，固定 1/500 秒快门，自动调整 ISO。三档均使用 H.265、自适应码率和热保护，关闭防抖。切到手动或调整受管参数会保留当前设置。"],
         "bar_ev":           ["en": "EV",            "zh": "曝光补偿"],
         "bar_wb":           ["en": "WB",            "zh": "白平衡"],
         "bar_stabilize":    ["en": "STAB",          "zh": "防抖"],

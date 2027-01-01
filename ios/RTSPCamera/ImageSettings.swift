@@ -2,7 +2,10 @@ import AVFoundation
 import SwiftUI
 
 extension CameraExposure {
-    var localizedLabel: String { self == .auto ? L.tr("control_auto") : label }
+    var localizedLabel: String {
+        if self == .sports { return consoleText("1/500 · 自动 ISO", "1/500 · Auto ISO") }
+        return self == .auto ? L.tr("control_auto") : label
+    }
 }
 
 /// A bounded panel leaves the viewfinder visible for checking motion and banding.

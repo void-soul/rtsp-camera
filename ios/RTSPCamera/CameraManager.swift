@@ -130,6 +130,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
     @Published private(set) var exposureLimits = ExposureLimits()
     @Published private(set) var exposureNotice: LocalizedMessage?
     var shutter: Int {
+        if exposure == .sports { return 500 }
         if case let .fixed(speed) = exposure { return speed }
         return 0
     }
@@ -668,7 +669,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 _ = applyWhiteBalanceLocked("AUTO", to: videoDevice)
             }
             let mode: CameraExposure = limits.allows(requested) ? requested : .auto
-            if !newLens && !mode.supportsISO && videoDevice.exposureMode == .locked {
+            if !newLens && mode != .sports && !mode.supportsISO && videoDevice.exposureMode == .locked {
                 applied = mode
             } else if limits.allows(mode) {
                 ev = applyExposureLocked(mode, to: videoDevice, iso: manual.iso, bias: saved.bias).bias
@@ -677,6 +678,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
         } catch {
             log("Failed to restore lens controls: \(error.localizedDescription)")
         }
+        updateSportsMeter(applied, device: videoDevice)
         let zoom = videoDevice.videoZoomFactor * activeCaps.zoomScale
         let focus = position == nil ? videoDevice.focusMode : .locked
         let focusPosition = position ?? videoDevice.lensPosition
@@ -1029,6 +1031,36 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                               custom: device.isExposureModeSupported(.custom))
     }
 
+    // Only sessionQueue touches the timer. Metering does not require a video data output.
+    private var sportsTimer: DispatchSourceTimer?
+
+    private func updateSportsMeter(_ mode: CameraExposure, device: AVCaptureDevice) {
+        sportsTimer?.cancel()
+        sportsTimer = nil
+        guard mode == .sports else { return }
+        let timer = DispatchSource.makeTimerSource(queue: sessionQueue)
+        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(200))
+        timer.setEventHandler { [weak self, weak device] in
+            guard let self, let device, self.videoDeviceInput?.device === device,
+                  SettingsManager.shared.streamMode == .sports, self.captureSession.isRunning,
+                  device.exposureMode == .custom else { return }
+            let format = device.activeFormat
+            guard let next = SportsMeter.next(iso: device.iso, offset: device.exposureTargetOffset,
+                                              minISO: format.minISO, maxISO: format.maxISO) else { return }
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                guard device.exposureMode == .custom, Self.limits(device).allows(.sports) else { return }
+                device.setExposureModeCustom(duration: CMTime(value: 1, timescale: 500),
+                                             iso: next, completionHandler: nil)
+            } catch {
+                self.log("Cannot update sports ISO: \(error.localizedDescription)")
+            }
+        }
+        sportsTimer = timer
+        timer.resume()
+    }
+
     // Caller owns the configuration lock and has checked the current format.
     private func applyExposureLocked(_ mode: CameraExposure, to d: AVCaptureDevice,
                                      iso savedISO: Float?, bias: Float) -> (iso: Float?, bias: Float) {
@@ -1036,11 +1068,12 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
             d.automaticallyEnablesLowLightBoostWhenAvailable = mode == .lowLight
         }
         switch mode {
-        case let .fixed(speed):
+        case .sports, .fixed:
+            let speed = mode.shutterDenominator
             let f = d.activeFormat
             let duration = CMTime(value: 1, timescale: CMTimeScale(speed))
             let current = d.iso * Float(d.exposureDuration.seconds / duration.seconds)
-            let target = savedISO ?? current
+            let target = mode == .sports ? current : (savedISO ?? current)
             let iso = min(f.maxISO, max(f.minISO, target))
             if d.exposureMode == .continuousAutoExposure { d.activeMaxExposureDuration = .invalid }
             d.setExposureModeCustom(duration: duration, iso: iso, completionHandler: nil)
@@ -1082,6 +1115,7 @@ class CameraManager: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleB
                 }
                 let saved = LensSettings(id)
                 let result = self.applyExposureLocked(mode, to: device, iso: iso, bias: saved.bias)
+                self.updateSportsMeter(mode, device: device)
                 if persist { saved.exposure = .init(mode: mode, iso: result.iso) }
                 DispatchQueue.main.async {
                     guard self.activeLensID == id else { return }

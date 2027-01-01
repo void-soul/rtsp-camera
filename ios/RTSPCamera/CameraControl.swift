@@ -389,12 +389,16 @@ extension StreamManager {
             guard !isServerRunning else { return .busy }
             guard mode != s.streamMode else { return ok }
             if mode == .manual {
-                // Keep the current motion limit (auto ISO), not a fixed shutter with the same denominator.
                 let saved = LensSettings(capture.activeLensID)
                 let target = s.streamMode.exposure(fps: s.fps) ?? capture.exposure
-                saved.exposure = .init(mode: capture.exposureLimits.allows(target) ? target : capture.exposure)
                 saved.stabilization = capture.isOISEnabled
                 s.streamMode = .manual
+                if target == .sports {
+                    // Freeze the current metered gain when leaving sports.
+                    capture.setExposure(.fixed(500), iso: active.iso)
+                } else {
+                    saved.exposure = .init(mode: capture.exposureLimits.allows(target) ? target : capture.exposure)
+                }
             } else {
                 guard selectRecommendedMode(mode) else { return .unsupported }
             }

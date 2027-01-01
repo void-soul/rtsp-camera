@@ -352,6 +352,7 @@ class UiController(
     private fun updateCaptureLabels() {
         tvProfileValue.text = modeName(settingsManager.streamMode)
         tvImageValue.text = when {
+            settingsManager.sportsAutoIso -> "1/500 · " + activity.tr("自动 ISO", "Auto ISO")
             settingsManager.shutter > 0 -> "1/" + settingsManager.shutter
             cameraManager.usesSportsScene -> activity.getString(R.string.auto_sports)
             else -> activity.getString(R.string.wb_auto)
@@ -598,17 +599,19 @@ class UiController(
             applyImage()
         }
         for (v in listOf(50, 60, 100, 120, 250, 500, 1000, 2000, 4000)) {
-            val iso = if (caps?.priority == true) activity.getString(R.string.wb_auto) + " ISO" else "ISO ${caps?.iso?.let { s.sensorIso.coerceIn(it) } ?: "—"}"
+            val iso = if (caps?.priority == true || (s.sportsAutoIso && s.shutter == v)) activity.getString(R.string.wb_auto) + " ISO" else "ISO ${caps?.iso?.let { s.sensorIso.coerceIn(it) } ?: "—"}"
             speeds.option("1/$v s  ·  $iso", s.shutter == v, caps?.shutterAllowed(v, s.fps) == true) {
                 leaveAutoProfile(applyNow = false)
                 s.lowLight = false
                 s.shutter = v
+                s.manualIso = false
                 applyImage()
             }
         }
         if (caps?.iso != null && !caps.priority) {
-            val values = image.addSubMenu("ISO  ·  ${s.sensorIso.coerceIn(caps.iso)}")
-            values.item.isEnabled = s.shutter > 0
+            val values = image.addSubMenu(if (s.sportsAutoIso) activity.tr("自动 ISO","Auto ISO") + " · " + cameraManager.currentIso
+                else "ISO  ·  ${s.sensorIso.coerceIn(caps.iso)}")
+            values.item.isEnabled = s.shutter > 0 && !s.sportsAutoIso
             (listOf(caps.iso.first, caps.iso.last, s.sensorIso) + listOf(50, 100, 200, 400, 800, 1600, 3200, 6400))
                 .filter { it in caps.iso }.distinct().sorted().forEach { v ->
                     values.option("ISO $v", s.sensorIso.coerceIn(caps.iso) == v) {
@@ -934,7 +937,7 @@ class UiController(
             HelpItem(android.R.drawable.ic_menu_crop, "分辨率", "视频画面尺寸。仅支持设备硬件支持的分辨率，不同摄像头支持的分辨率可能不同。"),
             HelpItem(android.R.drawable.ic_menu_crop, "码率", "RTSP 和 MP4 分别记忆码率。录制前可设置 MP4 目标，设备支持时最高 200 Mbps。调整 MP4 码率保留当前模式。自适应码率仅用于推流，热保护始终有效。"),
             HelpItem(android.R.drawable.ic_media_play, "帧率(FPS)", "每秒编码帧数。越高越流畅，但发热和带宽增加。"),
-            HelpItem(android.R.drawable.ic_menu_preferences, "配置", "推荐模式随分辨率和帧率调整参数。点「保存与套用预设」可复用固定参数，或在控制台对多个机位应用。"),
+            HelpItem(android.R.drawable.ic_menu_preferences, "配置", "推荐模式随分辨率和帧率调整参数。高速运动优先固定 1/500 秒，自动调整 ISO。点「保存与套用预设」可复用固定参数，或在控制台对多个机位应用。"),
             HelpItem(android.R.drawable.ic_menu_agenda, "视频与网络", "可调整编码格式、关键帧间隔和推流自适应码率。运动拖影优先调整快门。"),
             HelpItem(android.R.drawable.ic_menu_agenda, "发送队列", "主流网络阻塞时暂存待发送帧。队列越大，能承受的短时抖动越大，积压时延迟也越高。建议沿用推荐模式。"),
             HelpItem(android.R.drawable.ic_menu_compass, "拍摄工具", "水平仪和构图参考线只在本机取景中显示。防误触锁屏后长按解锁。"),
@@ -951,7 +954,7 @@ class UiController(
             HelpItem(android.R.drawable.ic_menu_crop, "Resolution", "Video size. Only hardware-supported resolutions are available; support varies by camera."),
             HelpItem(android.R.drawable.ic_menu_crop, "Bitrate", "Set MP4 separately before recording, up to 200 Mbps where supported. This keeps the current profile. Only RTSP uses network adaptation. Thermal protection applies to both."),
             HelpItem(android.R.drawable.ic_media_play, "FPS", "Frames per second. Higher = smoother but more heat & bandwidth."),
-            HelpItem(android.R.drawable.ic_menu_preferences, "Setup", "Auto modes adapt to the resolution and frame rate. Save and apply presets to reuse fixed values on one or more cameras."),
+            HelpItem(android.R.drawable.ic_menu_preferences, "Setup", "Auto modes adapt to the resolution and frame rate. Sports uses 1/500 s with auto ISO when supported. Save and apply presets to reuse fixed values on one or more cameras."),
             HelpItem(android.R.drawable.ic_menu_agenda, "Video & network", "Choose codec, keyframe interval and adaptive bitrate. Use a faster shutter to reduce motion blur."),
             HelpItem(android.R.drawable.ic_menu_agenda, "Send queue", "Buffers main stream frames when the network stalls. A larger queue tolerates longer stalls but may add delay under load. Auto modes choose a size for you."),
             HelpItem(android.R.drawable.ic_menu_compass, "Shooting tools", "The level and grid appear on this phone only. Hold to unlock the controls."),

@@ -4,6 +4,38 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CapturePolicyTest {
+    @Test fun sportsKeepsTwoMillisecondsAcrossFrameRates() {
+        val caps = CameraCapabilities(iso = 50..3200, minNs = 100_000, maxNs = 30_000_000)
+        for (fps in listOf(24, 30, 60, 120, 240)) {
+            val speed = StreamProfile(1920, 1080, fps, true, StreamMode.SPORTS).shutter
+            assertEquals(500, speed)
+            assertTrue(caps.shutterAllowed(speed, fps))
+            assertTrue(caps.copy(iso = null, priority = true).shutterAllowed(speed, fps))
+            assertFalse(caps.copy(minNs = 3_000_000).shutterAllowed(speed, fps))
+            assertFalse(caps.copy(iso = null).shutterAllowed(speed, fps))
+        }
+    }
+
+    @Test fun sportsGainTracksLightWithinSensorLimits() {
+        val range = 50..3188
+        assertEquals(2000, SportsMeter.initial(400, 10_000_000, range))
+        assertEquals(3188, SportsMeter.initial(800, 16_666_667, range))
+        assertEquals(800, SportsMeter.next(400, 0, range))
+        assertEquals(200, SportsMeter.next(400, 255, range))
+        for (luma in 99..117) assertEquals(400, SportsMeter.next(400, luma, range))
+        assertEquals(50, SportsMeter.next(60, 255, range))
+        assertEquals(3188, SportsMeter.next(3000, 10, range))
+    }
+
+    @Test fun sportsMeterReadsPaddedYPlaneWithoutMovingBuffer() {
+        val buffer = java.nio.ByteBuffer.allocate(96 * 18 + 4)
+        buffer.position(4)
+        for (y in 0 until 18) for (x in 0 until 32)
+            buffer.put(4 + y * 96 + x * 2, 235.toByte())
+        assertEquals(255, SportsMeter.luma(buffer, 32, 18, 96, 2))
+        assertEquals(4, buffer.position())
+    }
+
     @Test fun verifiedUhdLimitsAreNotGeneralized() {
         fun supported(model: String = "24122RKC7C", lens: String = "0", ns: Long? = 33_333_333L,
                       fps: List<Int> = listOf(30,60)) = K80Pro.uhd60("miro", model, lens, ns, fps)
@@ -42,7 +74,7 @@ class CapturePolicyTest {
         assertEquals(24, profile(StreamMode.ENDURANCE, true).bitrate)
         assertEquals(30, profile(StreamMode.BALANCED, true).bitrate)
         assertEquals(500, profile(StreamMode.SPORTS).shutter)
-        assertEquals(1000, StreamProfile(1920,1080,120,true,StreamMode.SPORTS).shutter)
+        assertEquals(500, StreamProfile(1920,1080,120,true,StreamMode.SPORTS).shutter)
         assertEquals(60, StreamProfile(3840,2160,120,true,StreamMode.SPORTS).bitrate)
     }
 

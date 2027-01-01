@@ -176,9 +176,10 @@ class SettingsManager(context: Context) {
     }
 
     // A remote switch to manual keeps this lens's effective exposure and stabilization.
-    internal fun saveProfileImageSettings() {
+    internal fun saveProfileImageSettings(currentIso: Int) {
         prefs.edit().putInt(imageKey("shutter"), shutter)
-            .putBoolean(imageKey("manual_iso"), false)
+            .putInt(imageKey("sensor_iso"), currentIso)
+            .putBoolean(imageKey("manual_iso"), shutter != 0 && imageCaps?.priority != true)
             .putBoolean(imageKey("low_light"), lowLight)
             .putBoolean(imageKey("stabilization"), stabilization).apply()
     }
@@ -189,12 +190,14 @@ class SettingsManager(context: Context) {
         get() {
             val caps = imageCaps ?: return 0
             val speed = if (autoProfile) {
-                if (!caps.priority) return 0
-                streamMode.shutter(fps)
+                streamMode.shutter
             } else prefs.getInt(imageKey("shutter"), prefs.getInt("shutter", 0))
             return if (caps.shutterAllowed(speed, fps)) speed else 0
         }
         set(value) = prefs.edit().putInt(imageKey("shutter"), value).apply()
+
+    internal val sportsAutoIso get() = streamMode == StreamMode.SPORTS && shutter != 0
+    internal val meterIso get() = sportsAutoIso && imageCaps?.priority == false
 
     var manualIso: Boolean
         get() = prefs.getBoolean(imageKey("manual_iso"), false)

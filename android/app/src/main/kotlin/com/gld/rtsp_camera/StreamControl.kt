@@ -126,11 +126,11 @@ internal class StreamControl(
                 .put("battery",battery.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY))
                 .put("charging",battery.isCharging).put("actualFps",stream.getPushFps()).put("mbps",stream.getSentMbps())
                 .put("filter",camera.currentEffectMode).put("filters",JSONArray(caps.supportedEffects))
-                .put("shutter",shutter).put("iso",s.sensorIso).put("ev",camera.exposureIndex)
+                .put("shutter",shutter).put("iso",camera.currentIso).put("ev",camera.exposureIndex)
                 .put("shutterDenominator", shutter).put("shutterOptions", JSONArray(caps.shutterOptions(s.fps)))
                 .put("minEV", caps.minEv).put("maxEV", caps.maxEv).put("evStep", camera.selectedLens?.evStep)
                 .put("evAdjustable", adjustable && autoExposure && caps.minEv < caps.maxEv)
-                .put("isoAdjustable", adjustable && shutter != 0 && caps.iso != null)
+                .put("isoAdjustable", adjustable && shutter != 0 && caps.iso != null && !s.sportsAutoIso)
                 .put("stabilizationSupported",caps.ois || caps.eis).put("stabilization",s.stabilization).put("hdr",s.hdr)
             caps.iso?.let { data.put("minISO", it.first).put("maxISO", it.last) }
             activity.batteryTempC?.let { data.put("batteryTempC", it) }
@@ -159,7 +159,7 @@ internal class StreamControl(
                 s.manualIso = false
             }
             "iso" -> {
-                if (n==null || shutter==0 || caps.iso==null || n !in caps.iso) return CameraReply.unsupported
+                if (s.sportsAutoIso || n==null || shutter==0 || caps.iso==null || n !in caps.iso) return CameraReply.unsupported
                 s.streamMode = StreamMode.MANUAL
                 s.shutter = shutter
                 s.sensorIso = n
@@ -316,7 +316,7 @@ internal class StreamControl(
             if (active || !controlsReady) return CameraReply.busy
             if (mode == s.streamMode) return ok
             ui.deactivateDial()
-            if (mode == StreamMode.MANUAL) s.saveProfileImageSettings()
+            if (mode == StreamMode.MANUAL) s.saveProfileImageSettings(camera.currentIso)
             ui.selectStreamMode(mode)
             return CameraReply.accepted
         }

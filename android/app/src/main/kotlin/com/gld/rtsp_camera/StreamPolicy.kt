@@ -7,7 +7,7 @@ import kotlin.math.min
 enum class StreamMode {
     MANUAL, ENDURANCE, BALANCED, SPORTS;
 
-    fun shutter(fps: Int) = if (this == SPORTS) (if (fps > 60) 1000 else 500) else 0
+    val shutter get() = if (this == SPORTS) 500 else 0
 
     companion object {
         fun saved(name: String?, legacy: Boolean): StreamMode =
@@ -24,7 +24,7 @@ class StreamProfile(width: Int, height: Int, fps: Int, hevc: Boolean = true,
         StreamMode.SPORTS -> 5
         else -> min(fps, 30)
     }
-    val shutter = mode.shutter(fps)
+    val shutter = mode.shutter
     val codec: String = if (hevc) "h265" else "h264"
     /** Send queue in frames: five slots up to 30 fps, and about the same time at higher rates. */
     val queue: Int = (fps / 6).coerceIn(5, 10)

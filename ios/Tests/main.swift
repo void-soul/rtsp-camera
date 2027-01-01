@@ -700,7 +700,7 @@ func checkStreamProfiles() {
             precondition((1...60).contains(preset.bitrate))
             if mode == .sports {
                 precondition(preset.gop == 5)
-                precondition(mode.exposure(fps: rate) == .motion(rate > 60 ? 1000 : 500))
+                precondition(mode.exposure(fps: rate) == .sports)
             } else { precondition(mode.exposure(fps: rate) == .auto) }
         }
     }
@@ -920,6 +920,15 @@ func checkExposureLimits() {
     precondition(limits.shutterOptions.prefix(2) == [0, 60] && limits.shutterOptions.last == 2000)
     precondition(limits.shutterOptions.dropFirst().allSatisfy { limits.allows(.fixed($0)) })
     precondition(CameraExposure.motion(500).supportsBias)
+    precondition(CameraExposure.sports.shutterDenominator == 500 && !CameraExposure.sports.supportsISO)
+    precondition(ExposureLimits(shortest: 0.001, longest: 0.01, custom: true).allows(.sports))
+    precondition(!ExposureLimits(shortest: 0.003, longest: 0.01, custom: true).allows(.sports))
+    precondition(!ExposureLimits(shortest: 0.001, longest: 0.01, auto: true).allows(.sports))
+    precondition(SportsMeter.next(iso: 400, offset: -3, minISO: 50, maxISO: 1600) == 800)
+    precondition(SportsMeter.next(iso: 400, offset: 3, minISO: 50, maxISO: 1600) == 200)
+    precondition(SportsMeter.next(iso: 400, offset: 0.1, minISO: 50, maxISO: 1600) == nil)
+    precondition(SportsMeter.next(iso: 1600, offset: -3, minISO: 50, maxISO: 1600) == nil)
+    precondition(SportsMeter.next(iso: 100, offset: .nan, minISO: 50, maxISO: 1600) == nil)
     precondition(!CameraExposure.fixed(500).supportsBias)
     precondition(!CameraExposure.lowLight.supportsBias)
     precondition(limits.allows(.fixed(60)) && !limits.allows(.fixed(50)))

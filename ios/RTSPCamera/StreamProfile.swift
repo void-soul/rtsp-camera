@@ -22,12 +22,12 @@ enum StreamMode: String, CaseIterable {
         return Self(rawValue: value) ?? .manual
     }
 
-    /// Motion limits continuous autoexposure without locking ISO.
+    /// The sports profile always meters ISO at a fixed 2 ms.
     func exposure(fps: Int) -> CameraExposure? {
         switch self {
         case .manual: return nil
         case .endurance, .balanced: return .auto
-        case .sports: return .motion(fps > 60 ? 1000 : 500)
+        case .sports: return .sports
         }
     }
 }

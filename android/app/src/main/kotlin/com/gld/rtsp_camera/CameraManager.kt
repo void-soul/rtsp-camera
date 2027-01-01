@@ -196,7 +196,7 @@ class CameraManager(
 
     @Volatile var isStreaming = false
     var encoderInputEnabled = false
-    private var binding = 0L
+    @Volatile private var binding = 0L
     private var optionsRevision = 0L
     private var boostActive = false
     var previewAvailable = true
@@ -369,6 +369,63 @@ class CameraManager(
         }, ContextCompat.getMainExecutor(activity))
     }
 
+    private data class Reading(val iso: Int, val exposureNs: Long)
+    @Volatile private var reading: Reading? = null
+    @Volatile private var metering = false
+    @Volatile private var needSample = false
+    @Volatile private var luma: Int? = null
+    private var requestedIso = 0
+    private val tinyPreview by lazy { android.graphics.Bitmap.createBitmap(32, 18, android.graphics.Bitmap.Config.ARGB_8888) }
+    internal val currentIso: Int get() = if (settingsManager.sportsAutoIso)
+        reading?.iso ?: requestedIso.takeIf { it > 0 } ?: settingsManager.sensorIso else settingsManager.sensorIso
+
+    private fun stopMeter() {
+        main.removeCallbacks(meter)
+        metering = false
+        needSample = false
+        luma = null
+    }
+
+    private fun updateMeter(enabled: Boolean) {
+        if (enabled == metering) return
+        if (enabled) {
+            val range = camCaps?.iso ?: return
+            val last = reading
+            requestedIso = SportsMeter.initial(last?.iso ?: 0, last?.exposureNs ?: 0L, range)
+            metering = true
+            main.postDelayed(meter, 250)
+        } else stopMeter()
+        updateFinderAnalysis(finderWanted)
+    }
+
+    private val meter = object : Runnable {
+        override fun run() {
+            if (!metering || camera == null || activity.isDestroyed) return
+            main.postDelayed(this, 200)
+            val range = camCaps?.iso ?: return
+            if (aeLocked || changingLens) return
+            // Ignore samples still in flight from auto exposure or the previous gain.
+            val actual = reading ?: return
+            if (actual.exposureNs !in 1_800_000L..2_200_000L) return
+            val value = if (activeAnalysis != null) {
+                val sample = luma
+                luma = null
+                needSample = sample == null
+                sample
+            } else if (previewAvailable && surfaceView.isShown) {
+                runCatching { SportsMeter.preview(surfaceView, tinyPreview) }.getOrNull()
+            } else null
+            if (value == null || kotlin.math.abs(actual.iso - requestedIso) > requestedIso / 8) return
+            val next = SportsMeter.next(requestedIso, value, range)
+            if (next != requestedIso) {
+                requestedIso = next
+                applyCamera2Options()
+            } else if (activeAnalysis != null) {
+                needSample = true
+            }
+        }
+    }
+
     internal val finder = DirectorFinder()
     @Volatile private var activeAnalysis: ImageAnalysis? = null
     internal val finderAnalysisActive get() = activeAnalysis != null
@@ -413,11 +470,16 @@ class CameraManager(
     // capture results even if the only output is the standby viewfinder.
     private fun updateFinderAnalysis(wanted: Boolean) {
         val analysis = ownedCases.firstOrNull { it is ImageAnalysis } as? ImageAnalysis ?: return
-        val needed = wanted || recordingPreview != null || (changingLens && ownedCases.size == 1)
+        val needed = metering || wanted || recordingPreview != null || (changingLens && ownedCases.size == 1)
         if (needed && activeAnalysis == null) {
             activeAnalysis = analysis
             analysis.setAnalyzer(cameraExecutor) { image ->
                 if (activeAnalysis === analysis) {
+                    if (needSample) {
+                        needSample = false
+                        val sample = runCatching { SportsMeter.read(image) }.getOrNull()
+                        if (activeAnalysis === analysis && metering) luma = sample
+                    }
                     recordingPreview?.offerPreview(image)
                     finder.analyzer.analyze(image) // closes the shared ImageProxy
                 } else image.close()
@@ -434,6 +496,7 @@ class CameraManager(
             activity.runOnUiThread { bindCameraUseCases() }
             return
         }
+        stopMeter()
         val generation = ++binding
         camera = null
         val provider = cameraProvider
@@ -516,7 +579,10 @@ class CameraManager(
             wanted = wanted || (changingLens && encoderPreview == null), width = targetSize.width,
             directRecordingPreview = settingsManager.previewStreamEnabled && relay == null &&
                 rotation == Surface.ROTATION_90 && !vendorRelay(targetSize.width))
-        val remote = if (reserve) {
+        // With the display off, keep a metering surface only while the encoder needs frames.
+        val meterOutput = encoderPreview != null && settingsManager.meterIso &&
+            (screenPreview == null || settingsManager.hdr)
+        val remote = if (reserve || meterOutput) {
             // With local preview off this may be the only bound use case.
             // Its capture results must still confirm a remote lens switch.
             finder.analysis(rotation, outputSize.scaled(640)) {
@@ -573,6 +639,7 @@ class CameraManager(
 
     /** Detach the camera so the encoder surface can be replaced. */
     fun unbind() {
+        stopMeter()
         ++binding
         camera = null
         try { cameraProvider?.let { releaseUseCases(it) } } catch (e: Exception) { Log.w("CameraManager", "unbind failed", e) }
@@ -615,6 +682,9 @@ class CameraManager(
     private fun useLens(lens: CameraLens) {
         flushControls()
         if (selectedLens != lens) {
+            stopMeter()
+            reading = null
+            requestedIso = 0
             aeLocked = false
             awbLocked = false
         }
@@ -716,11 +786,19 @@ class CameraManager(
         if (isUhd60Recording()) ext.setCaptureRequestOption(
             CaptureRequest.CONTROL_CAPTURE_INTENT, CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD)
         if (!observe) return
-        // Only cross to the UI thread on the first capture or an optical switch.
+        // Read exposure metadata at low frequency without posting every frame to the UI.
         ext.setSessionCaptureCallback(object : CameraCaptureSession.CaptureCallback() {
             private var first = true
             private var lastId: String? = null
+            private var lastReading = 0L
             override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                val now = System.nanoTime()
+                if (generation == binding && now - lastReading >= 80_000_000L) {
+                    lastReading = now
+                    val iso = result[CaptureResult.SENSOR_SENSITIVITY]
+                    val ns = result[CaptureResult.SENSOR_EXPOSURE_TIME]
+                    if (iso != null && ns != null) reading = Reading(iso, ns)
+                }
                 val active = if (Build.VERSION.SDK_INT >= 29 && (lens.kind == LensKind.AUTO || lens.logicalZoom != null))
                     result[CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID] else null
                 if (!first && lastId == active) return
@@ -869,6 +947,7 @@ class CameraManager(
             val caps = camCaps ?: return
             val sm = settingsManager
             val speed = sm.shutter
+            updateMeter(sm.meterIso)
             if (aeLockSupported) b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, aeLocked)
             if (awbLockSupported) b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, awbLocked)
             if (sm.antiBanding in caps.antiBanding) {
@@ -896,7 +975,7 @@ class CameraManager(
                         CaptureRequest.CONTROL_AE_PRIORITY_MODE_SENSOR_EXPOSURE_TIME_PRIORITY)
                 } else if (caps.iso != null) {
                     b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-                    b.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, sm.sensorIso.coerceIn(caps.iso))
+                    b.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, if (metering) requestedIso else sm.sensorIso.coerceIn(caps.iso))
                     b.setCaptureRequestOption(CaptureRequest.SENSOR_FRAME_DURATION, 1_000_000_000L / sm.fps)
                 }
             } else if (usesSportsScene) {

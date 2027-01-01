@@ -1,13 +1,14 @@
 import Foundation
 
 enum CameraExposure: Equatable, Codable {
-    case auto, lowLight
+    case auto, lowLight, sports
     case motion(Int) // Longest permitted auto exposure, in reciprocal seconds.
     case fixed(Int)  // Exposure duration and ISO are both locked.
 
     var label: String {
         switch self {
         case .auto: return "AUTO"
+        case .sports: return "1/500"
         case .lowLight: return "+0.5 EV"
         case let .motion(speed): return "≤1/\(speed)"
         case let .fixed(speed): return "1/\(speed)"
@@ -16,7 +17,7 @@ enum CameraExposure: Equatable, Codable {
 
     var supportsBias: Bool {
         switch self {
-        case .auto, .motion: return true
+        case .auto, .motion, .sports: return true
         case .lowLight, .fixed: return false
         }
     }
@@ -24,6 +25,7 @@ enum CameraExposure: Equatable, Codable {
     var shutterDenominator: Int {
         switch self {
         case .auto, .lowLight: return 0
+        case .sports: return 500
         case let .fixed(speed), let .motion(speed): return speed
         }
     }
@@ -52,6 +54,7 @@ struct ExposureLimits {
     func allows(_ mode: CameraExposure) -> Bool {
         switch mode {
         case .auto, .lowLight: return auto
+        case .sports: return allows(.fixed(500))
         case let .fixed(speed), let .motion(speed):
             guard speed > 0, speed <= Int(Int32.max), shortest.isFinite, longest.isFinite, shortest > 0 else { return false }
             let duration = 1 / Double(speed)
@@ -73,5 +76,16 @@ struct ExposureLimits {
         let upper = min(8000, floor(1 / shortest))
         guard lower <= upper else { return nil }
         return Int(lower)...Int(upper)
+    }
+}
+
+/// Exposure offset is in stops. A positive reading calls for less gain.
+enum SportsMeter {
+    static func next(iso: Float, offset: Float, minISO: Float, maxISO: Float) -> Float? {
+        guard iso.isFinite, iso > 0, offset.isFinite, abs(offset) > 0.15,
+              minISO > 0, maxISO.isFinite, minISO <= maxISO else { return nil }
+        let correction = min(1, max(-1, -offset * 0.65))
+        let next = min(maxISO, max(minISO, iso * pow(2, correction)))
+        return abs(next - iso) >= 1 ? next : nil
     }
 }
