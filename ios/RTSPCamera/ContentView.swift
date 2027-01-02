@@ -2,6 +2,15 @@ import SwiftUI
 import AVFoundation
 import UniformTypeIdentifiers
 
+enum AppInfo {
+    static let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+    static let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+    static let shortVersion = "v\(version) (\(build))"
+    static var versionLabel: String { "\(L.tr("app_version")) \(version) · \(L.tr("app_build")) \(build)" }
+    static let project = "void-soul/rtsp-camera"
+    static let repository = URL(string: "https://github.com/\(project)")!
+}
+
 // MARK: - Camera Preview Wrapper
 struct CameraPreviewView: UIViewRepresentable {
     // A format or lens change can replace the preview connection. Reapply its
@@ -1012,7 +1021,10 @@ struct ContentView: View {
                     Text("English").tag("en")
                 }
                 Button { showHelpDialog = true } label: {
-                    Label(L.tr("help"), systemImage: "questionmark.circle")
+                    Label(L.tr("help") + " · " + AppInfo.shortVersion, systemImage: "questionmark.circle")
+                }
+                Button(action: openRepository) {
+                    Label("GitHub · " + AppInfo.project, systemImage: "link")
                 }
             } label: { Label(consoleText("通用设置", "General"), systemImage: "gearshape") }
         } label: {
@@ -1163,9 +1175,14 @@ struct ContentView: View {
     
     // MARK: - Help Dialog
     
-    private static let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
-    private static let appBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
-    private static let repository = URL(string: "https://github.com/void-soul/rtsp-camera")
+    private func openRepository() {
+        if streamManager.isServerRunning || streamManager.isStopping || streamManager.finishingMovie {
+            UIPasteboard.general.string = AppInfo.repository.absoluteString
+            showCopiedToast = true
+        } else {
+            UIApplication.shared.open(AppInfo.repository)
+        }
+    }
 
     private var helpDialogOverlay: some View {
         ZStack {
@@ -1181,21 +1198,12 @@ struct ContentView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(verbatim: "\(L.tr("app_version")) \(Self.appVersion) · \(L.tr("app_build")) \(Self.appBuild)")
+                            Text(verbatim: AppInfo.versionLabel)
                                 .fontWeight(.semibold)
-                            if let url = Self.repository {
-                                Button {
-                                    if streamManager.isServerRunning || streamManager.isStopping || streamManager.finishingMovie {
-                                        UIPasteboard.general.string = url.absoluteString
-                                        showCopiedToast = true
-                                    } else {
-                                        UIApplication.shared.open(url)
-                                    }
-                                } label: {
-                                    Text(verbatim: url.absoluteString).underline()
-                                }
-                                .accessibilityLabel(L.tr("repository"))
+                            Button(action: openRepository) {
+                                Text(verbatim: AppInfo.repository.absoluteString).underline()
                             }
+                            .accessibilityLabel(L.tr("repository"))
                         }
                         .font(.footnote)
                         Divider()
@@ -1364,7 +1372,7 @@ struct ContentView: View {
                     .foregroundColor(Color(red: 1.0, green: 0.84, blue: 0.0))
                     .tracking(1.0)
                 Spacer(minLength: 2)
-                Text("V\(Self.appVersion) (\(Self.appBuild))")
+                Text(verbatim: AppInfo.shortVersion)
                     .font(.system(size: 8, design: .monospaced))
                     .foregroundColor(.white.opacity(0.6))
             }

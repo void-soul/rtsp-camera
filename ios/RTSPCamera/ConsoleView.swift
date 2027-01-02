@@ -20,7 +20,7 @@ private func sizeLabel(_ format: String, portrait: Bool) -> String {
 struct CameraRolePicker: View {
     @AppStorage("cameraRole") private var role = ""
     var body: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 12) {
             Text(consoleText("选择工作模式", "Choose a mode")).font(.title2.bold())
             HStack(spacing: 16) {
                 option("camera", "video.fill", consoleText("相机", "Camera"), consoleText("推流或录制 MP4", "Stream or record MP4"))
@@ -29,6 +29,8 @@ struct CameraRolePicker: View {
             }
             Text(consoleText("记住本次选择，可在相机菜单或控制台右上角切换。", "Your choice is saved. Switch modes from the top right."))
                 .font(.footnote).foregroundColor(.secondary)
+            Link(AppInfo.shortVersion + "  ·  GitHub  " + AppInfo.project, destination: AppInfo.repository)
+                .font(.caption).foregroundColor(Theme.accent)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark).statusBarHidden()
@@ -111,6 +113,7 @@ struct ConsoleView: View {
     @State private var stoppingStream: ConsolePeer?
     @State private var checking = false
     @State private var editingMatch = false
+    @State private var showingInfo = false
 
     var body: some View {
         VStack(spacing: 2) {
@@ -215,6 +218,15 @@ struct ConsoleView: View {
             Button(consoleText("移除", "Remove"), role: .destructive) { model.remove(peer) }
             Button(consoleText("取消", "Cancel"), role: .cancel) {}
         } message: { peer in Text(peer.name + consoleText(" 将继续当前的推流或录制。", " will continue streaming or recording.")) }
+        .alert(consoleText("控制台信息", "Console info"), isPresented: $showingInfo) {
+            Button(consoleText("复制仓库地址", "Copy repository URL")) {
+                UIPasteboard.general.string = AppInfo.repository.absoluteString
+            }
+            Button(consoleText("完成", "Done"), role: .cancel) {}
+        } message: {
+            let address = model.addresses.isEmpty ? "" : consoleText("控制台地址", "Console addresses") + "\n" + model.addresses + "\n\n"
+            Text(verbatim: address + AppInfo.versionLabel + "\n\n" + AppInfo.repository.absoluteString)
+        }
         .alert(consoleText("离开控制台？机位将继续推流或录制。", "Leave console? Cameras will continue streaming or recording."), isPresented: $leaving) {
             Button(consoleText("相机模式", "Camera mode")) { role = "camera" }
             Button(consoleText("取消", "Cancel"), role: .cancel) {}
@@ -230,10 +242,14 @@ struct ConsoleView: View {
     private var header: some View {
         GeometryReader { size in
             HStack(spacing: 6) {
-                if size.size.width >= 710 || model.peers.isEmpty {
-                    Label(consoleText("多机控制台", "Console"), systemImage: "rectangle.split.2x1.fill")
-                        .font(.subheadline.bold()).foregroundColor(Theme.accent)
-                }
+                Button { showingInfo = true } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "info.circle")
+                        if size.size.width >= 710 || model.peers.isEmpty {
+                            Text(consoleText("多机控制台", "Console")).font(.subheadline.bold())
+                        }
+                    }.foregroundColor(Theme.accent).frame(minWidth: 40, minHeight: 40).contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityLabel(consoleText("控制台信息", "Console info"))
                 if !model.peers.isEmpty {
                     Button { panel = .batteries } label: {
                         HStack(spacing: 5) {
@@ -249,6 +265,7 @@ struct ConsoleView: View {
                 Text(model.statusLine.isEmpty ? model.addresses : model.statusLine)
                     .font(.caption.monospacedDigit()).foregroundColor(model.statusLine.isEmpty ? .secondary : Theme.accent)
                     .frame(maxWidth: .infinity).layoutPriority(-1)
+                    .contentShape(Rectangle()).onTapGesture { showingInfo = true }
                 Button { checking = true } label: {
                     Image(systemName:"checkmark.circle").frame(width:36,height:40)
                 }.accessibilityLabel(consoleText("拍摄预检","Preflight")).disabled(model.peers.isEmpty || model.busy)

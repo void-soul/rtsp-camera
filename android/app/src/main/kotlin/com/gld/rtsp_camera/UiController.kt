@@ -1,9 +1,6 @@
 package com.gld.rtsp_camera
 
 import android.animation.ValueAnimator
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.graphics.Color
 import android.hardware.camera2.CaptureRequest
 import android.os.Handler
@@ -23,6 +20,7 @@ class UiController(
     private val cameraManager: CameraManager,
     private val settingsManager: SettingsManager
 ) {
+    private val appInfo by lazy { AppInfo(activity) }
     private val horizon by lazy { activity.findViewById<HorizonView>(R.id.horizon) }
     private val uiHandler = Handler(Looper.getMainLooper())
 
@@ -727,7 +725,8 @@ class UiController(
                 activity.editRecordingName(nameTitle, s.cameraName, SyncService.cameraID) { s.cameraName = it }
             }
             general.option(activity.tr("语言 / Language", "Language"), enabled = !streaming) { showLanguagePopup(anchor) }
-            general.option(activity.getString(R.string.help_label)) { showHelpDialog() }
+            general.option(activity.getString(R.string.help_label) + " · v" + appInfo.version) { showHelpDialog() }
+            general.option("GitHub · " + AppInfo.PROJECT) { openRepository() }
         }
         popup.show()
     }
@@ -744,7 +743,7 @@ class UiController(
         val choices = urls()
         AlertDialog.Builder(activity)
             .setTitle(R.string.copy_address)
-            .setItems(choices.toTypedArray()) { _, i -> copyUrl(choices[i]) }
+            .setItems(choices.toTypedArray()) { _, i -> activity.copyUrl(choices[i]) }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
@@ -1001,25 +1000,19 @@ class UiController(
             }
         }
 
-        val info = activity.packageManager.getPackageInfo(activity.packageName, 0)
-        val build = androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(info)
-        val version = activity.getString(R.string.help_version, info.versionName ?: "?", build)
+        val version = appInfo.description
         val about = TextView(activity).apply {
             val gap = (8 * resources.displayMetrics.density).toInt()
             setPadding(0, gap, 0, gap)
             setTextColor(Color.WHITE)
             setLinkTextColor(activity.getColor(R.color.text_accent))
             textSize = 13f
-            val url = "https://github.com/void-soul/rtsp-camera"
+            val url = AppInfo.REPOSITORY
             text = android.text.SpannableString("$version\n$url").apply {
                 setSpan(android.text.style.UnderlineSpan(),version.length+1,length,0)
                 setSpan(android.text.style.ForegroundColorSpan(activity.getColor(R.color.text_accent)),version.length+1,length,0)
             }
-            setOnClickListener {
-                if (cameraManager.isStreaming || cameraManager.streamManager?.finishingMovie == true) copyUrl(url)
-                else runCatching { activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
-                    .onFailure { copyUrl(url) }
-            }
+            setOnClickListener { openRepository() }
         }
         val listView = ListView(activity).apply {
             addHeaderView(about, null, false)
@@ -1313,14 +1306,15 @@ class UiController(
 
     fun copyRtspAddress() {
         if (callback?.isStarting() == true) return
-        copyUrl(tvStreamUrl.text.toString())
+        activity.copyUrl(tvStreamUrl.text.toString())
     }
 
-    private fun copyUrl(url: String) {
-        if (url.isBlank()) return
-        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("RTSP URL", url))
-        Toast.makeText(activity, url, Toast.LENGTH_SHORT).show()
+    private fun openRepository() {
+        if (cameraManager.isStreaming || cameraManager.streamManager?.finishingMovie == true) {
+            activity.copyUrl(AppInfo.REPOSITORY)
+        } else {
+            activity.openRepository()
+        }
     }
 
     // ==================== Alert border animation ====================

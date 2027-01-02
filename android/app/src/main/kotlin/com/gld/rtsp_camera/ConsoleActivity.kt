@@ -68,6 +68,11 @@ class RoleActivity : AppCompatActivity() {
                 addView(options)
                 addView(label(tr("记住本次选择，可在相机菜单或控制台右上角切换。",
                     "Your choice is saved. Switch modes from the top right."),13).apply { setTextColor(Color.LTGRAY) })
+                val version = AppInfo(this@RoleActivity).version
+                addView(label("v$version  ·  GitHub  ${AppInfo.PROJECT}", 12).apply {
+                    setTextColor(getColor(R.color.colorAccent))
+                    setOnClickListener { openRepository() }
+                })
             })
         }
     }
@@ -164,13 +169,17 @@ class ConsoleActivity : AppCompatActivity() {
             maxLines = 2
             ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(Color.LTGRAY)
-            setOnClickListener { AlertDialog.Builder(this@ConsoleActivity)
-                .setTitle(tr("控制台地址","Console addresses")).setMessage(addresses())
-                .setPositiveButton(android.R.string.ok,null).show() }
+            setOnClickListener { showConsoleInfo() }
         }
         grid = row()
         val header = row().apply { setBackgroundResource(R.drawable.bg_scrim_top) }
-        header.add(text(if (compact) "" else tr("多机控制台", "Console"),16,true).apply { icon(R.drawable.ic_console,20) })
+        header.add(text(if (compact) "" else tr("多机控制台", "Console"),16,true).apply {
+            icon(R.drawable.ic_info, 20)
+            minWidth = dp(40)
+            minHeight = dp(40)
+            contentDescription = tr("控制台信息", "Console info")
+            setOnClickListener { showConsoleInfo() }
+        })
         count = button("",true) { showBatteries() }
         header.add(count)
         header.add(message,1f)
@@ -229,6 +238,20 @@ class ConsoleActivity : AppCompatActivity() {
             ?: prefs.getStringSet("cameras", emptySet()).orEmpty().sorted()
         saved.filter(SyncService::isLocal).distinct().take(8).forEach { addCamera(it) }
         layoutTiles()
+    }
+
+    private fun showConsoleInfo() {
+        val address = addresses()
+        val details = listOfNotNull(
+            address.takeIf { it.isNotBlank() }?.let { tr("控制台地址", "Console addresses") + "\n" + it },
+            AppInfo(this).description,
+            AppInfo.REPOSITORY
+        )
+        AlertDialog.Builder(this)
+            .setTitle(tr("控制台信息", "Console info"))
+            .setMessage(details.joinToString("\n\n"))
+            .setNeutralButton(tr("复制仓库地址", "Copy repository URL")) { _, _ -> copyUrl(AppInfo.REPOSITORY) }
+            .setPositiveButton(android.R.string.ok, null).show()
     }
 
     private fun addresses() = Utils.addresses().filter { SyncService.isLocal(it.second) && !it.first.startsWith("rmnet") }

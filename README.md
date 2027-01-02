@@ -101,6 +101,8 @@ Settings UI                        Low-latency Queue
 
 ## Getting Started
 
+The first launch screen shows the app version and GitHub repository. In camera mode, open **Settings → General** to find them again. **Help** includes the build number. During streaming or recording, tapping GitHub copies the URL so the camera stays in the foreground. In the multi-camera console, tap **ⓘ** at the top left to see the local version, build number, network addresses and repository URL.
+
 For streaming from several phones (Android, iPhone or both), the PC client does the synchronizing. There is nothing to configure in the app: see the [HTTP clock interface and RTP timestamps](ios/SYNC.md).
 
 ### Android
